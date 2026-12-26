@@ -22,11 +22,11 @@ typedef struct {
   product_canonical_owner_key_t key;
   uint64_t hash, incarnation, sequence, first_seen, last_seen, utc_us;
   uint64_t packets[2], bytes[2], exported_packets, exported_bytes;
-  uint64_t due;
+  uint64_t due, subject_id;
   product_observation_attribution_t attribution[2];
   uint32_t uid, network, next;
   uint8_t used, origin_is_a, origin_direction, last_direction, flow_direction;
-  uint8_t clock_changed;
+  uint8_t clock_changed, subject_kind;
 } blocked_slot_t;
 
 struct product_blocked_observation {
@@ -62,9 +62,15 @@ static void export_record (product_blocked_observation_t *o, uint32_t index,
                            uint8_t flags) {
   blocked_slot_t *s = &o->slots[index];
   if (s->sequence == UINT64_MAX) return;
-  product_observation_record_t r = {
-    .length = s->key.ip_family == 4 ? 456 : 480,
-    .version = PRODUCT_OBSERVATION_VERSION,
+  int has_subject = (s->subject_id != 0 || s->subject_kind != 0);
+  unsigned address_bytes = s->key.ip_family == 4 ? 4 : 16;
+  uint16_t base_len = (uint16_t) (448U + 2U * address_bytes);
+  product_blocked_subject_record_t wire;
+  memset (&wire, 0, sizeof (wire));
+  product_observation_record_t *r = &wire.flow;
+  *r = (product_observation_record_t) {
+    .length = has_subject ? (uint16_t) (base_len + 8U) : base_len,
+    .version = has_subject ? PRODUCT_BLOCKED_SUBJECT_VERSION : PRODUCT_OBSERVATION_VERSION,
     .flags = PRODUCT_OBSERVATION_BLOCKED | flags
       | (s->clock_changed ? PRODUCT_OBSERVATION_CLOCK_CHANGED : 0),
     .owner = o->owner, .slot = index, .uid = s->uid,
@@ -75,27 +81,29 @@ static void export_record (product_blocked_observation_t *o, uint32_t index,
     .origin_direction = s->origin_direction, .last_direction = s->last_direction,
     .flow_direction = s->flow_direction,
     .end_reason = flags & PRODUCT_OBSERVATION_END ? PRODUCT_OBSERVATION_END_IDLE : 0,
+    .subject_kind = s->subject_kind,
     .activity_utc_us = s->utc_us,
   };
-  memcpy (r.packets, s->packets, sizeof (r.packets));
-  memcpy (r.bytes, s->bytes, sizeof (r.bytes));
-  memcpy (r.attribution, s->attribution, sizeof (r.attribution));
+  memcpy (r->packets, s->packets, sizeof (r->packets));
+  memcpy (r->bytes, s->bytes, sizeof (r->bytes));
+  memcpy (r->attribution, s->attribution, sizeof (r->attribution));
   unsigned side = s->flow_direction == PRODUCT_FLOW_DIRECTION_REPLY;
-  r.policy_revision = s->attribution[side].policy_revision;
-  r.winner = s->attribution[side].winner;
-  r.uid = s->attribution[side].uid;
-  r.network = s->attribution[side].network;
-  unsigned address_bytes = s->key.ip_family == 4 ? 4 : 16;
+  r->policy_revision = s->attribution[side].policy_revision;
+  r->winner = s->attribution[side].winner;
+  r->uid = s->attribution[side].uid;
+  r->network = s->attribution[side].network;
   const uint8_t *origin = s->origin_is_a ? s->key.address_a : s->key.address_b;
   const uint8_t *reply = s->origin_is_a ? s->key.address_b : s->key.address_a;
   if (address_bytes == 4) { origin += 12; reply += 12; }
-  memcpy (r.address, origin, address_bytes);
-  memcpy (r.address + address_bytes, reply, address_bytes);
+  memcpy (r->address, origin, address_bytes);
+  memcpy (r->address + address_bytes, reply, address_bytes);
   if (s->key.kind == PRODUCT_OWNER_KEY_L4_PORTS) {
-    r.ports[0] = s->origin_is_a ? s->key.transport.ports.a : s->key.transport.ports.b;
-    r.ports[1] = s->origin_is_a ? s->key.transport.ports.b : s->key.transport.ports.a;
-  } else r.ports[0] = s->key.transport.query.identifier;
-  o->emit (o->context, &r);
+    r->ports[0] = s->origin_is_a ? s->key.transport.ports.a : s->key.transport.ports.b;
+    r->ports[1] = s->origin_is_a ? s->key.transport.ports.b : s->key.transport.ports.a;
+  } else r->ports[0] = s->key.transport.query.identifier;
+  if (has_subject)
+    memcpy ((uint8_t *) &wire + base_len, &s->subject_id, sizeof (s->subject_id));
+  o->emit (o->context, &wire.flow);
   /* A failed queue write loses this snapshot. Subsequent growth remains
    * cumulative; no retry or packet wait is introduced. */
   s->exported_packets = s->packets[0] + s->packets[1];
@@ -145,6 +153,17 @@ void product_blocked_observation_observe (
   uint32_t uid, uint32_t network, uint8_t device_direction, uint32_t bytes,
   uint64_t mono_us, uint64_t utc_us,
   const product_observation_attribution_t *context) {
+  product_blocked_observation_observe_subject (
+    o, assignment, uid, 0, context ? context->subject_kind : 0,
+    network, device_direction, bytes, mono_us, utc_us, context);
+}
+
+void product_blocked_observation_observe_subject (
+  product_blocked_observation_t *o, const product_owner_assignment_t *assignment,
+  uint32_t uid, uint64_t subject_id, uint8_t subject_kind,
+  uint32_t network, uint8_t device_direction, uint32_t bytes,
+  uint64_t mono_us, uint64_t utc_us,
+  const product_observation_attribution_t *context) {
   if (!o || !assignment || !assignment->valid || !context || !mono_us || !utc_us
       || assignment->execution_owner != o->owner || assignment->source_is_a > 1
       || (assignment->key.kind != PRODUCT_OWNER_KEY_L4_PORTS
@@ -181,9 +200,11 @@ void product_blocked_observation_observe (
     *s = (blocked_slot_t) {
       .key = assignment->key, .hash = assignment->canonical_hash,
       .incarnation = ++o->next_incarnation, .first_seen = mono_us,
+      .subject_id = subject_id,
       .uid = uid, .network = network, .used = 1,
       .origin_is_a = assignment->source_is_a,
       .origin_direction = device_direction,
+      .subject_kind = subject_kind,
       .next = o->buckets[b],
     };
     o->buckets[b] = index + 1; __atomic_add_fetch (&o->active, 1, __ATOMIC_RELAXED);
@@ -195,10 +216,15 @@ void product_blocked_observation_observe (
   /* PRE drops never enter the Flow/LPI producer. */
   current.protocol_set = 0;
   current.protocols_available = 0;
-  int changed = !a->segment || memcmp (&a->policy_generation, &current.policy_generation,
-    sizeof (*a) - offsetof (product_observation_attribution_t, policy_generation));
+  int changed = !a->segment
+    || s->subject_id != subject_id
+    || s->subject_kind != subject_kind
+    || memcmp (&a->policy_generation, &current.policy_generation,
+      sizeof (*a) - offsetof (product_observation_attribution_t, policy_generation));
   if (changed) {
     if (a->segment) export_record (o, index, 0);
+    s->subject_id = subject_id;
+    s->subject_kind = subject_kind;
     uint64_t segment = a->segment == UINT64_MAX ? UINT64_MAX : a->segment + 1;
     *a = current;
     a->segment = segment; a->start_packets = s->packets[side];

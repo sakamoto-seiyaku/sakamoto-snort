@@ -31,7 +31,7 @@ typedef struct {
   uint8_t declared_action, actual_action, mode, valid;
   uint32_t scope_id;
   uint64_t protocol_set;
-  uint8_t protocols_available, scope_drop_reason, protocol_padding[6];
+  uint8_t protocols_available, scope_drop_reason, subject_kind, protocol_padding[5];
 } observation_attribution_t;
 
 enum { RULE_NAME_BYTES = sizeof (((product_observation_attribution_t *) 0)->name) };
@@ -276,10 +276,11 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
   unsigned last_side = s->flow_direction == PRODUCT_FLOW_ENTRY_FLOW_DIRECTION_REPLY;
   const observation_attribution_t *last = &s->attribution[last_side];
   product_named_observation_record_t named;
+  memset (&named, 0, sizeof (named));
   product_observation_record_t *r = &named.flow;
   *r = (product_observation_record_t) {
     .length = sizeof (named),
-    .version = PRODUCT_FLOW_RECOGNITION_VERSION,
+    .version = PRODUCT_FLOW_SUBJECT_VERSION,
     .flags = flags | (s->clock_changed ? PRODUCT_OBSERVATION_CLOCK_CHANGED : 0)
              | (entry->http.ct_fastpath_ever_promoted ? PRODUCT_OBSERVATION_CT_FASTPATH : 0),
     .owner = owner, .slot = slot, .uid = last->uid,
@@ -290,8 +291,11 @@ static void export_record (unsigned owner, const product_flow_entry_t *entry,
     .protocol = entry->key.protocol, .origin_direction = entry->flow_origin_device_direction,
     .last_direction = s->last_direction, .flow_direction = s->flow_direction,
     .end_reason = entry->end_reason,
+    .subject_kind = entry->subject_kind,
     .activity_utc_us = s->activity_utc_us,
   };
+  named.subject_id = entry->subject_id;
+  named.subject_kind = entry->subject_kind;
   memcpy (r->packets, s->packets, sizeof (r->packets));
   memcpy (r->bytes, s->bytes, sizeof (r->bytes));
   copy_attribution (o, s, r->attribution);
@@ -345,6 +349,7 @@ same_attribution (const observation_owner_t *o, const observation_slot_t *s, uns
     a->protocols_available == lpi->available &&
     a->scope_id == context->scope_id &&
     a->scope_drop_reason == context->scope_drop_reason &&
+    a->subject_kind == context->subject_kind &&
     !memcmp ((const uint8_t *) a + first, (const uint8_t *) context + first,
              offsetof (observation_attribution_t, scope_id) - first) &&
     !memcmp (a->protocol_padding, context->protocol_padding, sizeof a->protocol_padding) &&
@@ -359,6 +364,7 @@ set_attribution (observation_owner_t *o, observation_slot_t *s, unsigned side,
   memcpy (a, context, offsetof (observation_attribution_t, scope_id));
   a->scope_id = context->scope_id;
   a->scope_drop_reason = context->scope_drop_reason;
+  a->subject_kind = context->subject_kind;
   memcpy (a->protocol_padding, context->protocol_padding, sizeof a->protocol_padding);
   static const uint8_t empty[RULE_NAME_BYTES];
   int named = memcmp (context->name, empty, sizeof empty) != 0;
@@ -550,6 +556,15 @@ void product_observation_blocked (vlib_main_t *vm,
   const product_owner_assignment_t *assignment, uint32_t uid, uint32_t network,
   uint8_t device_direction, uint32_t bytes,
   const product_observation_attribution_t *context) {
+  product_observation_blocked_subject (
+    vm, assignment, uid, 0, context ? context->subject_kind : 0,
+    network, device_direction, bytes, context);
+}
+void product_observation_blocked_subject (vlib_main_t *vm,
+  const product_owner_assignment_t *assignment, uint32_t uid,
+  uint64_t subject_id, uint8_t subject_kind, uint32_t network,
+  uint8_t device_direction, uint32_t bytes,
+  const product_observation_attribution_t *context) {
   unsigned owner = vlib_get_worker_index (vm->thread_index);
   if (owner >= PRODUCT_OBSERVATION_OWNERS || !transport || !blocked[owner]) return;
   observation_owner_t *o = &owners[owner];
@@ -557,8 +572,9 @@ void product_observation_blocked (vlib_main_t *vm,
     : (uint64_t) (vlib_time_now (vm) * 1000000.0);
   uint64_t utc = observation_sample_utc_us (o, mono);
   uint64_t old_misses = product_blocked_observation_misses (blocked[owner]);
-  product_blocked_observation_observe (blocked[owner], assignment, uid, network,
-                                      device_direction, bytes, mono, utc, context);
+  product_blocked_observation_observe_subject (
+    blocked[owner], assignment, uid, subject_id, subject_kind, network,
+    device_direction, bytes, mono, utc, context);
   if (product_blocked_observation_misses (blocked[owner]) != old_misses)
     product_observation_allocation_lost (transport, owner * 2 + 1);
   product_flow_expiry_changed (vm);

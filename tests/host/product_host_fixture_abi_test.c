@@ -79,6 +79,12 @@ _Static_assert (offsetof (sakamoto_product_skimg2_publish_result_t, error_code) 
 _Static_assert (offsetof (sakamoto_product_skimg2_publish_result_t, rule_count) == 36U, "sakamoto_product_skimg2_publish_result_t.rule_count offset ABI");
 _Static_assert (offsetof (sakamoto_product_skimg2_publish_result_t, domain_count) == 40U, "sakamoto_product_skimg2_publish_result_t.domain_count offset ABI");
 _Static_assert (offsetof (sakamoto_product_skimg2_publish_result_t, scope_count) == 44U, "sakamoto_product_skimg2_publish_result_t.scope_count offset ABI");
+_Static_assert (sizeof (sakamoto_product_subject_map_entry_t) == 56U, "sakamoto_product_subject_map_entry_t size ABI");
+_Static_assert (_Alignof (sakamoto_product_subject_map_entry_t) == 8U, "sakamoto_product_subject_map_entry_t align ABI");
+_Static_assert (offsetof (sakamoto_product_subject_map_entry_t, uid) == 0U, "sakamoto_product_subject_map_entry_t.uid offset ABI");
+_Static_assert (offsetof (sakamoto_product_subject_map_entry_t, subject_count) == 4U, "sakamoto_product_subject_map_entry_t.subject_count offset ABI");
+_Static_assert (offsetof (sakamoto_product_subject_map_entry_t, reserved) == 5U, "sakamoto_product_subject_map_entry_t.reserved offset ABI");
+_Static_assert (offsetof (sakamoto_product_subject_map_entry_t, subject_ids) == 8U, "sakamoto_product_subject_map_entry_t.subject_ids offset ABI");
 
 static int
 expect_code (uint32_t actual, uint32_t expected, const char *case_name)

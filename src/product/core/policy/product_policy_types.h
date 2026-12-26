@@ -23,6 +23,7 @@
 /* Device direction intentionally follows the existing packet-graph domain. */
 #define PRODUCT_L4_POLICY_DIRECTION_ANY UINT8_C (0)
 #define PRODUCT_L4_POLICY_DIRECTION_INPUT UINT8_C (1)
+#define PRODUCT_L4_POLICY_DIRECTION_FORWARD UINT8_C (2)
 #define PRODUCT_L4_POLICY_DIRECTION_OUTPUT UINT8_C (3)
 
 #define PRODUCT_L4_POLICY_ACTION_NONE UINT8_C (0)

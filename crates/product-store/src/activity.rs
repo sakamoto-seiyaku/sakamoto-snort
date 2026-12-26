@@ -12,37 +12,57 @@ impl ObservationStore {
         let limit = params.limit.clamp(1, MAX_ACTIVITY_PAGE_LIMIT);
         let keyword_raw = params.keyword.as_deref().unwrap_or("").trim();
         let keyword = keyword_raw.to_ascii_lowercase();
+        let subject_filter = params
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let l7_filter = params
+            .l7_protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
         let now = self.state.meta.retention_watermark_us;
 
         let (total, end, items): (usize, usize, Vec<ActivityItem>) = match params.kind {
             ActivityKind::Connections => {
-                let mut rows: Vec<(u64, std::cmp::Reverse<&str>, &Baseline)> = if keyword.is_empty()
-                {
-                    let mut all = Vec::with_capacity(self.state.recent.len());
-                    for (key, row) in &self.state.recent {
-                        let age = self.detail_age(
-                            row.first_end_us.unwrap_or(now),
-                            row.first_end_clock.as_ref(),
-                            now,
-                        );
-                        all.push((age, std::cmp::Reverse(key.as_str()), row));
-                    }
-                    all
-                } else {
-                    self.state
-                        .recent
-                        .iter()
-                        .filter(|(_, row)| self.flow_matches_keyword(row, &keyword))
-                        .map(|(key, row)| {
+                let mut rows: Vec<(u64, std::cmp::Reverse<&str>, &Baseline)> =
+                    if keyword.is_empty() && subject_filter.is_none() && l7_filter.is_none() {
+                        let mut all = Vec::with_capacity(self.state.recent.len());
+                        for (key, row) in &self.state.recent {
                             let age = self.detail_age(
                                 row.first_end_us.unwrap_or(now),
                                 row.first_end_clock.as_ref(),
                                 now,
                             );
-                            (age, std::cmp::Reverse(key.as_str()), row)
-                        })
-                        .collect()
-                };
+                            all.push((age, std::cmp::Reverse(key.as_str()), row));
+                        }
+                        all
+                    } else {
+                        self.state
+                            .recent
+                            .iter()
+                            .filter(|(_, row)| {
+                                (keyword.is_empty() || self.flow_matches_keyword(row, &keyword))
+                                    && subject_filter
+                                        .as_deref()
+                                        .is_none_or(|sf| self.flow_matches_subject(row, sf))
+                                    && l7_filter
+                                        .as_deref()
+                                        .is_none_or(|lf| flow_matches_l7(row, lf))
+                            })
+                            .map(|(key, row)| {
+                                let age = self.detail_age(
+                                    row.first_end_us.unwrap_or(now),
+                                    row.first_end_clock.as_ref(),
+                                    now,
+                                );
+                                (age, std::cmp::Reverse(key.as_str()), row)
+                            })
+                            .collect()
+                    };
                 let (total, start, end) = select_activity_page(&mut rows, params.offset, limit);
                 let items = rows[start..end]
                     .iter()
@@ -54,7 +74,7 @@ impl ObservationStore {
             }
             ActivityKind::Dns => {
                 let mut rows: Vec<(u64, std::cmp::Reverse<&str>, &DnsStored)> =
-                    if keyword.is_empty() {
+                    if keyword.is_empty() && subject_filter.is_none() && l7_filter.is_none() {
                         let mut all = Vec::with_capacity(self.state.dns.len());
                         for (key, row) in &self.state.dns {
                             let age = self.detail_age(
@@ -69,7 +89,13 @@ impl ObservationStore {
                         self.state
                             .dns
                             .iter()
-                            .filter(|(_, row)| dns_matches_keyword(row, &keyword))
+                            .filter(|(_, row)| {
+                                (keyword.is_empty() || self.dns_matches_keyword(row, &keyword))
+                                    && subject_filter
+                                        .as_deref()
+                                        .is_none_or(|sf| self.dns_matches_subject(row, sf))
+                                    && l7_filter.as_deref().is_none_or(|lf| lf == "dns")
+                            })
                             .map(|(key, row)| {
                                 let age = self.detail_age(
                                     row.received_us,
@@ -83,13 +109,13 @@ impl ObservationStore {
                 let (total, start, end) = select_activity_page(&mut rows, params.offset, limit);
                 let items = rows[start..end]
                     .iter()
-                    .map(|(_, std::cmp::Reverse(key), stored)| dns_activity_item(key, stored))
+                    .map(|(_, std::cmp::Reverse(key), stored)| self.dns_activity_item(key, stored))
                     .collect();
                 (total, end, items)
             }
         };
         ActivityPageResponse {
-            schema: 1,
+            schema: self.state.meta.schema,
             source: source.to_owned(),
             kind: params.kind,
             keyword: keyword_raw.to_owned(),
@@ -121,8 +147,54 @@ impl ObservationStore {
             })
     }
 
+    fn baseline_subject_info(&self, baseline: &Baseline) -> (String, u64, Option<u32>) {
+        if let Some(subj) = baseline.subject.as_deref().filter(|s| !s.is_empty()) {
+            let sid = if subj == "unknown" {
+                0
+            } else if let Some(hex) = subj.strip_prefix("subject:") {
+                u64::from_str_radix(hex, 16).unwrap_or(baseline.record.subject_id)
+            } else {
+                fnv1a64_subject_id(subj)
+            };
+            let raw_uid = (baseline.record.uid != u32::MAX
+                && baseline.record.subject_kind != SUBJECT_KIND_DEVICE)
+                .then_some(baseline.record.uid);
+            return (subj.to_string(), sid, raw_uid);
+        }
+        self.resolve_record_subject(&baseline.record, None)
+    }
+
+    fn dns_subject_info(&self, stored: &DnsStored) -> (String, u64, Option<u32>) {
+        let uid = stored.record.uid;
+        if uid != u32::MAX {
+            if let Some(known) = self.uid_directory.get(&uid) {
+                return (known.clone(), fnv1a64_subject_id(known), Some(uid));
+            }
+            let fallback = default_uid_subject(uid);
+            let sid = fnv1a64_subject_id(&fallback);
+            return (fallback, sid, Some(uid));
+        }
+        ("unknown".to_string(), 0, None)
+    }
+
+    fn flow_matches_subject(&self, baseline: &Baseline, filter_lower: &str) -> bool {
+        let (subj, _, raw_uid) = self.baseline_subject_info(baseline);
+        contains_ascii_lower(&subj, filter_lower)
+            || raw_uid.is_some_and(|u| u32_contains(u, filter_lower))
+    }
+
+    fn dns_matches_subject(&self, stored: &DnsStored, filter_lower: &str) -> bool {
+        let (subj, _, raw_uid) = self.dns_subject_info(stored);
+        contains_ascii_lower(&subj, filter_lower)
+            || raw_uid.is_some_and(|u| u32_contains(u, filter_lower))
+    }
+
     fn flow_matches_keyword(&self, baseline: &Baseline, keyword: &str) -> bool {
         let rec = &baseline.record;
+        let (subj, _, _) = self.baseline_subject_info(baseline);
+        if contains_ascii_lower(&subj, keyword) {
+            return true;
+        }
         let proto = protocol_keyword(rec.protocol);
         if !proto.is_empty() && proto.contains(keyword) {
             return true;
@@ -139,6 +211,22 @@ impl ObservationStore {
         {
             return true;
         }
+        let bitmap = flow_protocol_bitmap(rec);
+        if bitmap != 0 {
+            let (l7s, ech, qv2, grpc) = decode_protocol_bitmap_labels(bitmap);
+            if l7s.iter().any(|l| contains_ascii_lower(l, keyword))
+                || (ech && ("ech-seen".contains(keyword) || "ech".contains(keyword)))
+                || (qv2 && ("quic-v2-seen".contains(keyword) || "quic_v2".contains(keyword)))
+                || (grpc && ("grpc-seen".contains(keyword) || "grpc".contains(keyword)))
+            {
+                return true;
+            }
+        }
+        if let Some(reason) = flow_scope_drop_reason(rec) {
+            if contains_ascii_lower(reason, keyword) {
+                return true;
+            }
+        }
         if u32_contains(u32::from(rec.ports[0]), keyword)
             || u32_contains(u32::from(rec.ports[1]), keyword)
             || u32_contains(rec.uid, keyword)
@@ -148,21 +236,37 @@ impl ObservationStore {
         flow_endpoints_match(rec.family, &rec.addresses, keyword)
     }
 
+    fn dns_matches_keyword(&self, stored: &DnsStored, keyword: &str) -> bool {
+        let (subj, _, _) = self.dns_subject_info(stored);
+        if contains_ascii_lower(&subj, keyword) {
+            return true;
+        }
+        dns_matches_keyword(stored, keyword)
+    }
+
     pub(super) fn flow_activity_item(
         &self,
         key: &str,
         baseline: &Baseline,
     ) -> sakamoto_product_observation::activity::ActivityItem {
         let rec = &baseline.record;
+        let (subject, subject_id, raw_uid) = self.baseline_subject_info(baseline);
         let (src_ip, dst_ip) = format_flow_endpoints(rec.family, &rec.addresses);
         let domain = flow_target_name(rec).map(str::to_owned);
         let action_code = flow_action_code(rec);
         let rule_name = self.flow_rule_name(rec).map(str::to_owned);
+        let (l7_protocols, ech_seen, quic_v2_seen, grpc_seen) =
+            decode_protocol_bitmap_labels(flow_protocol_bitmap(rec));
+        let scope_id = flow_scope_id(rec);
+        let scope_drop_reason = flow_scope_drop_reason(rec).map(str::to_owned);
         sakamoto_product_observation::activity::ActivityItem {
             id: key.to_owned(),
             kind: sakamoto_product_observation::activity::ActivityKind::Connections,
             timestamp_us: baseline.first_end_us.unwrap_or(rec.activity_utc_us),
             uid: rec.uid,
+            subject,
+            subject_id,
+            raw_uid,
             network: rec.network,
             family: rec.family,
             protocol: rec.protocol,
@@ -176,11 +280,74 @@ impl ObservationStore {
             rcode: None,
             action: action_label(action_code).to_owned(),
             rule_name,
+            l7_protocols,
+            ech_seen,
+            quic_v2_seen,
+            grpc_seen,
+            scope_id,
+            scope_drop_reason,
             packets: rec.packets,
             bytes: rec.bytes,
             ct_fastpath: rec.ct_fastpath,
         }
     }
+
+    pub(super) fn dns_activity_item(
+        &self,
+        key: &str,
+        stored: &DnsStored,
+    ) -> sakamoto_product_observation::activity::ActivityItem {
+        let mut item = dns_activity_item(key, stored);
+        let (subject, subject_id, raw_uid) = self.dns_subject_info(stored);
+        item.subject = subject;
+        item.subject_id = subject_id;
+        item.raw_uid = raw_uid;
+        item
+    }
+}
+
+fn flow_protocol_bitmap(rec: &FlowRecord) -> u64 {
+    let mut bitmap = 0u64;
+    for a in &rec.attribution {
+        if a.valid && a.protocols_available {
+            bitmap |= a.protocol_set;
+        }
+    }
+    bitmap
+}
+
+fn flow_scope_id(rec: &FlowRecord) -> Option<u32> {
+    for a in &rec.attribution {
+        if a.valid && a.scope_id != 0 {
+            return Some(a.scope_id);
+        }
+    }
+    None
+}
+
+fn flow_scope_drop_reason(rec: &FlowRecord) -> Option<&'static str> {
+    for a in &rec.attribution {
+        if a.valid {
+            if let Some(label) = scope_drop_reason_label(a.scope_drop_reason) {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn flow_matches_l7(baseline: &Baseline, filter_lower: &str) -> bool {
+    let bitmap = flow_protocol_bitmap(&baseline.record);
+    if bitmap == 0 {
+        return false;
+    }
+    let (l7s, ech, qv2, grpc) = decode_protocol_bitmap_labels(bitmap);
+    if l7s.iter().any(|l| l.eq_ignore_ascii_case(filter_lower)) {
+        return true;
+    }
+    (ech && matches!(filter_lower, "ech" | "ech-seen" | "ech_seen"))
+        || (qv2 && matches!(filter_lower, "quic-v2" | "quic_v2" | "quic-v2-seen" | "quic_v2_seen"))
+        || (grpc && matches!(filter_lower, "grpc" | "grpc-seen" | "grpc_seen"))
 }
 
 fn select_activity_page<'a, T>(
@@ -424,11 +591,17 @@ pub(super) fn dns_activity_item(key: &str, stored: &DnsStored) -> sakamoto_produ
     } else {
         None
     };
+    let subject = default_uid_subject(rec.uid);
+    let subject_id = fnv1a64_subject_id(&subject);
+    let raw_uid = (rec.uid != u32::MAX).then_some(rec.uid);
     sakamoto_product_observation::activity::ActivityItem {
         id: key.to_owned(),
         kind: sakamoto_product_observation::activity::ActivityKind::Dns,
         timestamp_us: rec.activity_utc_us.max(stored.received_us),
         uid: rec.uid,
+        subject,
+        subject_id,
+        raw_uid,
         network: rec.network,
         family: rec.family,
         protocol: rec.protocol,
@@ -442,6 +615,12 @@ pub(super) fn dns_activity_item(key: &str, stored: &DnsStored) -> sakamoto_produ
         rcode,
         action: action_label(rec.actual_action).to_owned(),
         rule_name: (!rec.rule_name.is_empty()).then(|| rec.rule_name.clone()),
+        l7_protocols: vec!["dns".to_string()],
+        ech_seen: false,
+        quic_v2_seen: false,
+        grpc_seen: false,
+        scope_id: None,
+        scope_drop_reason: None,
         packets: [0, 0],
         bytes: [0, 0],
         ct_fastpath: false,
@@ -465,8 +644,17 @@ pub(super) fn activity_matches(item: &sakamoto_product_observation::activity::Ac
         || item.src_port.to_string().contains(keyword)
         || item.dst_port.to_string().contains(keyword)
         || item.uid.to_string().contains(keyword)
+        || item.subject.to_ascii_lowercase().contains(keyword)
         || item.action.to_ascii_lowercase().contains(keyword)
         || (!proto.is_empty() && proto.contains(keyword))
+        || item
+            .l7_protocols
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains(keyword))
+        || item
+            .scope_drop_reason
+            .as_deref()
+            .is_some_and(|r| r.to_ascii_lowercase().contains(keyword))
         || item
             .domain
             .as_deref()

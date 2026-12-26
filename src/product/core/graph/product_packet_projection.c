@@ -16,6 +16,7 @@ product_packet_graph_l4_direction_from_platform (
 
   /* Direction and provenance are distinct typed platform facts. */
   if (platform->direction == PRODUCT_L4_POLICY_DIRECTION_INPUT
+      || platform->direction == PRODUCT_L4_POLICY_DIRECTION_FORWARD
       || platform->direction == PRODUCT_L4_POLICY_DIRECTION_OUTPUT)
     {
       *direction = (uint8_t) platform->direction;

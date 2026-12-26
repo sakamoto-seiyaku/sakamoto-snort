@@ -442,6 +442,8 @@ fn activity_page_paginates_filters_and_bounds_frame_size() {
         &ActivityPageParams {
             kind: ActivityKind::Connections,
             keyword: None,
+            subject: None,
+            l7_protocol: None,
             offset: 0,
             limit: 500,
         },
@@ -460,6 +462,8 @@ fn activity_page_paginates_filters_and_bounds_frame_size() {
         &ActivityPageParams {
             kind: ActivityKind::Connections,
             keyword: None,
+            subject: None,
+            l7_protocol: None,
             offset: 100,
             limit: 100,
         },
@@ -475,6 +479,8 @@ fn activity_page_paginates_filters_and_bounds_frame_size() {
         &ActivityPageParams {
             kind: ActivityKind::Connections,
             keyword: Some("tracker.example".into()),
+            subject: None,
+            l7_protocol: None,
             offset: 0,
             limit: 25,
         },
@@ -494,6 +500,8 @@ fn activity_page_paginates_filters_and_bounds_frame_size() {
         &ActivityPageParams {
             kind: ActivityKind::Dns,
             keyword: Some("ads.example".into()),
+            subject: None,
+            l7_protocol: None,
             offset: 10,
             limit: 15,
         },
@@ -546,7 +554,7 @@ fn open_mode_rejects_bad_schema_and_over_capacity_rows_early() {
             .unwrap();
         assert_eq!(updated, 1);
     }
-    let err = ObservationStore::open_mode(&bad_schema, None, true)
+    let err = ObservationStore::open_mode(&bad_schema, None, true, None)
         .err()
         .expect("bad schema must fail");
     assert_eq!(err, "observation_store_schema");
@@ -577,7 +585,7 @@ fn open_mode_rejects_bad_schema_and_over_capacity_rows_early() {
         drop(stmt);
         tx.commit().unwrap();
     }
-    let err = ObservationStore::open_mode(&over_cap, None, true)
+    let err = ObservationStore::open_mode(&over_cap, None, true, None)
         .err()
         .expect("over-capacity DNS table must fail");
     assert_eq!(err, "observation_state_capacity");
@@ -856,6 +864,8 @@ fn query_activity_page_tie_breaking_rule_fallback_keywords_and_high_cardinality(
             &ActivityPageParams {
                 kind: ActivityKind::Connections,
                 keyword: None,
+                subject: None,
+                l7_protocol: None,
                 offset,
                 limit,
             },
@@ -887,6 +897,8 @@ fn query_activity_page_tie_breaking_rule_fallback_keywords_and_high_cardinality(
                 &ActivityPageParams {
                     kind: ActivityKind::Connections,
                     keyword: Some(kw.into()),
+                    subject: None,
+                    l7_protocol: None,
                     offset,
                     limit,
                 },
@@ -906,6 +918,8 @@ fn query_activity_page_tie_breaking_rule_fallback_keywords_and_high_cardinality(
                 &ActivityPageParams {
                     kind: ActivityKind::Dns,
                     keyword: kw.map(str::to_owned),
+                    subject: None,
+                    l7_protocol: None,
                     offset,
                     limit,
                 },
@@ -923,6 +937,8 @@ fn query_activity_page_tie_breaking_rule_fallback_keywords_and_high_cardinality(
         &ActivityPageParams {
             kind: ActivityKind::Connections,
             keyword: Some("CatalogLookupRule".into()),
+            subject: None,
+            l7_protocol: None,
             offset: 0,
             limit: 25,
         },
@@ -937,6 +953,8 @@ fn query_activity_page_tie_breaking_rule_fallback_keywords_and_high_cardinality(
         &ActivityPageParams {
             kind: ActivityKind::Dns,
             keyword: Some("alpha.example".into()),
+            subject: None,
+            l7_protocol: None,
             offset: 10,
             limit: 25,
         },
@@ -952,6 +970,8 @@ fn query_activity_page_tie_breaking_rule_fallback_keywords_and_high_cardinality(
         &ActivityPageParams {
             kind: ActivityKind::Connections,
             keyword: Some("CatalogLookupRule".into()),
+            subject: None,
+            l7_protocol: None,
             offset: 0,
             limit: 25,
         },
@@ -966,6 +986,8 @@ fn query_activity_page_tie_breaking_rule_fallback_keywords_and_high_cardinality(
         &ActivityPageParams {
             kind: ActivityKind::Dns,
             keyword: Some("alpha.example".into()),
+            subject: None,
+            l7_protocol: None,
             offset: 10,
             limit: 25,
         },
@@ -974,5 +996,761 @@ fn query_activity_page_tie_breaking_rule_fallback_keywords_and_high_cardinality(
     assert_eq!(saved_dns.total, live_dns.total);
     assert_eq!(saved_dns.items, live_dns.items);
 
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn schema_v1_migrates_losslessly_to_v2_and_supports_subject_46bit_and_scope_queries() {
+    use sakamoto_product_observation::activity::{ActivityKind, ActivityPageParams};
+    use sakamoto_product_observation::{
+        fnv1a64_subject_id, Attribution, FlowRecord, SUBJECT_KIND_APP, SUBJECT_KIND_DEVICE,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "sakamoto-obs-v1-to-v2-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("obs.json");
+
+    // 1. Seed a genuine schema=1 SQLite database with legacy uid-keyed rows.
+    let minute = 1_700_000_040u64;
+    {
+        let db = rusqlite::Connection::open(path.with_extension("sqlite3")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE observation (kind INTEGER NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL, PRIMARY KEY (kind, key)) WITHOUT ROWID;",
+        )
+        .unwrap();
+        let counts = Counts { packets: [5, 3], bytes: [500, 300] };
+        let mut meta = State::default().meta;
+        meta.schema = 1;
+        meta.totals = counts;
+        meta.retention_watermark_us = (minute + 60) * 1_000_000;
+        db.execute(
+            "INSERT INTO observation(kind, key, value) VALUES (0, '', ?1)",
+            rusqlite::params![serde_json::to_vec(&meta).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO observation(kind, key, value) VALUES (3, ?1, ?2)",
+            rusqlite::params![format!("{minute:020}"), serde_json::to_vec(&counts).unwrap()],
+        )
+        .unwrap();
+        // Legacy v1 ApplicationWindow without subject/subject_id fields
+        let legacy_app = serde_json::json!({
+            "minute": minute,
+            "uid": 10150u32,
+            "actual_action": 1u8,
+            "counts": counts,
+        });
+        db.execute(
+            "INSERT INTO observation(kind, key, value) VALUES (4, ?1, ?2)",
+            rusqlite::params![
+                format!("{minute:020}:10150:1"),
+                serde_json::to_vec(&legacy_app).unwrap()
+            ],
+        )
+        .unwrap();
+        let legacy_proto = serde_json::json!({
+            "minute": minute,
+            "uid": 10150u32,
+            "actual_action": 1u8,
+            "layer": "l4",
+            "protocol_id": 6u32,
+            "key": "tcp",
+            "counts": counts,
+        });
+        db.execute(
+            "INSERT INTO observation(kind, key, value) VALUES (7, ?1, ?2)",
+            rusqlite::params![
+                format!("{minute:020}:10150:1:l4:6"),
+                serde_json::to_vec(&legacy_proto).unwrap()
+            ],
+        )
+        .unwrap();
+        let legacy_l7 = serde_json::json!({
+            "minute": minute,
+            "uid": 10150u32,
+            "actual_action": 1u8,
+            "layer": "l7_none",
+            "protocol_id": 0u32,
+            "key": "",
+            "counts": counts,
+        });
+        db.execute(
+            "INSERT INTO observation(kind, key, value) VALUES (7, ?1, ?2)",
+            rusqlite::params![
+                format!("{minute:020}:10150:1:l7_none:0"),
+                serde_json::to_vec(&legacy_l7).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+
+    // 2. Open with uid->subject map: must auto-migrate schema 1 -> 2 losslessly.
+    let mut uid_map = HashMap::new();
+    uid_map.insert(10150u32, "android.app:com.example.browser".to_string());
+    let mut store = ObservationStore::open_with_subjects(&path, None, &uid_map).unwrap();
+    let expected_sid = fnv1a64_subject_id("android.app:com.example.browser");
+    let expected_key = format!("{minute:020}:android.app:com.example.browser:1");
+    assert_eq!(store.state.meta.schema, OBSERVATION_STORE_SCHEMA);
+    let migrated_app = store
+        .state
+        .applications
+        .get(&expected_key)
+        .expect("migrated application window key");
+    assert_eq!(migrated_app.subject, "android.app:com.example.browser");
+    assert_eq!(migrated_app.subject_id, expected_sid);
+    assert_eq!(migrated_app.raw_uid, Some(10150));
+    assert_eq!(migrated_app.counts.packets, [5, 3]);
+    assert_eq!(migrated_app.counts.bytes, [500, 300]);
+
+    // 3. Ingest a flow carrying 46-bit L7 protocol (tls=bit2, wireguard=bit11, websocket=bit42)
+    //    + ECH (bit43) + QUICv2 (bit44) + gRPC (bit45) + scope drop reason,
+    //    plus a FORWARD flow attributed to device.ip:192.168.1.50.
+    let bitmap_46 = (1u64 << 2) | (1u64 << 11) | (1u64 << 42) | (1u64 << 43) | (1u64 << 44) | (1u64 << 45);
+    let flow_ts = (minute + 65) * 1_000_000;
+    store.begin_generation(7).unwrap();
+    let mut tn = sakamoto_product_observation::TargetNames::default();
+    tn.available = true;
+    tn.sni.name = Some("api.example.com".into());
+    let app_rec = FlowRecord {
+        generation: 7,
+        slot: 1,
+        sequence: 1,
+        uid: 10150,
+        subject_id: expected_sid,
+        subject_kind: SUBJECT_KIND_APP,
+        network: 1,
+        family: 4,
+        protocol: 6,
+        origin_device_direction: 3,
+        ended: true,
+        incarnation: 101,
+        packets: [10, 8],
+        bytes: [1000, 800],
+        activity_utc_us: flow_ts,
+        ports: [51000, 443],
+        addresses: vec![10, 0, 0, 2, 93, 184, 216, 34],
+        attribution: [
+            Attribution {
+                valid: true,
+                segment: 1,
+                activity_utc_us: flow_ts,
+                policy_generation: 7,
+                policy_revision: 1,
+                policy_hash: 11,
+                winner: 65537,
+                uid: 10150,
+                subject_kind: SUBJECT_KIND_APP,
+                network: 1,
+                declared_action: 2,
+                actual_action: 2,
+                mode: 0,
+                scope_id: 7,
+                protocol_set: bitmap_46,
+                protocols_available: true,
+                scope_drop_reason: 1,
+                name: "limit-wireguard-ech".into(),
+                ..Default::default()
+            },
+            Attribution::default(),
+        ],
+        target_names: Some(tn),
+        ..Default::default()
+    };
+
+    let fwd_ts = (minute + 66) * 1_000_000;
+    let fwd_subject = "device.ip:192.168.1.50";
+    let fwd_rec = FlowRecord {
+        generation: 7,
+        slot: 2,
+        sequence: 1,
+        uid: u32::MAX,
+        subject_id: fnv1a64_subject_id(fwd_subject),
+        subject_kind: SUBJECT_KIND_DEVICE,
+        network: 1,
+        family: 4,
+        protocol: 17,
+        origin_device_direction: 2,
+        ended: true,
+        incarnation: 102,
+        packets: [4, 0],
+        bytes: [400, 0],
+        activity_utc_us: fwd_ts,
+        ports: [55000, 443],
+        addresses: vec![192, 168, 1, 50, 1, 1, 1, 1],
+        attribution: [
+            Attribution {
+                valid: true,
+                segment: 1,
+                activity_utc_us: fwd_ts,
+                policy_generation: 7,
+                policy_revision: 1,
+                policy_hash: 11,
+                uid: u32::MAX,
+                subject_kind: SUBJECT_KIND_DEVICE,
+                network: 1,
+                declared_action: 1,
+                actual_action: 1,
+                mode: 0,
+                protocol_set: 1u64 << 11,
+                protocols_available: true,
+                ..Default::default()
+            },
+            Attribution::default(),
+        ],
+        ..Default::default()
+    };
+    store.consume(&[app_rec, fwd_rec], fwd_ts).unwrap();
+    store.flush().unwrap();
+
+    // Filter by subject and by L7 protocol / ECH signal
+    let by_subject = store.query_activity_page(
+        &ActivityPageParams {
+            kind: ActivityKind::Connections,
+            keyword: None,
+            subject: Some("android.app:com.example.browser".into()),
+            l7_protocol: Some("ech".into()),
+            offset: 0,
+            limit: 10,
+        },
+        "live_store",
+    );
+    assert_eq!(by_subject.schema, OBSERVATION_STORE_SCHEMA);
+    assert_eq!(by_subject.total, 1);
+    let item = &by_subject.items[0];
+    assert_eq!(item.subject, "android.app:com.example.browser");
+    assert_eq!(item.subject_id, expected_sid);
+    assert_eq!(item.raw_uid, Some(10150));
+    assert!(item.l7_protocols.contains(&"tls".to_string()));
+    assert!(item.l7_protocols.contains(&"wireguard".to_string()));
+    assert!(item.l7_protocols.contains(&"websocket".to_string()));
+    assert!(item.ech_seen);
+    assert!(item.quic_v2_seen);
+    assert!(item.grpc_seen);
+    assert_eq!(item.scope_id, Some(7));
+    assert_eq!(item.scope_drop_reason.as_deref(), Some("rate_limited"));
+
+    let by_device = store.query_activity_page(
+        &ActivityPageParams {
+            kind: ActivityKind::Connections,
+            keyword: None,
+            subject: Some("device.ip:192.168.1.50".into()),
+            l7_protocol: Some("wireguard".into()),
+            offset: 0,
+            limit: 10,
+        },
+        "live_store",
+    );
+    assert_eq!(by_device.total, 1);
+    assert_eq!(by_device.items[0].subject, "device.ip:192.168.1.50");
+    assert_eq!(by_device.items[0].raw_uid, None);
+
+    // Reopen from disk and verify schema=2 persisted cleanly
+    store.close().unwrap();
+    drop(store);
+    let saved = ObservationStore::query_saved(&path).unwrap();
+    assert_eq!(saved["schema"].as_u64(), Some(2));
+    assert!(saved["application_windows"]
+        .as_object()
+        .unwrap()
+        .contains_key(&expected_key));
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn r1_forward_two_lan_devices_same_rule_keep_distinct_rule_windows_and_override_consistent() {
+    let root = std::env::temp_dir().join(format!("r1-fwd-rule-windows-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("store.sqlite");
+    let mut store = ObservationStore::open(&path).unwrap();
+
+    let ts = 1_700_000_000_000_000u64;
+    let make_fwd = |lan_ip: [u8; 4], slot: u32| {
+        let subj = format!(
+            "device.ip:{}.{}.{}.{}",
+            lan_ip[0], lan_ip[1], lan_ip[2], lan_ip[3]
+        );
+        FlowRecord {
+            generation: 1,
+            slot,
+            sequence: 1,
+            incarnation: u64::from(slot),
+            family: 4,
+            protocol: 6,
+            origin_device_direction: 4, // FORWARD
+            uid: u32::MAX,
+            subject_id: fnv1a64_subject_id(&subj),
+            subject_kind: SUBJECT_KIND_DEVICE,
+            addresses: vec![lan_ip[0], lan_ip[1], lan_ip[2], lan_ip[3], 1, 1, 1, 1],
+            ports: [51000, 443],
+            packets: [2, 0],
+            bytes: [200, 0],
+            ended: true,
+            activity_utc_us: ts,
+            attribution: [
+                Attribution {
+                    valid: true,
+                    segment: 1,
+                    activity_utc_us: ts,
+                    policy_generation: 1,
+                    policy_revision: 1,
+                    policy_hash: 42,
+                    winner: 100,
+                    uid: u32::MAX,
+                    declared_action: 2,
+                    actual_action: 2,
+                    subject_kind: SUBJECT_KIND_DEVICE,
+                    name: "shared-lan-rule".into(),
+                    ..Default::default()
+                },
+                Attribution::default(),
+            ],
+            ..Default::default()
+        }
+    };
+
+    store
+        .consume(
+            &[
+                make_fwd([192, 168, 1, 10], 101),
+                make_fwd([192, 168, 1, 11], 102),
+            ],
+            ts,
+        )
+        .unwrap();
+    store.flush().unwrap();
+
+    // Two LAN devices hitting the exact same rule MUST have 2 distinct RuleWindow entries
+    assert_eq!(store.state.rules.len(), 2);
+    let subjects: std::collections::BTreeSet<String> = store
+        .state
+        .rules
+        .values()
+        .map(|w| w.attribution.subject.clone())
+        .collect();
+    assert!(subjects.contains("device.ip:192.168.1.10"));
+    assert!(subjects.contains("device.ip:192.168.1.11"));
+
+    // Verify resolve_record_subject honors uid_override != record.uid and returns matching fnv1a64
+    let mut rec = FlowRecord::default();
+    rec.uid = 1000;
+    rec.subject_id = fnv1a64_subject_id("linux.app:org.example.orig");
+    rec.subject_kind = 1; // SUBJECT_KIND_APP
+    let (over_subj, over_sid, over_raw) = store.resolve_record_subject(&rec, Some(2000));
+    let expected_subj = default_uid_subject(2000);
+    assert_eq!(over_subj, expected_subj);
+    assert_eq!(over_sid, fnv1a64_subject_id(&expected_subj));
+    assert_eq!(over_raw, Some(2000));
+
+    // Verify validate_state rejects malformed short/non-numeric window keys without panicking
+    let mut bad_state = store.state.clone();
+    let sample_app = store.state.applications.values().next().cloned().unwrap();
+    bad_state.applications.insert("short".into(), sample_app);
+    assert!(ObservationStore::validate_state(&bad_state).is_err());
+
+    let mut bad_rule_state = store.state.clone();
+    let sample_rule = store.state.rules.values().next().cloned().unwrap();
+    bad_rule_state
+        .rules
+        .insert("0000000000000000000x:bad".into(), sample_rule);
+    assert!(ObservationStore::validate_state(&bad_rule_state).is_err());
+
+    store.close().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn same_subject_across_distinct_uids_ingests_rolls_up_and_projects_without_panic() {
+    let root = std::env::temp_dir().join(format!("r2-cross-uid-same-subject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("store.sqlite");
+    let mut store = ObservationStore::open(&path).unwrap();
+
+    let canonical = "android.app:com.example.multiuser".to_string();
+    let sid = fnv1a64_subject_id(&canonical);
+    store.register_subjects([(sid, canonical.clone())]);
+
+    let ts = 1_700_000_040_000_000u64; // aligned cleanly inside an hour
+    let make_record = |uid: u32, slot: u32, ts_us: u64| FlowRecord {
+        generation: 1,
+        slot,
+        sequence: 1,
+        incarnation: u64::from(slot),
+        uid,
+        subject_id: sid,
+        subject_kind: 1,
+        network: 1,
+        family: 4,
+        protocol: 6,
+        origin_device_direction: 3,
+        addresses: vec![10, 0, 0, 2, 1, 1, 1, 1],
+        ports: [50000 + (slot as u16), 443],
+        packets: [3, 2],
+        bytes: [300, 200],
+        ended: true,
+        activity_utc_us: ts_us,
+        attribution: [
+            Attribution {
+                valid: true,
+                segment: 1,
+                activity_utc_us: ts_us,
+                policy_generation: 1,
+                policy_revision: 1,
+                policy_hash: 77,
+                winner: 42,
+                uid,
+                declared_action: 2,
+                actual_action: 2,
+                subject_kind: 1,
+                name: "multiuser-rule".into(),
+                ..Default::default()
+            },
+            Attribution::default(),
+        ],
+        ..Default::default()
+    };
+
+    // 1. Two distinct UIDs resolving to the same canonical subject in the same minute
+    //    AND in a second minute within the same hour:
+    store
+        .consume(
+            &[
+                make_record(10150, 1, ts),
+                make_record(1010150, 2, ts),
+                make_record(10150, 3, ts + 60_000_000),
+            ],
+            ts + 60_000_000,
+        )
+        .unwrap();
+    store.flush().unwrap();
+
+    // First minute has 2 cross-UID flows -> harmonized uid == u32::MAX;
+    // Second minute has 1 flow from uid 10150 -> keeps uid == 10150.
+    assert_eq!(store.state.rules.len(), 2);
+    let min0 = (ts / 1_000_000 / 60) * 60;
+    let min1 = ((ts + 60_000_000) / 1_000_000 / 60) * 60;
+    let r0 = store
+        .state
+        .rules
+        .values()
+        .find(|w| w.minute == min0)
+        .unwrap();
+    assert_eq!(r0.attribution.subject, canonical);
+    assert_eq!(r0.attribution.subject_id, sid);
+    assert_eq!(r0.attribution.uid, u32::MAX);
+    assert_eq!(r0.counts.packets, [6, 0]);
+
+    // 2. Simulate an in-progress minutes->hours rollup where hours already holds a RuleWindow
+    //    with uid == 1010150 and minutes holds min1 with uid == 10150 for the SAME canonical subject.
+    //    query() invokes projected_tier_query -> WindowSet::merge -> MUST NOT panic!
+    let hour0 = (min0 / 3600) * 3600;
+    let mut existing_hour_rule = store
+        .state
+        .rules
+        .values()
+        .find(|w| w.minute == min1)
+        .unwrap()
+        .clone();
+    existing_hour_rule.minute = hour0;
+    existing_hour_rule.attribution.uid = 1010150;
+    let hkey = rule_window_key(
+        hour0,
+        &existing_hour_rule.attribution.subject,
+        existing_hour_rule.attribution.subject_id,
+        existing_hour_rule.attribution.network,
+        existing_hour_rule.attribution.policy_generation,
+        existing_hour_rule.attribution.policy_revision,
+        existing_hour_rule.attribution.policy_hash,
+        existing_hour_rule.attribution.winner,
+        existing_hour_rule.attribution.mode,
+        existing_hour_rule.attribution.declared_action,
+        existing_hour_rule.attribution.actual_action,
+    );
+    store.state.hours.rules.insert(hkey, existing_hour_rule);
+    store.state.meta.transition = Some(RetentionTransition::Rollup {
+        from: 3,
+        to: 9,
+        start: min1,
+    });
+
+    let q = store.query();
+    let hours_rules = q["hour_windows"]["rule_windows"]
+        .as_object()
+        .expect("hour_windows rule_windows object");
+    assert_eq!(hours_rules.len(), 1);
+    let rolled = hours_rules.values().next().unwrap();
+    assert_eq!(rolled["attribution"]["subject"], canonical);
+    assert_eq!(rolled["attribution"]["uid"], u32::MAX);
+
+    // Also test direct WindowSet::merge across distinct UIDs
+    let mut dst_ws = WindowSet::default();
+    let mut src_a = WindowSet::default();
+    let mut src_b = WindowSet::default();
+    let mut win_a = store.state.rules.values().find(|w| w.minute == min1).unwrap().clone();
+    win_a.attribution.uid = 10150;
+    let mut win_b = win_a.clone();
+    win_b.attribution.uid = 1010150;
+    src_a.rules.insert("k".into(), win_a);
+    src_b.rules.insert("k".into(), win_b);
+    dst_ws.merge(&src_a, hour0).unwrap();
+    dst_ws.merge(&src_b, hour0).unwrap();
+    assert_eq!(dst_ws.rules.len(), 1);
+    assert_eq!(dst_ws.rules.values().next().unwrap().attribution.uid, u32::MAX);
+
+    // Clear synthetic transition, flush & reopen to verify validate_state passes
+    store.state.meta.transition = None;
+    store.state.hours.rules.clear();
+    store.close().unwrap();
+    drop(store);
+    let mut reopened = ObservationStore::open(&path).unwrap();
+    assert_eq!(reopened.state.rules.len(), 2);
+    reopened.close().unwrap();
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn max_length_subject_with_extreme_numeric_fields_stays_within_192b_sqlite_limit() {
+    let root = std::env::temp_dir().join(format!("r2-192b-key-bound-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("store.sqlite");
+    let mut store = ObservationStore::open(&path).unwrap();
+
+    // 160-byte canonical subject (MAX_SUBJECT_LEN)
+    let long_subject = format!("android.app:{}", "a".repeat(160 - "android.app:".len()));
+    assert_eq!(long_subject.len(), 160);
+    let sid = fnv1a64_subject_id(&long_subject);
+    store.register_subjects([(sid, long_subject.clone())]);
+
+    // Verify key length invariants at u64::MAX / u32::MAX extremes
+    let max_app_key = app_window_key(u64::MAX, &long_subject, sid, u8::MAX);
+    let max_proto_key = protocol_window_key(
+        u64::MAX,
+        &long_subject,
+        sid,
+        u8::MAX,
+        ProtocolLayer::L7Unavailable,
+        u32::MAX,
+    );
+    let max_rule_key = rule_window_key(
+        u64::MAX,
+        &long_subject,
+        sid,
+        u32::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        1,
+        3,
+        3,
+    );
+    assert!(
+        max_app_key.len() <= 192,
+        "app_window_key exceeded 192B: {}",
+        max_app_key.len()
+    );
+    assert!(
+        max_proto_key.len() <= 192,
+        "protocol_window_key exceeded 192B: {}",
+        max_proto_key.len()
+    );
+    assert!(
+        max_rule_key.len() <= 192,
+        "rule_window_key exceeded 192B: {}",
+        max_rule_key.len()
+    );
+
+    // Full SQLite persistence + reopen round-trip with 160B subject and u64::MAX hash/gen/rev
+    let ts = 1_700_000_000_000_000u64;
+    let rec = FlowRecord {
+        generation: 1,
+        slot: 99,
+        sequence: 1,
+        incarnation: 99,
+        uid: 10150,
+        subject_id: sid,
+        subject_kind: 1,
+        network: u32::MAX,
+        family: 4,
+        protocol: 6,
+        origin_device_direction: 3,
+        addresses: vec![10, 0, 0, 2, 1, 1, 1, 1],
+        ports: [51000, 443],
+        packets: [1, 0],
+        bytes: [120, 0],
+        ended: true,
+        activity_utc_us: ts,
+        attribution: [
+            Attribution {
+                valid: true,
+                segment: 1,
+                activity_utc_us: ts,
+                policy_generation: u64::MAX,
+                policy_revision: u64::MAX,
+                policy_hash: u64::MAX,
+                winner: u64::MAX,
+                uid: 10150,
+                declared_action: 2,
+                actual_action: 2,
+                subject_kind: 1,
+                name: "extreme-long-subject-rule".into(),
+                ..Default::default()
+            },
+            Attribution::default(),
+        ],
+        ..Default::default()
+    };
+    store.consume(&[rec], ts).unwrap();
+    store.flush().unwrap();
+    assert_eq!(store.state.rules.len(), 1);
+    let stored_rule_key = store.state.rules.keys().next().unwrap();
+    assert!(stored_rule_key.len() <= 192);
+
+    store.close().unwrap();
+    drop(store);
+    let mut reopened = ObservationStore::open(&path).unwrap();
+    assert_eq!(reopened.state.rules.len(), 1);
+    assert_eq!(
+        reopened
+            .state
+            .rules
+            .values()
+            .next()
+            .unwrap()
+            .attribution
+            .subject,
+        long_subject
+    );
+    reopened.close().unwrap();
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn forward_wan_to_lan_reply_block_attributes_lan_device_ip_and_validate_state_checks_exact_keys() {
+    let root = std::env::temp_dir().join(format!("r2-forward-reply-and-validate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("store.sqlite");
+    let mut store = ObservationStore::open(&path).unwrap();
+    let ts = 1_700_000_000_000_000u64;
+
+    // FORWARD WAN->LAN reply packet: src_ip = 1.1.1.1 (WAN), dst_ip = 192.168.1.50 (LAN)
+    // C dataplane sets subject_kind = SUBJECT_KIND_DEVICE (3) and subject_id = fnv1a64("device.ip:192.168.1.50").
+    let lan_subject = "device.ip:192.168.1.50";
+    let lan_sid = fnv1a64_subject_id(lan_subject);
+    let rec = FlowRecord {
+        generation: 1,
+        slot: 501,
+        sequence: 1,
+        incarnation: 501,
+        uid: u32::MAX,
+        subject_id: lan_sid,
+        subject_kind: SUBJECT_KIND_DEVICE,
+        network: 1,
+        family: 4,
+        protocol: 6,
+        origin_device_direction: 4, // FORWARD
+        addresses: vec![1, 1, 1, 1, 192, 168, 1, 50],
+        ports: [443, 52000],
+        packets: [1, 0],
+        bytes: [80, 0],
+        ended: true,
+        activity_utc_us: ts,
+        attribution: [
+            Attribution {
+                valid: true,
+                segment: 1,
+                activity_utc_us: ts,
+                policy_generation: 1,
+                policy_revision: 1,
+                policy_hash: 11,
+                winner: 55,
+                uid: u32::MAX,
+                declared_action: 2,
+                actual_action: 2,
+                subject_kind: SUBJECT_KIND_DEVICE,
+                name: "fwd-reply-block".into(),
+                ..Default::default()
+            },
+            Attribution::default(),
+        ],
+        ..Default::default()
+    };
+
+    let (resolved_subj, resolved_sid, resolved_raw) = store.resolve_record_subject(&rec, None);
+    assert_eq!(
+        resolved_subj, lan_subject,
+        "WAN->LAN FORWARD reply must attribute to LAN dst_ip, not WAN src_ip"
+    );
+    assert_eq!(resolved_sid, lan_sid);
+    assert_eq!(resolved_raw, None);
+
+    store.consume(&[rec], ts).unwrap();
+    store.flush().unwrap();
+    let app_win = store.state.applications.values().next().unwrap();
+    assert_eq!(app_win.subject, lan_subject);
+    assert_eq!(app_win.subject_id, lan_sid);
+
+    // Exact key validation checks for applications & rules
+    let mut mismatched_app_key = store.state.clone();
+    let (_, win) = mismatched_app_key.applications.pop_first().unwrap();
+    let wrong_key = app_window_key(
+        win.minute,
+        "linux.uid:99999",
+        fnv1a64_subject_id("linux.uid:99999"),
+        win.actual_action,
+    );
+    mismatched_app_key.applications.insert(wrong_key, win);
+    assert!(ObservationStore::validate_state(&mismatched_app_key).is_err());
+
+    let mut invalid_rule_action = store.state.clone();
+    let (_, mut rwin) = invalid_rule_action.rules.pop_first().unwrap();
+    rwin.attribution.actual_action = 9;
+    let rkey = rule_window_key(
+        rwin.minute,
+        &rwin.attribution.subject,
+        rwin.attribution.subject_id,
+        rwin.attribution.network,
+        rwin.attribution.policy_generation,
+        rwin.attribution.policy_revision,
+        rwin.attribution.policy_hash,
+        rwin.attribution.winner,
+        rwin.attribution.mode,
+        rwin.attribution.declared_action,
+        rwin.attribution.actual_action,
+    );
+    invalid_rule_action.rules.insert(rkey, rwin);
+    assert!(ObservationStore::validate_state(&invalid_rule_action).is_err());
+
+    let mut invalid_rule_mode = store.state.clone();
+    let (_, mut rwin2) = invalid_rule_mode.rules.pop_first().unwrap();
+    rwin2.attribution.mode = 2;
+    let rkey2 = rule_window_key(
+        rwin2.minute,
+        &rwin2.attribution.subject,
+        rwin2.attribution.subject_id,
+        rwin2.attribution.network,
+        rwin2.attribution.policy_generation,
+        rwin2.attribution.policy_revision,
+        rwin2.attribution.policy_hash,
+        rwin2.attribution.winner,
+        rwin2.attribution.mode,
+        rwin2.attribution.declared_action,
+        rwin2.attribution.actual_action,
+    );
+    invalid_rule_mode.rules.insert(rkey2, rwin2);
+    assert!(ObservationStore::validate_state(&invalid_rule_mode).is_err());
+
+    store.close().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

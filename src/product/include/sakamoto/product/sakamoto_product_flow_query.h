@@ -25,6 +25,9 @@ typedef struct {
   product_observation_attribution_t attribution[2];
   product_flow_names_t target_names;
   product_flow_recognition_t recognition;
+  uint64_t subject_id;
+  uint8_t subject_kind;
+  uint8_t subject_reserved[7];
 } sakamoto_product_flow_entry_t;
 
 typedef struct {
@@ -43,11 +46,11 @@ typedef struct {
 #else
 #define SAKAMOTO_FLOW_ASSERT _Static_assert
 #endif
-SAKAMOTO_FLOW_ASSERT (sizeof (sakamoto_product_flow_entry_t) == 1704,
+SAKAMOTO_FLOW_ASSERT (sizeof (sakamoto_product_flow_entry_t) == 1720,
                       "flow query entry ABI");
 SAKAMOTO_FLOW_ASSERT (offsetof (sakamoto_product_flow_page_t, entries) == 1768,
                       "flow query page ABI");
-SAKAMOTO_FLOW_ASSERT (sizeof (sakamoto_product_flow_page_t) == 29032,
+SAKAMOTO_FLOW_ASSERT (sizeof (sakamoto_product_flow_page_t) == 29288,
                       "flow query page size");
 #undef SAKAMOTO_FLOW_ASSERT
 

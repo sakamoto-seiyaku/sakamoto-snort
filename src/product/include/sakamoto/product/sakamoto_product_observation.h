@@ -9,7 +9,9 @@
 #define PRODUCT_OBSERVATION_VERSION 8
 #define PRODUCT_FLOW_NAMES_VERSION 12
 #define PRODUCT_FLOW_RECOGNITION_VERSION 13
-#define PRODUCT_OBSERVATION_TRANSPORT_VERSION 13
+#define PRODUCT_FLOW_SUBJECT_VERSION 14
+#define PRODUCT_BLOCKED_SUBJECT_VERSION 15
+#define PRODUCT_OBSERVATION_TRANSPORT_VERSION 14
 #define PRODUCT_DNS_OBSERVATION_VERSION 9
 #define PRODUCT_DNS_TLS_OBSERVATION_VERSION 10
 /* DoH keeps the 1032-byte TLS record and names its former reserved bytes. */
@@ -25,7 +27,7 @@
 #define PRODUCT_OBSERVATION_DNS 16
 #define PRODUCT_OBSERVATION_CT_FASTPATH 32
 #define PRODUCT_OBSERVATION_END_IDLE 2 /* blocked END shares Flow EXPIRED value */
-#define PRODUCT_OBSERVATION_MAX_RECORD 1688
+#define PRODUCT_OBSERVATION_MAX_RECORD 1704
 #define PRODUCT_DNS_PROXY_RECORD 1U
 #define PRODUCT_DNS_PROXY_TRUNCATED 2U
 #define PRODUCT_DNS_PROXY_UPSTREAM_ANSWER 4U
@@ -60,11 +62,12 @@ typedef struct {
   /* Stable catalog bits at the time this segment's packets were counted.
    * Availability distinguishes no published label from no recognition fact. */
   uint64_t protocol_set;
-  uint8_t protocols_available, scope_drop_reason, protocol_padding[6];
+  uint8_t protocols_available, scope_drop_reason, subject_kind, protocol_padding[5];
 } product_observation_attribution_t;
 _Static_assert (sizeof (product_observation_attribution_t) == 160, "attribution ABI");
 _Static_assert (offsetof (product_observation_attribution_t, scope_id) == 140, "scope_id offset");
 _Static_assert (offsetof (product_observation_attribution_t, scope_drop_reason) == 153, "scope_drop_reason offset");
+_Static_assert (offsetof (product_observation_attribution_t, subject_kind) == 154, "subject_kind offset");
 
 /* Facts belong to the sampled cumulative boundary, independent of policy segments.
  * No request timeline or DNS association is represented here. */
@@ -105,20 +108,30 @@ typedef struct {
   uint32_t network;
   uint16_t ports[2];
   uint8_t family, protocol, origin_direction, last_direction, flow_direction,
-    end_reason, padding[2];
+    end_reason, subject_kind, padding;
   uint64_t activity_utc_us;
   product_observation_attribution_t attribution[2];
   uint8_t address[32];
 } product_observation_record_t;
 _Static_assert (sizeof (product_observation_record_t) == 480, "observation record ABI");
+_Static_assert (offsetof (product_observation_record_t, subject_kind) == 118, "record subject_kind offset");
 _Static_assert (offsetof (product_observation_record_t, address) == 448, "record addresses");
 
 typedef struct {
   product_observation_record_t flow; /* v12+ always retains all 32 address bytes */
   product_flow_names_t names;
   product_flow_recognition_t recognition;
+  uint64_t subject_id;
+  uint8_t subject_kind;
+  uint8_t subject_reserved[7];
 } product_named_observation_record_t;
-_Static_assert (sizeof (product_named_observation_record_t) == 1688, "named Flow ABI");
+_Static_assert (sizeof (product_named_observation_record_t) == 1704, "named Flow ABI");
+
+typedef struct {
+  product_observation_record_t flow;
+  uint64_t subject_id;
+} product_blocked_subject_record_t;
+_Static_assert (sizeof (product_blocked_subject_record_t) == 488, "blocked subject ABI");
 
 /* DNS query decisions share the existing owner channel and storage budget.
  * The original-path policy intent is recorded before Adapter Completion;

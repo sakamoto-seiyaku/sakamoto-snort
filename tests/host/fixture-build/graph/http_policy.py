@@ -19,6 +19,7 @@ def generate(directory, fault):
 typedef struct {
   u64 generation;
   product_flow_runtime_t *flow_pools[PRODUCT_GRAPH_WORKERS];
+  product_subject_map_t subject_map;
   u64 skimg2_evals;
   u64 skimg2_shadows;
   u64 skimg2_matches;

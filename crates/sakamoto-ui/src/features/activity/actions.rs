@@ -20,6 +20,8 @@ impl Store {
         let params = ActivityPageParams {
             kind,
             keyword: (!kw.trim().is_empty()).then(|| kw.trim().to_string()),
+            subject: None,
+            l7_protocol: None,
             offset,
             limit,
         };

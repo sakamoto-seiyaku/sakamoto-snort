@@ -14,6 +14,7 @@ mod receipt;
 mod standard;
 #[cfg(test)]
 mod tests;
+mod v2;
 mod validation;
 
 pub use direct::*;
@@ -22,13 +23,20 @@ pub use dns_presets::*;
 pub use document::*;
 pub use receipt::*;
 pub use standard::*;
+pub use v2::*;
 pub use validation::*;
 
-/// Canonical `sakamoto-config-v1` document format tag.
+/// Legacy `sakamoto-config-v1` document format tag (supported on import for migration).
 pub const CONFIG_FORMAT_V1: &str = "sakamoto-config-v1";
+
+/// Canonical `sakamoto-config-v2` document format tag (ADR-0014).
+pub const CONFIG_FORMAT_V2: &str = "sakamoto-config-v2";
 
 /// Schema version mirrored from `SAKAMOTO_RULE_CONFIG_SCHEMA`.
 pub const RULE_CONFIG_SCHEMA: u32 = 1;
+
+/// Canonical `sakamoto-config-v2` schema version (`CANONICAL_POLICY_SCHEMA = 4`).
+pub const RULE_CONFIG_SCHEMA_V2: u32 = 4;
 
 // Canonical Rust control-plane capacity bounds (ADR-0011; SKIMG002 <= 20 MiB).
 pub const RULE_CONFIG_MAX_RULES: usize = 65_536;
@@ -104,6 +112,8 @@ pub const PROTOCOL_UDP: u32 = 17;
 pub const PROTOCOL_ICMPV6: u32 = 58;
 pub const DIRECTION_ANY: u32 = 0;
 pub const DIRECTION_INPUT: u32 = 1;
+pub const DIRECTION_FORWARD: u32 = 2;
 pub const DIRECTION_OUTPUT: u32 = 3;
 pub const ACTION_ALLOW: u32 = 1;
 pub const ACTION_DROP: u32 = 2;
+pub const ACTION_REJECT: u32 = 3;

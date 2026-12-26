@@ -648,6 +648,8 @@ int product_flow_entry_enrich_uid (product_flow_runtime_t *pool,
     return product_flow_runtime_close(pool, slot, generation, incarnation,
         PRODUCT_FLOW_END_REPLACED) == PRODUCT_FLOW_ENTRY_STATUS_OK ? 2 : -1;
   entry->uid = uid;
+  entry->subject_id = 0;
+  entry->subject_kind = 0;
   entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
   entry->winner_rule_id = 0;
   entry->reason_id = 0;
@@ -1227,6 +1229,8 @@ product_flow_entry_observe_impl (
       entry->canonical_hash = assignment->canonical_hash;
       entry->origin_is_endpoint_a = assignment->source_is_a;
       entry->uid = packet->uid;
+      entry->subject_id = packet->subject_id;
+      entry->subject_kind = packet->subject_kind & 0x7U;
       entry->network_context = packet->network_context;
       entry->flow_origin_device_direction = packet->device_direction;
       entry->first_seen = packet->timestamp;
@@ -1258,6 +1262,11 @@ product_flow_entry_observe_impl (
   else
     {
       entry = &pool->slots[slot].entry;
+      if (entry->subject_id == 0 && packet->subject_id != 0)
+        {
+          entry->subject_id = packet->subject_id;
+          entry->subject_kind = packet->subject_kind & 0x7U;
+        }
       pool->stats.reuse_count++;
       pool->stats.protocol[protocol].hits++;
       observation->reused = 1U;

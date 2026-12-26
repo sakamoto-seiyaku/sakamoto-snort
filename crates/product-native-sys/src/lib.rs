@@ -7,10 +7,13 @@ pub mod transport;
 
 pub use rules::{
     DnsConfig, DnsConfigRequest, DnsConfigStatus, DnsEndpoint, DnsException, DnsRoute,
-    Skimg2PublishResult,
+    Skimg2PublishResult, SubjectMapEntry, DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT,
+    SUBJECT_MAP_FLAG_BEGIN, SUBJECT_MAP_FLAG_COMMIT, SUBJECT_MAP_MAX_IDS_PER_UID,
 };
 use std::os::raw::c_uint;
 
+pub const SUBJECT_PLATFORM_LINUX: u8 = 0;
+pub const SUBJECT_PLATFORM_ANDROID: u8 = 1;
 pub const VAPI_ENABLED: bool = cfg!(product_vapi);
 
 #[repr(C)]
@@ -303,6 +306,16 @@ unsafe extern "C" {
         flush_slot_mask: u32,
         out_active_enabled: *mut u8,
         out_flushed_entries: *mut u32,
+    ) -> c_uint;
+    pub fn sakamoto_product_session_publish_subject_map(
+        session: *mut ProductSession,
+        expected_generation: u64,
+        revision: u64,
+        platform: u8,
+        entries: *const crate::SubjectMapEntry,
+        count: u32,
+        out_active_revision: *mut u64,
+        out_entry_count: *mut u32,
     ) -> c_uint;
     pub fn sakamoto_product_session_publish_network(
         session: *mut ProductSession,

@@ -6,10 +6,11 @@ use super::model::{
     CanonicalRuleAction, CanonicalRuleSpec, IP_MAX_ENTRIES, IP_MAX_LISTS,
 };
 use sakamoto_control_ipc::{
-    parse_domain_list_entry, DOMAIN_MATCH_EXACT, DOMAIN_MAX_ENTRIES, DOMAIN_NAME_MAX_LEN,
-    PROTOCOL_TCP, PROTOCOL_UDP, RULE_CONFIG_COMPILE, RULE_CONFIG_CONFLICT, RULE_CONFIG_CYCLE,
-    RULE_CONFIG_INVALID, RULE_CONFIG_KIND_GROUP, RULE_CONFIG_KIND_RULE, RULE_CONFIG_LIMIT,
-    RULE_CONFIG_MAX_BINDINGS, RULE_CONFIG_MAX_DEPTH, RULE_CONFIG_MAX_EDGES,
+    l7_protocol_catalog_bit, parse_domain_list_entry, parse_subject, subject_id, ParsedSubject,
+    TargetPlatform, DOMAIN_MATCH_EXACT, DOMAIN_MAX_ENTRIES, DOMAIN_NAME_MAX_LEN, PROTOCOL_ICMP,
+    PROTOCOL_ICMPV6, PROTOCOL_TCP, PROTOCOL_UDP, RULE_CONFIG_COMPILE, RULE_CONFIG_CONFLICT,
+    RULE_CONFIG_CYCLE, RULE_CONFIG_INVALID, RULE_CONFIG_KIND_GROUP, RULE_CONFIG_KIND_RULE,
+    RULE_CONFIG_LIMIT, RULE_CONFIG_MAX_BINDINGS, RULE_CONFIG_MAX_DEPTH, RULE_CONFIG_MAX_EDGES,
     RULE_CONFIG_MAX_EXPANSION, RULE_CONFIG_MAX_GROUPS, RULE_CONFIG_MODE_CONFLICT,
     RULE_CONFIG_MODE_ENFORCE, RULE_CONFIG_MODE_OBSERVE, RULE_CONFIG_REFERENCE,
     RULE_CONFIG_UNSUPPORTED, UID_ANY,
@@ -17,7 +18,7 @@ use sakamoto_control_ipc::{
 use skimg::v2::{
     ActionSpec, DomainEntrySpec, IpEntrySpec, Pred, RuleSpec, Skimg2ExternalCompiler, SubjectKey,
     ACCESS_ALLOW, ACCESS_DROP, ACCESS_REJECT, DOMAIN_FLAG_EXACT, MODE_ENFORCE, MODE_SHADOW,
-    POS_POST, POS_PRE, SUBJECT_ANY, SUBJECT_UID,
+    POS_POST, POS_PRE, SUBJECT_ANY, SUBJECT_APP, SUBJECT_DEVICE, SUBJECT_SUBNET,
 };
 use skimg::ResourceScope;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -49,11 +50,8 @@ pub struct CompileSummary {
 }
 
 fn app_protocol_catalog_bit(catalog_id: u32) -> Option<u16> {
-    if (1001..=1020).contains(&catalog_id) {
-        Some((catalog_id - 1001) as u16)
-    } else {
-        None
-    }
+    let cid = u16::try_from(catalog_id).ok()?;
+    l7_protocol_catalog_bit(cid).map(|b| b as u16)
 }
 
 struct CompiledExpr {
@@ -181,13 +179,17 @@ fn compile_pred_expr(
             Ok(Pred::Family(*family))
         }
         CanonicalPredExpr::Protocol { protocol } => {
-            if *protocol != PROTOCOL_TCP as u8 && *protocol != PROTOCOL_UDP as u8 {
+            if u32::from(*protocol) != PROTOCOL_TCP
+                && u32::from(*protocol) != PROTOCOL_UDP
+                && u32::from(*protocol) != PROTOCOL_ICMP
+                && u32::from(*protocol) != PROTOCOL_ICMPV6
+            {
                 return Err("unsupported PROTOCOL operand".into());
             }
             Ok(Pred::Protocol(*protocol))
         }
         CanonicalPredExpr::Direction { direction } => {
-            if *direction != 1 && *direction != 3 {
+            if *direction != 1 && *direction != 2 && *direction != 3 {
                 return Err("invalid DIRECTION operand".into());
             }
             Ok(Pred::Direction(*direction))
@@ -256,11 +258,12 @@ fn compile_pred_expr(
     }
 }
 
-pub(crate) fn rule_spec_pred_compiles(spec: &CanonicalRuleSpec) -> bool {
-    compile_rule_spec_pred(spec).is_ok()
-}
-
-fn compile_rule_spec_pred(spec: &CanonicalRuleSpec) -> Result<CompiledExpr, String> {
+fn compile_rule_spec_pred_with_inlines(
+    spec: &CanonicalRuleSpec,
+    inline_domain_set_id: Option<u32>,
+    inline_src_ip_set_id: Option<u32>,
+    inline_dst_ip_set_id: Option<u32>,
+) -> Result<CompiledExpr, String> {
     let mut terms: Vec<Pred> = Vec::new();
     let mut is_post = false;
     let mut domain_list_refs = Vec::new();
@@ -272,36 +275,68 @@ fn compile_rule_spec_pred(spec: &CanonicalRuleSpec) -> Result<CompiledExpr, Stri
         }
         terms.push(Pred::Family(f));
     }
+    let mut src_ip_preds = Vec::new();
     if let Some(c) = &spec.src_cidr {
         c.validate()?;
         match *c {
             CanonicalCidr::V4 { addr, prefix } => {
                 if prefix > 0 {
-                    terms.push(Pred::SrcCidr4(addr.octets(), prefix));
+                    src_ip_preds.push(Pred::SrcCidr4(addr.octets(), prefix));
                 }
             }
             CanonicalCidr::V6 { addr, prefix } => {
                 if prefix > 0 {
-                    terms.push(Pred::SrcCidr6(addr.octets(), prefix));
+                    src_ip_preds.push(Pred::SrcCidr6(addr.octets(), prefix));
                 }
             }
         }
     }
+    for &lid in &spec.src_ip_lists {
+        ip_list_refs.push(lid);
+        src_ip_preds.push(Pred::SrcIpSet(lid));
+    }
+    if let Some(synth_id) = inline_src_ip_set_id {
+        src_ip_preds.push(Pred::SrcIpSet(synth_id));
+    }
+    if !src_ip_preds.is_empty() {
+        terms.push(if src_ip_preds.len() == 1 {
+            src_ip_preds.pop().unwrap()
+        } else {
+            fold_nary(src_ip_preds, false)?
+        });
+    }
+
+    let mut dst_ip_preds = Vec::new();
     if let Some(c) = &spec.dst_cidr {
         c.validate()?;
         match *c {
             CanonicalCidr::V4 { addr, prefix } => {
                 if prefix > 0 {
-                    terms.push(Pred::DstCidr4(addr.octets(), prefix));
+                    dst_ip_preds.push(Pred::DstCidr4(addr.octets(), prefix));
                 }
             }
             CanonicalCidr::V6 { addr, prefix } => {
                 if prefix > 0 {
-                    terms.push(Pred::DstCidr6(addr.octets(), prefix));
+                    dst_ip_preds.push(Pred::DstCidr6(addr.octets(), prefix));
                 }
             }
         }
     }
+    for &lid in &spec.dst_ip_lists {
+        ip_list_refs.push(lid);
+        dst_ip_preds.push(Pred::DstIpSet(lid));
+    }
+    if let Some(synth_id) = inline_dst_ip_set_id {
+        dst_ip_preds.push(Pred::DstIpSet(synth_id));
+    }
+    if !dst_ip_preds.is_empty() {
+        terms.push(if dst_ip_preds.len() == 1 {
+            dst_ip_preds.pop().unwrap()
+        } else {
+            fold_nary(dst_ip_preds, false)?
+        });
+    }
+
     if let Some(p) = spec.protocol {
         terms.push(Pred::Protocol(p));
     }
@@ -314,40 +349,95 @@ fn compile_rule_spec_pred(spec: &CanonicalRuleSpec) -> Result<CompiledExpr, Stri
     if let Some(idx) = spec.ifindex {
         terms.push(Pred::Ifindex(idx));
     }
+    let mut src_port_preds = Vec::new();
     if let Some(r) = &spec.src_ports {
         r.validate()?;
         if r.first != 0 || r.last != 65535 {
-            terms.push(Pred::SrcPortRange(r.first, r.last));
+            src_port_preds.push(Pred::SrcPortRange(r.first, r.last));
         }
     }
+    for r in &spec.extra_src_ports {
+        r.validate()?;
+        if r.first != 0 || r.last != 65535 {
+            src_port_preds.push(Pred::SrcPortRange(r.first, r.last));
+        }
+    }
+    if !src_port_preds.is_empty() {
+        terms.push(if src_port_preds.len() == 1 {
+            src_port_preds.pop().unwrap()
+        } else {
+            fold_nary(src_port_preds, false)?
+        });
+    }
+    let mut dst_port_preds = Vec::new();
     if let Some(r) = &spec.dst_ports {
         r.validate()?;
         if r.first != 0 || r.last != 65535 {
-            terms.push(Pred::DstPortRange(r.first, r.last));
+            dst_port_preds.push(Pred::DstPortRange(r.first, r.last));
         }
     }
+    for r in &spec.extra_dst_ports {
+        r.validate()?;
+        if r.first != 0 || r.last != 65535 {
+            dst_port_preds.push(Pred::DstPortRange(r.first, r.last));
+        }
+    }
+    if !dst_port_preds.is_empty() {
+        terms.push(if dst_port_preds.len() == 1 {
+            dst_port_preds.pop().unwrap()
+        } else {
+            fold_nary(dst_port_preds, false)?
+        });
+    }
+
+    // Intra-group OR across L7 protocols (`["tls", "quic"]`), ANDed with
+    // extended handshake signals (`ech_only`, `quic_v2`, `grpc`).
+    let mut l7_or_preds = Vec::new();
+    let mut signal_and_preds = Vec::new();
     for &cid in &spec.app_protocols {
         let bit = app_protocol_catalog_bit(u32::from(cid))
             .ok_or("unknown application protocol catalog id")?;
         is_post = true;
-        terms.push(Pred::AppProtocol(bit));
+        match cid {
+            sakamoto_control_ipc::PROTOCOL_ID_ECH_SEEN
+            | sakamoto_control_ipc::PROTOCOL_ID_QUIC_V2_SEEN
+            | sakamoto_control_ipc::PROTOCOL_ID_GRPC_SEEN => {
+                signal_and_preds.push(Pred::AppProtocol(bit));
+            }
+            _ => l7_or_preds.push(Pred::AppProtocol(bit)),
+        }
     }
+    if !l7_or_preds.is_empty() {
+        terms.push(if l7_or_preds.len() == 1 {
+            l7_or_preds.pop().unwrap()
+        } else {
+            fold_nary(l7_or_preds, false)?
+        });
+    }
+    terms.extend(signal_and_preds);
+
+    // Intra-group OR across domain selector terms (named domain lists, inline
+    // domains, and `sni_absent`).
+    let mut domain_or_preds = Vec::new();
     for &lid in &spec.domain_lists {
         is_post = true;
         domain_list_refs.push(lid);
-        terms.push(Pred::DomainSet(lid));
+        domain_or_preds.push(Pred::DomainSet(lid));
     }
-    for &lid in &spec.src_ip_lists {
-        ip_list_refs.push(lid);
-        terms.push(Pred::SrcIpSet(lid));
-    }
-    for &lid in &spec.dst_ip_lists {
-        ip_list_refs.push(lid);
-        terms.push(Pred::DstIpSet(lid));
+    if let Some(synth_id) = inline_domain_set_id {
+        is_post = true;
+        domain_or_preds.push(Pred::DomainSet(synth_id));
     }
     if spec.sni_absent {
         is_post = true;
-        terms.push(Pred::SniAbsent);
+        domain_or_preds.push(Pred::SniAbsent);
+    }
+    if !domain_or_preds.is_empty() {
+        terms.push(if domain_or_preds.len() == 1 {
+            domain_or_preds.pop().unwrap()
+        } else {
+            fold_nary(domain_or_preds, false)?
+        });
     }
     if let Some(st) = spec.ct_state {
         if !(1..=3).contains(&st) {
@@ -460,7 +550,9 @@ fn expand_members(
 #[derive(Clone)]
 struct ParsedSourceRule {
     version: u64,
-    uid: u32,
+    subject_key: Option<SubjectKey>,
+    inactive: bool,
+    observe: bool,
     priority: u32,
     order: u32,
     reason_id: u32,
@@ -469,6 +561,75 @@ struct ParsedSourceRule {
     pred: Option<Pred>,
     base_is_post: bool,
     name: String,
+}
+
+fn subnet_subject_pred(cidr: &str) -> Result<Pred, String> {
+    let parsed = sakamoto_control_ipc::IpCidr::parse(cidr)
+        .map_err(|_| format!("invalid subnet CIDR '{cidr}'"))?;
+    let (src_pred, dst_pred) = match parsed.family {
+        sakamoto_control_ipc::IpFamily::V4 => {
+            let ip: [u8; 4] = parsed.address[..4].try_into().unwrap();
+            let prefix = parsed.prefix as u8;
+            (Pred::SrcCidr4(ip, prefix), Pred::DstCidr4(ip, prefix))
+        }
+        sakamoto_control_ipc::IpFamily::V6 => {
+            let prefix = parsed.prefix as u8;
+            (
+                Pred::SrcCidr6(parsed.address, prefix),
+                Pred::DstCidr6(parsed.address, prefix),
+            )
+        }
+        sakamoto_control_ipc::IpFamily::Any => return Err("wildcard subnet invalid".into()),
+    };
+    Ok(Pred::Or(vec![
+        src_pred,
+        Pred::And(vec![Pred::FlowDirection(2), dst_pred]),
+    ]))
+}
+
+fn compile_subject_binding(
+    raw_subject: Option<&str>,
+    platform: TargetPlatform,
+) -> Result<(Option<SubjectKey>, Option<Pred>, bool), String> {
+    let Some(raw) = raw_subject else {
+        return Ok((None, None, false));
+    };
+    let parsed = parse_subject(raw)?;
+    if parsed.is_foreign_for(platform) {
+        return Ok((None, None, true));
+    }
+    match &parsed {
+        ParsedSubject::DeviceIp(_) => Ok((
+            Some(SubjectKey {
+                kind: SUBJECT_DEVICE,
+                id: parsed.subject_id(),
+            }),
+            None,
+            false,
+        )),
+        ParsedSubject::Subnet {
+            network,
+            prefix_len,
+        } => {
+            let cidr = format!("{network}/{prefix_len}");
+            Ok((
+                Some(SubjectKey {
+                    kind: SUBJECT_SUBNET,
+                    id: 0,
+                }),
+                Some(subnet_subject_pred(&cidr)?),
+                false,
+            ))
+        }
+        _ => Ok((
+            Some(SubjectKey {
+                kind: SUBJECT_APP,
+                id: parsed.subject_id(),
+            }),
+            None,
+            false,
+        )),
+    }
 }
 
 fn to_skimg_scope(s: &CanonicalResourceScope) -> ResourceScope {
@@ -489,6 +650,20 @@ pub fn compile_canonical_to_skimg2(
     config: &CanonicalPolicyConfig,
     scratch_parent: &Path,
     output_path: &Path,
+) -> Result<CompileSummary, CompileFailure> {
+    compile_canonical_to_skimg2_for_platform(
+        config,
+        scratch_parent,
+        output_path,
+        TargetPlatform::current(),
+    )
+}
+
+pub fn compile_canonical_to_skimg2_for_platform(
+    config: &CanonicalPolicyConfig,
+    scratch_parent: &Path,
+    output_path: &Path,
+    platform: TargetPlatform,
 ) -> Result<CompileSummary, CompileFailure> {
     if config.groups.len() > RULE_CONFIG_MAX_GROUPS
         || config.edges.len() > RULE_CONFIG_MAX_EDGES
@@ -653,13 +828,19 @@ pub fn compile_canonical_to_skimg2(
     }
 
     // 3. Compile structured CanonicalRule specs directly into SKIMG2 Pred AST.
+    let mut next_synthetic_domain_list = config.lists.len() as u32;
+    let mut next_synthetic_ip_list = config.ip_lists.len() as u32;
     let mut parsed_rules: Vec<ParsedSourceRule> = Vec::with_capacity(config.rules.len());
     for (idx, r) in config.rules.iter().enumerate() {
         r.spec.validate().map_err(|e| {
             CompileFailure::new(RULE_CONFIG_INVALID, Some(idx), format!("rule[{idx}]: {e}"))
         })?;
         if let Some(proto) = r.spec.protocol {
-            if u32::from(proto) != PROTOCOL_TCP && u32::from(proto) != PROTOCOL_UDP {
+            if u32::from(proto) != PROTOCOL_TCP
+                && u32::from(proto) != PROTOCOL_UDP
+                && u32::from(proto) != PROTOCOL_ICMP
+                && u32::from(proto) != PROTOCOL_ICMPV6
+            {
                 return Err(CompileFailure::new(
                     RULE_CONFIG_UNSUPPORTED,
                     Some(idx),
@@ -667,7 +848,190 @@ pub fn compile_canonical_to_skimg2(
                 ));
             }
         }
-        let compiled = compile_rule_spec_pred(&r.spec).map_err(|e| {
+        let (subject_key, subnet_pred, is_foreign) =
+            compile_subject_binding(r.spec.subject.as_deref(), platform).map_err(|e| {
+                CompileFailure::new(RULE_CONFIG_INVALID, Some(idx), format!("rule[{idx}]: {e}"))
+            })?;
+        let inactive = !r.spec.enabled || r.spec.foreign_platform_inactive || is_foreign;
+
+        if let Some(sid) = r.scope_id {
+            if !scope_ids.contains(&sid) {
+                return Err(CompileFailure::new(
+                    RULE_CONFIG_REFERENCE,
+                    Some(idx),
+                    format!("rule[{idx}]: references unknown scope_id {sid}"),
+                ));
+            }
+        }
+
+        // Stream inline domain selector entries into a synthetic domain set if active.
+        let mut inline_domain_set_id: Option<u32> = None;
+        if !inactive && !r.spec.inline_domains.is_empty() {
+            let synth_id = next_synthetic_domain_list;
+            next_synthetic_domain_list = next_synthetic_domain_list.saturating_add(1);
+            for (d_idx, raw_entry) in r.spec.inline_domains.iter().enumerate() {
+                let (flags, raw_name) = if let Some(rest) = raw_entry.strip_prefix("*.") {
+                    (0u16, rest)
+                } else if raw_entry.contains(' ') {
+                    let (mode, name) =
+                        parse_domain_list_entry(sakamoto_control_ipc::DomainListSyntax::Native, raw_entry)
+                            .map_err(|e| {
+                                CompileFailure::new(
+                                    RULE_CONFIG_INVALID,
+                                    Some(idx),
+                                    format!("rule[{idx}].inline_domains[{d_idx}]: {e}"),
+                                )
+                            })?;
+                    (
+                        if mode.raw() == DOMAIN_MATCH_EXACT {
+                            DOMAIN_FLAG_EXACT
+                        } else {
+                            0
+                        },
+                        name,
+                    )
+                } else {
+                    (DOMAIN_FLAG_EXACT, raw_entry.as_str())
+                };
+                let normalized = normalize_domain_name(raw_name).map_err(|e| {
+                    CompileFailure::new(
+                        RULE_CONFIG_INVALID,
+                        Some(idx),
+                        format!("rule[{idx}].inline_domains[{d_idx}]: {e}"),
+                    )
+                })?;
+                if !dedup.insert((synth_id, flags, normalized.clone())) {
+                    continue;
+                }
+                if domain_count as usize >= DOMAIN_MAX_ENTRIES {
+                    return Err(CompileFailure::new(
+                        RULE_CONFIG_LIMIT,
+                        Some(idx),
+                        format!("domain entries exceed limit {DOMAIN_MAX_ENTRIES}"),
+                    ));
+                }
+                compiler
+                    .add_domain(
+                        &normalized,
+                        DomainEntrySpec {
+                            flags,
+                            service_id: 0,
+                            set_ids: vec![synth_id],
+                        },
+                    )
+                    .map_err(|e| {
+                        CompileFailure::new(
+                            RULE_CONFIG_INVALID,
+                            Some(idx),
+                            format!("rule[{idx}].inline_domains[{d_idx}]: {e}"),
+                        )
+                    })?;
+                domain_count += 1;
+            }
+            inline_domain_set_id = Some(synth_id);
+        }
+
+        // Stream inline src/dst IP CIDRs into synthetic IP sets if active.
+        let mut inline_src_ip_set_id: Option<u32> = None;
+        if !inactive && !r.spec.inline_src_ips.is_empty() {
+            let synth_id = next_synthetic_ip_list;
+            next_synthetic_ip_list = next_synthetic_ip_list.saturating_add(1);
+            for (c_idx, raw_cidr) in r.spec.inline_src_ips.iter().enumerate() {
+                let cidr = (*raw_cidr).normalized().map_err(|e| {
+                    CompileFailure::new(
+                        RULE_CONFIG_INVALID,
+                        Some(idx),
+                        format!("rule[{idx}].inline_src_ips[{c_idx}]: {e}"),
+                    )
+                })?;
+                if !ip_dedup.insert((synth_id, cidr)) {
+                    continue;
+                }
+                if ip_count >= IP_MAX_ENTRIES {
+                    return Err(CompileFailure::new(
+                        RULE_CONFIG_LIMIT,
+                        Some(idx),
+                        format!("ip list entries exceed limit {IP_MAX_ENTRIES}"),
+                    ));
+                }
+                let entry_spec = IpEntrySpec {
+                    flags: 0,
+                    geo_or_tag: 0,
+                    set_ids: vec![synth_id],
+                };
+                match cidr {
+                    CanonicalCidr::V4 { addr, prefix } => {
+                        compiler.add_ipv4(addr, prefix, entry_spec)
+                    }
+                    CanonicalCidr::V6 { addr, prefix } => {
+                        compiler.add_ipv6(addr, prefix, entry_spec)
+                    }
+                }
+                .map_err(|e| {
+                    CompileFailure::new(
+                        RULE_CONFIG_INVALID,
+                        Some(idx),
+                        format!("rule[{idx}].inline_src_ips[{c_idx}]: {e}"),
+                    )
+                })?;
+                ip_count += 1;
+            }
+            inline_src_ip_set_id = Some(synth_id);
+        }
+        let mut inline_dst_ip_set_id: Option<u32> = None;
+        if !inactive && !r.spec.inline_dst_ips.is_empty() {
+            let synth_id = next_synthetic_ip_list;
+            next_synthetic_ip_list = next_synthetic_ip_list.saturating_add(1);
+            for (c_idx, raw_cidr) in r.spec.inline_dst_ips.iter().enumerate() {
+                let cidr = (*raw_cidr).normalized().map_err(|e| {
+                    CompileFailure::new(
+                        RULE_CONFIG_INVALID,
+                        Some(idx),
+                        format!("rule[{idx}].inline_dst_ips[{c_idx}]: {e}"),
+                    )
+                })?;
+                if !ip_dedup.insert((synth_id, cidr)) {
+                    continue;
+                }
+                if ip_count >= IP_MAX_ENTRIES {
+                    return Err(CompileFailure::new(
+                        RULE_CONFIG_LIMIT,
+                        Some(idx),
+                        format!("ip list entries exceed limit {IP_MAX_ENTRIES}"),
+                    ));
+                }
+                let entry_spec = IpEntrySpec {
+                    flags: 0,
+                    geo_or_tag: 0,
+                    set_ids: vec![synth_id],
+                };
+                match cidr {
+                    CanonicalCidr::V4 { addr, prefix } => {
+                        compiler.add_ipv4(addr, prefix, entry_spec)
+                    }
+                    CanonicalCidr::V6 { addr, prefix } => {
+                        compiler.add_ipv6(addr, prefix, entry_spec)
+                    }
+                }
+                .map_err(|e| {
+                    CompileFailure::new(
+                        RULE_CONFIG_INVALID,
+                        Some(idx),
+                        format!("rule[{idx}].inline_dst_ips[{c_idx}]: {e}"),
+                    )
+                })?;
+                ip_count += 1;
+            }
+            inline_dst_ip_set_id = Some(synth_id);
+        }
+
+        let mut compiled = compile_rule_spec_pred_with_inlines(
+            &r.spec,
+            inline_domain_set_id,
+            inline_src_ip_set_id,
+            inline_dst_ip_set_id,
+        )
+        .map_err(|e| {
             CompileFailure::new(RULE_CONFIG_COMPILE, Some(idx), format!("rule[{idx}]: {e}"))
         })?;
         for &list_ref in &compiled.domain_list_refs {
@@ -694,28 +1058,54 @@ pub fn compile_canonical_to_skimg2(
                 ));
             }
         }
-        if let Some(sid) = r.scope_id {
-            if !scope_ids.contains(&sid) {
-                return Err(CompileFailure::new(
-                    RULE_CONFIG_REFERENCE,
-                    Some(idx),
-                    format!("rule[{idx}]: references unknown scope_id {sid}"),
-                ));
-            }
+
+        // FORWARD device/subnet bindings require flow_observe to resolve ORIGIN vs
+        // REPLY (so WAN->LAN reply packets match LAN client IP in dst_addr).
+        if subject_key.is_some_and(|sk| sk.kind == SUBJECT_DEVICE || sk.kind == SUBJECT_SUBNET) {
+            compiled.is_post = true;
         }
+
+        let mut extra_terms: Vec<Pred> = Vec::new();
+        if let Some(sp) = subnet_pred {
+            compiled.is_post = true;
+            extra_terms.push(sp);
+        }
+
+        let combined_pred = if extra_terms.is_empty() {
+            compiled.pred
+        } else {
+            let mut all = Vec::with_capacity(extra_terms.len() + 1);
+            if !matches!(compiled.pred, Pred::True) {
+                all.push(compiled.pred);
+            }
+            all.extend(extra_terms);
+            fold_nary(all, true).map_err(|e| {
+                CompileFailure::new(RULE_CONFIG_COMPILE, Some(idx), format!("rule[{idx}]: {e}"))
+            })?
+        };
+        if pred_depth(&combined_pred) > skimg::v2::MAX_PRED_DEPTH {
+            return Err(CompileFailure::new(
+                RULE_CONFIG_COMPILE,
+                Some(idx),
+                format!("rule[{idx}]: predicate exceeds SKIMG002 max depth"),
+            ));
+        }
+
         let access = match r.spec.action {
             CanonicalRuleAction::Allow => ACCESS_ALLOW,
             CanonicalRuleAction::Drop => ACCESS_DROP,
             CanonicalRuleAction::Reject => ACCESS_REJECT,
         };
-        let pred = if matches!(compiled.pred, Pred::True) {
+        let pred = if matches!(combined_pred, Pred::True) {
             None
         } else {
-            Some(compiled.pred)
+            Some(combined_pred)
         };
         parsed_rules.push(ParsedSourceRule {
             version: r.version,
-            uid: r.spec.uid,
+            subject_key,
+            inactive,
+            observe: r.spec.observe,
             priority: r.spec.priority,
             order: r.spec.order,
             reason_id: r.spec.reason_id,
@@ -818,8 +1208,8 @@ pub fn compile_canonical_to_skimg2(
             }
         } else {
             SubjectKey {
-                kind: SUBJECT_UID,
-                id: u64::from(buid),
+                kind: SUBJECT_APP,
+                id: subject_id(&platform.uid_subject(buid)),
             }
         };
         let sk_mode = if bmode == RULE_CONFIG_MODE_OBSERVE {
@@ -829,8 +1219,14 @@ pub fn compile_canonical_to_skimg2(
         };
 
         for ridx in selected {
+            if parsed_rules[ridx].inactive {
+                continue;
+            }
             rule_explicitly_bound[ridx] = true;
-            if sk_mode == MODE_SHADOW && buid != UID_ANY && parsed_rules[ridx].uid == buid {
+            if sk_mode == MODE_SHADOW
+                && buid != UID_ANY
+                && parsed_rules[ridx].subject_key == Some(subject)
+            {
                 return Err(CompileFailure::new(
                     RULE_CONFIG_MODE_CONFLICT,
                     Some(ridx),
@@ -854,21 +1250,21 @@ pub fn compile_canonical_to_skimg2(
     }
 
     for (ridx, r) in parsed_rules.iter().enumerate() {
-        if r.uid != UID_ANY {
-            let subject = SubjectKey {
-                kind: SUBJECT_UID,
-                id: u64::from(r.uid),
-            };
+        if r.inactive {
+            continue;
+        }
+        let direct_mode = if r.observe { MODE_SHADOW } else { MODE_ENFORCE };
+        if let Some(subject) = r.subject_key {
             if let Some(&prev_mode) = subject_rule_modes.get(&(subject, ridx)) {
-                if prev_mode != MODE_ENFORCE {
+                if prev_mode != direct_mode {
                     return Err(CompileFailure::new(
                         RULE_CONFIG_MODE_CONFLICT,
                         Some(ridx),
-                        format!("rule[{ridx}] mode conflict with direct uid {}", r.uid),
+                        format!("rule[{ridx}] mode conflict with direct subject {subject:?}"),
                     ));
                 }
             } else {
-                subject_rule_modes.insert((subject, ridx), MODE_ENFORCE);
+                subject_rule_modes.insert((subject, ridx), direct_mode);
             }
         } else if !rule_explicitly_bound[ridx] {
             let subject = SubjectKey {
@@ -877,7 +1273,7 @@ pub fn compile_canonical_to_skimg2(
             };
             subject_rule_modes
                 .entry((subject, ridx))
-                .or_insert(MODE_ENFORCE);
+                .or_insert(direct_mode);
         }
     }
 
@@ -917,14 +1313,31 @@ pub fn compile_canonical_to_skimg2(
     }
 
     for (gidx, gate) in config.network_gates.iter().enumerate() {
-        if !gate.blocked {
+        if !gate.blocked || gate.foreign_platform_inactive {
             continue;
         }
+        let (subject_key, subnet_pred, is_foreign) =
+            compile_subject_binding(Some(&gate.subject), platform).map_err(|e| {
+                CompileFailure::new(
+                    RULE_CONFIG_INVALID,
+                    None,
+                    format!("network_gate[{gidx}]: {e}"),
+                )
+            })?;
+        if is_foreign {
+            continue;
+        }
+        let Some(subject_key) = subject_key else {
+            continue;
+        };
         let mut subjects = BTreeSet::new();
-        subjects.insert(SubjectKey {
-            kind: SUBJECT_UID,
-            id: u64::from(gate.uid),
-        });
+        subjects.insert(subject_key);
+        let pred = match subnet_pred {
+            Some(sp) => Some(Pred::And(vec![Pred::NetworkCtx(gate.network_context), sp])),
+            None => Some(Pred::NetworkCtx(gate.network_context)),
+        };
+        let base_is_post =
+            subject_key.kind == SUBJECT_DEVICE || subject_key.kind == SUBJECT_SUBNET;
         emitted_map.insert(
             (1, gidx, MODE_ENFORCE),
             EmittedRule {
@@ -934,8 +1347,8 @@ pub fn compile_canonical_to_skimg2(
                 mode: MODE_ENFORCE,
                 action: ACCESS_DROP,
                 scope_id: None,
-                pred: Some(Pred::NetworkCtx(gate.network_context)),
-                base_is_post: false,
+                pred,
+                base_is_post,
                 name: gate.name.clone(),
                 subjects,
             },
@@ -951,18 +1364,27 @@ pub fn compile_canonical_to_skimg2(
 
     let mut subject_saw_post: BTreeSet<SubjectKey> = BTreeSet::new();
     let mut any_saw_post = false;
+    let mut app_saw_post = false;
+    let mut forward_saw_post = false;
     let rule_count = emitted.len() as u32;
 
     for (rank_idx, e) in emitted.into_iter().enumerate() {
         // Monotonic POS_POST closure across intersecting subjects:
-        // packets carry both SUBJECT_ANY and SUBJECT_UID(uid), so ANY->UID,
-        // UID->UID, ANY->ANY, and UID->ANY all intersect and must promote
-        // lower-priority rules to POS_POST once an intersecting higher-priority
-        // rule requires POST evaluation.
+        // - Local packets carry SUBJECT_ANY + up to 6 SUBJECT_APP IDs (app + uid + sharedUserId),
+        //   so any POST rule on SUBJECT_APP can intersect another SUBJECT_APP rule for the same flow.
+        // - Forward packets carry SUBJECT_ANY + SUBJECT_DEVICE + SUBJECT_SUBNET,
+        //   so POST rules on DEVICE/SUBNET intersect with each other.
         let binds_any = e.subjects.iter().any(|s| s.kind == SUBJECT_ANY);
+        let binds_app = e.subjects.iter().any(|s| s.kind == SUBJECT_APP);
+        let binds_forward = e
+            .subjects
+            .iter()
+            .any(|s| s.kind == SUBJECT_DEVICE || s.kind == SUBJECT_SUBNET);
         let mut is_post = e.base_is_post
             || any_saw_post
-            || (binds_any && !subject_saw_post.is_empty());
+            || (binds_any && !subject_saw_post.is_empty())
+            || (binds_app && app_saw_post)
+            || (binds_forward && forward_saw_post);
         if !is_post {
             for &s in &e.subjects {
                 if subject_saw_post.contains(&s) {
@@ -973,8 +1395,11 @@ pub fn compile_canonical_to_skimg2(
         }
         if is_post {
             for &s in &e.subjects {
-                if s.kind == SUBJECT_ANY {
-                    any_saw_post = true;
+                match s.kind {
+                    SUBJECT_ANY => any_saw_post = true,
+                    SUBJECT_APP => app_saw_post = true,
+                    SUBJECT_DEVICE | SUBJECT_SUBNET => forward_saw_post = true,
+                    _ => {}
                 }
                 subject_saw_post.insert(s);
             }

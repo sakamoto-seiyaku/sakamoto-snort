@@ -19,6 +19,12 @@ void product_blocked_observation_observe (
   uint32_t uid, uint32_t network, uint8_t device_direction, uint32_t bytes,
   uint64_t mono_us, uint64_t utc_us,
   const product_observation_attribution_t *attribution);
+void product_blocked_observation_observe_subject (
+  product_blocked_observation_t *, const product_owner_assignment_t *,
+  uint32_t uid, uint64_t subject_id, uint8_t subject_kind,
+  uint32_t network, uint8_t device_direction, uint32_t bytes,
+  uint64_t mono_us, uint64_t utc_us,
+  const product_observation_attribution_t *attribution);
 uint64_t product_blocked_observation_deadline (const product_blocked_observation_t *);
 void product_blocked_observation_flush_due (product_blocked_observation_t *,
                                              uint64_t now_us, uint32_t budget);

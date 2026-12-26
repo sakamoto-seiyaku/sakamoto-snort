@@ -159,6 +159,7 @@ pub struct RulesSnapshot {
     pub saved_revision: u64,
     pub active_revision: u64,
     pub document: RuleDocument,
+    pub document_v2: sakamoto_control_ipc::RuleDocumentV2,
     pub raw_json: String,
     pub export_error: Option<String>,
     pub dns: Option<DnsUpstreamState>,
@@ -186,16 +187,18 @@ pub(super) fn snapshot_from_document_reply(
     reply: RulesDocumentReply,
 ) -> Result<RulesSnapshot, IpcError> {
     let vpp = reply.check_ok().map_err(IpcError::from)?;
-    let document = vpp
+    let document_v2 = vpp
         .configuration
         .clone()
-        .unwrap_or_else(RuleDocument::empty);
-    let raw_json = serde_json::to_string_pretty(&document).unwrap_or_default();
+        .unwrap_or_else(sakamoto_control_ipc::RuleDocumentV2::empty);
+    let document = document_v2.to_v1_compat();
+    let raw_json = serde_json::to_string_pretty(&document_v2).unwrap_or_default();
     Ok(RulesSnapshot {
         generation: vpp.generation,
         saved_revision: vpp.saved_revision,
         active_revision: vpp.active_revision,
         document,
+        document_v2,
         raw_json,
         export_error: vpp.export_error.clone(),
         dns: vpp.dns.clone(),

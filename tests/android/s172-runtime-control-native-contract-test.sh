@@ -26,6 +26,7 @@ for symbol in \
   sakamoto_product_core_disconnect \
   sakamoto_product_core_destroy \
   sakamoto_product_core_policy_startup_state \
+  sakamoto_product_control_server_prepare_session \
   sakamoto_product_control_server_attach_session \
   sakamoto_product_control_server_detach_session \
   sakamoto_product_control_status; do
@@ -49,6 +50,7 @@ for symbol in \
   nativeDisconnect \
   nativeDestroy \
   nativePolicyStartupState \
+  nativeControlPrepareSession \
   nativeControlAttachSession \
   nativeControlDetachSession \
   nativeControlStatus; do
@@ -118,5 +120,24 @@ grep -Fq 'libsakamoto_runtime_control.so' "$build_script" "$build_lib_dir"/*.sh
 grep -Fq 'libsakamoto_product_core.so' "$build_script" "$build_lib_dir"/*.sh
 grep -Fq 'NEEDED' "$build_script" "$build_lib_dir"/*.sh
 grep -Fq 'sakamoto_runtime_control.so' "$build_script" "$build_lib_dir"/*.sh
+
+# Pre-capture subject_map + ObservationStore catalog seeding must happen BEFORE
+# observation starts and BEFORE Root NFQUEUE / VPN packet capture begins.
+runtime_service="$repo_root/app/android-runtime/src/main/java/com/sakamoto/snort/androidruntime/RuntimeService.java"
+python3 -B - "$runtime_service" <<'PY'
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+start = text.index("private void continueProductCoreStartup(")
+body = text[start:start + 5000]
+p_prepare = body.index("prepareControlSession(")
+p_obs = body.index("startObservation(")
+p_root = body.index("installProductRootNfqueueHook(")
+p_vpn = body.index("vpnCapture.start(")
+assert p_prepare < p_obs, "prepareControlSession must precede startObservation"
+assert p_prepare < p_root, "prepareControlSession must precede installProductRootNfqueueHook"
+assert p_prepare < p_vpn, "prepareControlSession must precede vpnCapture.start"
+PY
 
 echo "sakamoto-172 Rust Product Core JNI contract: PASS"

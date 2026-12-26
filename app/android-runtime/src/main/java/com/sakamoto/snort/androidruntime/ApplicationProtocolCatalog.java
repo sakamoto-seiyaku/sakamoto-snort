@@ -75,6 +75,13 @@ public final class ApplicationProtocolCatalog {
     public static final int ID_DHCP = 2021;
     public static final int ID_RTSP = 2022;
     public static final int ID_WEBSOCKET = 2023;
+    public static final int ID_ECH_SEEN = 3001;
+    public static final int ID_QUIC_V2_SEEN = 3002;
+    public static final int ID_GRPC_SEEN = 3003;
+    public static final int BIT_ECH_SEEN = 43;
+    public static final int BIT_QUIC_V2_SEEN = 44;
+    public static final int BIT_GRPC_SEEN = 45;
+    public static final int PROTOCOL_BITMAP_BITS = 46;
 
     private static final Entry[] ENTRIES = new Entry[] {
         new Entry(1000, "reserved-1000", "reserved", "", "Reserved tombstone for removed prerelease placeholder"),
@@ -125,6 +132,8 @@ public final class ApplicationProtocolCatalog {
 
     private static final Map<String, Entry> BY_KEY = buildByKey();
     private static final Map<String, Entry> BY_MIGRATION_ALIAS = buildMigrationAliases();
+    // Legacy provider alias lookup retained strictly for migration normalization;
+    // never expose raw provider aliases (e.g. lpi:*) in catalog listings or UI.
     private static final Map<String, Entry> BY_PROVIDER_ALIAS = buildProviderAliases();
     private static final Map<String, List<Integer>> CATEGORY_EXPANSIONS = buildCategories();
 
@@ -136,6 +145,7 @@ public final class ApplicationProtocolCatalog {
         return BY_MIGRATION_ALIAS.get(alias);
     }
 
+    /** Migration-only normalizer for legacy provider aliases (e.g. {@code lpi:*}). */
     public static Entry byProviderAlias(String alias) {
         return BY_PROVIDER_ALIAS.get(alias);
     }
@@ -149,6 +159,17 @@ public final class ApplicationProtocolCatalog {
         List<Entry> copy = new ArrayList<Entry>();
         Collections.addAll(copy, ENTRIES);
         return Collections.unmodifiableList(copy);
+    }
+
+    /** Active SVI L7 catalog entries (43 protocols) suitable for UI/API catalog display. */
+    public static List<Entry> activeEntries() {
+        List<Entry> active = new ArrayList<Entry>();
+        for (Entry entry : ENTRIES) {
+            if (entry.active()) {
+                active.add(entry);
+            }
+        }
+        return Collections.unmodifiableList(active);
     }
 
     private static Map<String, Entry> buildByKey() {

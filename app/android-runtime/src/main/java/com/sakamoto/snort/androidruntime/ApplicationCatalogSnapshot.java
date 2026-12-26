@@ -194,6 +194,14 @@ public final class ApplicationCatalogSnapshot {
                 truncated);
     }
 
+    static String canonicalSubject(ApplicationCatalogEntry e) {
+        String pkg = truncate(e.packageName, MAX_LABEL_CHARS).trim();
+        if (!pkg.isEmpty()) {
+            return ApplicationSubjectId.androidApp(pkg);
+        }
+        return e.subjectId.encode();
+    }
+
     static long computeRevision(List<ApplicationCatalogEntry> entries) {
         long hash = FNV_OFFSET;
         for (ApplicationCatalogEntry e : entries) {
@@ -203,7 +211,7 @@ public final class ApplicationCatalogSnapshot {
             hash = mixByte(hash, (uid >>> 8) & 0xff);
             hash = mixByte(hash, uid & 0xff);
             hash = mixByte(hash, 0xff);
-            hash = mixUtf8(hash, e.subjectId.encode());
+            hash = mixUtf8(hash, canonicalSubject(e));
             hash = mixUtf8(hash, truncate(e.packageName, MAX_LABEL_CHARS));
             hash = mixUtf8(hash, truncate(e.label, MAX_LABEL_CHARS));
             hash = mixByte(hash, e.available ? 1 : 0);
@@ -250,9 +258,12 @@ public final class ApplicationCatalogSnapshot {
             ApplicationCatalogEntry e = state.entries.get(i);
             int appId = e.subjectId.uid % ApplicationSubjectId.ANDROID_USER_OFFSET;
             String kind = (appId >= 10000 && appId <= 19999) ? "app" : "system";
+            String subject = canonicalSubject(e);
+            long subjectId = ApplicationSubjectId.subjectId(subject);
             sb.append("{\"uid\":").append(Integer.toUnsignedString(e.subjectId.uid));
             sb.append(",\"subject\":");
-            appendJsonString(sb, e.subjectId.encode());
+            appendJsonString(sb, subject);
+            sb.append(",\"subject_id\":").append(Long.toUnsignedString(subjectId));
             sb.append(",\"package\":");
             appendJsonString(sb, truncate(e.packageName, MAX_LABEL_CHARS));
             sb.append(",\"label\":");

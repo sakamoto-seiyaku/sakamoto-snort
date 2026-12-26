@@ -41,11 +41,16 @@ pub enum ControlRequest {
     RulesSetDnsSpec {
         expected_saved_revision: u64,
         spec: crate::DnsConfigSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assoc_enforcement_enabled: Option<bool>,
     },
     #[serde(rename = "rules.set_network_gate")]
     RulesSetNetworkGate {
         expected_saved_revision: u64,
-        uid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<u32>,
         network_context: NetworkContext,
         blocked: bool,
     },

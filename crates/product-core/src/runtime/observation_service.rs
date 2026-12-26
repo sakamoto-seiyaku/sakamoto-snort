@@ -33,6 +33,8 @@ mod live {
         activity_completed: u64,
         activity_params: Option<sakamoto_control_ipc::ActivityPageParams>,
         activity_reply: Option<sakamoto_control_ipc::ActivityPageResponse>,
+        pending_subjects: Vec<(u64, String)>,
+        pending_uid_subjects: Vec<(u32, String)>,
         #[cfg(test)]
         shutdown_capture_hook: Option<Box<dyn FnOnce() + Send>>,
     }
@@ -65,7 +67,7 @@ mod live {
             let params = params.unwrap_or_default();
             let page = store.map_or_else(
                 || sakamoto_control_ipc::ActivityPageResponse {
-                    schema: 1,
+                    schema: 2,
                     source: "unavailable".into(),
                     kind: params.kind,
                     keyword: params.keyword.as_deref().unwrap_or("").trim().to_owned(),
@@ -135,12 +137,33 @@ mod live {
             Self::start_for_owners_with_boot_count(api, generation, store_path, 2, None)
         }
 
+        #[allow(dead_code)]
         pub(crate) fn start_for_owners_with_boot_count(
             api: &Path,
             generation: u64,
             store_path: &Path,
             owner_count: u32,
             boot_count: Option<u32>,
+        ) -> Result<Self, String> {
+            Self::start_for_owners_with_boot_count_and_subjects(
+                api,
+                generation,
+                store_path,
+                owner_count,
+                boot_count,
+                Vec::new(),
+                Vec::new(),
+            )
+        }
+
+        pub(crate) fn start_for_owners_with_boot_count_and_subjects(
+            api: &Path,
+            generation: u64,
+            store_path: &Path,
+            owner_count: u32,
+            boot_count: Option<u32>,
+            initial_subjects: Vec<(u64, String)>,
+            initial_uids: Vec<(u32, String)>,
         ) -> Result<Self, String> {
             if !(1..=62).contains(&owner_count) {
                 return Err("invalid_observation_owner_count".into());
@@ -181,7 +204,16 @@ mod live {
                     let mut health = ObservationHealth::default();
                     unsafe { product_observation_transport_status(handle, &mut health) };
                     let mut store = match ObservationStore::open_with_boot_count(&store_path, boot_count)
-                        .and_then(|mut store| { store.begin_generation(generation)?; Ok(store) }) {
+                        .and_then(|mut store| {
+                            store.begin_generation(generation)?;
+                            if !initial_subjects.is_empty() {
+                                store.register_subjects(initial_subjects);
+                            }
+                            if !initial_uids.is_empty() {
+                                store.register_uid_subjects(initial_uids);
+                            }
+                            Ok(store)
+                        }) {
                         Ok(store) => Some(store),
                         Err(error) => {
                             worker_state.store_error = Some(error);
@@ -214,6 +246,16 @@ mod live {
                     'consume: loop {
                         let (mutex, cv) = &*worker_control;
                         let mut command = mutex.lock().unwrap();
+                        if !command.pending_subjects.is_empty()
+                            || !command.pending_uid_subjects.is_empty()
+                        {
+                            let subs = std::mem::take(&mut command.pending_subjects);
+                            let uids = std::mem::take(&mut command.pending_uid_subjects);
+                            if let Some(store) = &mut store {
+                                store.register_subjects(subs);
+                                store.register_uid_subjects(uids);
+                            }
+                        }
                         while command.paused && !command.stop && !transport_ended {
                             command.parked = true;
                             cv.notify_all();
@@ -263,9 +305,9 @@ mod live {
                             let limit = shutdown_remaining.as_ref()
                                 .map_or(128, |n| n[channel as usize].min(128));
                             for _ in 0..limit {
-                                let mut raw = RawRecord([0; 1688]);
+                                let mut raw = RawRecord([0; 1704]);
                                 let rv = unsafe {
-                                    product_observation_receive(handle, channel, &mut raw, 1688)
+                                    product_observation_receive(handle, channel, &mut raw, 1704)
                                 };
                                 if rv == 0 {
                                     if let Some(remaining) = &mut shutdown_remaining {
@@ -473,6 +515,24 @@ mod live {
                 command.activity_reply.take()
             };
             super::resolve_activity_wait_result(finished, completed, request, reply)
+        }
+        pub(crate) fn register_subjects(
+            &self,
+            subjects: Vec<(u64, String)>,
+            uid_subjects: Vec<(u32, String)>,
+        ) {
+            if subjects.is_empty() && uid_subjects.is_empty() {
+                return;
+            }
+            let (mutex, cv) = &*self.control;
+            let mut command = mutex.lock().unwrap();
+            if command.finished {
+                return;
+            }
+            command.pending_subjects.extend(subjects);
+            command.pending_uid_subjects.extend(uid_subjects);
+            cv.notify_all();
+            unsafe { product_observation_interrupt(self.interrupt) };
         }
         pub(crate) fn pause(&self, paused: bool) {
             let (mutex, cv) = &*self.control;
@@ -1522,8 +1582,20 @@ pub(crate) use live::ObservationService;
 pub(crate) struct ObservationService;
 #[cfg(not(product_vapi))]
 impl ObservationService {
+    #[allow(dead_code)]
     pub(crate) fn start_for_owners_with_boot_count(_: &std::path::Path, _: u64,
         _: &std::path::Path, _: u32, _: Option<u32>) -> Result<Self, String> {
+        Err("observation_requires_product_vpp".into())
+    }
+    pub(crate) fn start_for_owners_with_boot_count_and_subjects(
+        _: &std::path::Path,
+        _: u64,
+        _: &std::path::Path,
+        _: u32,
+        _: Option<u32>,
+        _: Vec<(u64, String)>,
+        _: Vec<(u32, String)>,
+    ) -> Result<Self, String> {
         Err("observation_requires_product_vpp".into())
     }
     pub(crate) fn snapshot(&self) -> serde_json::Value {
@@ -1534,6 +1606,12 @@ impl ObservationService {
         _params: sakamoto_control_ipc::ActivityPageParams,
     ) -> Result<sakamoto_control_ipc::ActivityPageResponse, String> {
         Err("observation_requires_product_vpp".into())
+    }
+    pub(crate) fn register_subjects(
+        &self,
+        _subjects: Vec<(u64, String)>,
+        _uid_subjects: Vec<(u32, String)>,
+    ) {
     }
     pub(crate) fn pause(&self, _: bool) {}
 }

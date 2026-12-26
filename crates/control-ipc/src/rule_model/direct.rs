@@ -1,7 +1,7 @@
 use super::{
-    IpCidr, IpFamily, ACTION_ALLOW, ACTION_DROP, DIRECTION_ANY, DIRECTION_INPUT, DIRECTION_OUTPUT,
-    IFINDEX_ANY, NETWORK_ANY, PROTOCOL_ANY, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PROTOCOL_TCP,
-    PROTOCOL_UDP, RULE_EXPRESSION_MAX_BYTES, UID_ANY,
+    IpCidr, IpFamily, ACTION_ALLOW, ACTION_DROP, ACTION_REJECT, DIRECTION_ANY, DIRECTION_FORWARD,
+    DIRECTION_INPUT, DIRECTION_OUTPUT, IFINDEX_ANY, NETWORK_ANY, PROTOCOL_ANY, PROTOCOL_ICMP,
+    PROTOCOL_ICMPV6, PROTOCOL_TCP, PROTOCOL_UDP, RULE_EXPRESSION_MAX_BYTES, UID_ANY,
 };
 use crate::protocol::NetworkContext;
 
@@ -152,12 +152,12 @@ impl DirectRuleFields {
         }
         if !matches!(
             self.direction,
-            DIRECTION_ANY | DIRECTION_INPUT | DIRECTION_OUTPUT
+            DIRECTION_ANY | DIRECTION_INPUT | DIRECTION_FORWARD | DIRECTION_OUTPUT
         ) {
-            return Err("direction 仅支持 0(全部)/1(入站)/3(出站)".into());
+            return Err("direction 仅支持 0(全部)/1(入站)/2(转发)/3(出站)".into());
         }
-        if !matches!(self.action, ACTION_ALLOW | ACTION_DROP) {
-            return Err("action 仅支持 1(ALLOW)/2(DROP)".into());
+        if !matches!(self.action, ACTION_ALLOW | ACTION_DROP | ACTION_REJECT) {
+            return Err("action 仅支持 1(ALLOW)/2(DROP)/3(REJECT)".into());
         }
         if self.sport_first > self.sport_last || self.sport_last > 65535 {
             return Err("源端口范围无效".into());

@@ -27,6 +27,7 @@
 #endif
 #include "product_core_policy.h"
 #include "product_skimg2.h"
+#include "product_subject_map.h"
 #include "product_flow_entry.h"
 #include "product_flow_slab.h"
 #include "product_dns_assoc.h"
@@ -396,6 +397,7 @@ typedef struct
   u64 generation;
   u64 revision;
   u64 snapshot_hash;
+  u64 subject_map_version;
   u32 uid;
   u32 network_context_id;
   u32 ifindex;
@@ -601,6 +603,7 @@ typedef struct
   u32 l4_last_match_verdict;
   u32 l4_last_match_winner;
   product_skimg2_slot_t skimg2_slot;
+  product_subject_map_t subject_map;
   product_flow_scope_slot_t *flow_scopes[PRODUCT_GRAPH_WORKERS];
   product_flow_skimg2_plan_t *flow_plans[PRODUCT_GRAPH_WORKERS];
   size_t flow_scopes_bytes;

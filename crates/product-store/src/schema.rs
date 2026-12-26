@@ -1,4 +1,5 @@
 use super::*;
+use crate::migration::upgrade_state_v1_to_v2;
 
 impl ObservationStore {
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -6,7 +7,15 @@ impl ObservationStore {
     }
 
     pub fn open_with_boot_count(path: &Path, boot_count: Option<u32>) -> Result<Self, String> {
-        Self::open_mode(path, boot_count, false)
+        Self::open_mode(path, boot_count, false, None)
+    }
+
+    pub fn open_with_subjects(
+        path: &Path,
+        boot_count: Option<u32>,
+        uid_map: &HashMap<u32, String>,
+    ) -> Result<Self, String> {
+        Self::open_mode(path, boot_count, false, Some(uid_map))
     }
 
     #[cfg(feature = "test-fault-hooks")]
@@ -14,7 +23,7 @@ impl ObservationStore {
         path: &Path,
         clock_reconcile: Duration,
     ) -> Result<Self, String> {
-        let mut store = Self::open_mode(path, None, false)?;
+        let mut store = Self::open_mode(path, None, false, None)?;
         store.clock_reconcile = clock_reconcile;
         Ok(store)
     }
@@ -23,7 +32,7 @@ impl ObservationStore {
     /// The shared store lock excludes the live writer; running callers must use
     /// its normal snapshot so already received pending increments stay visible.
     pub fn query_saved(path: &Path) -> Result<serde_json::Value, String> {
-        let store = Self::open_mode(path, None, true)?;
+        let store = Self::open_mode(path, None, true, None)?;
         let mut reply = store.query();
         if store.db.path() == Some("") {
             reply["storage"] = "legacy_json".into();
@@ -36,11 +45,16 @@ impl ObservationStore {
         path: &Path,
         params: &sakamoto_product_observation::activity::ActivityPageParams,
     ) -> Result<sakamoto_product_observation::activity::ActivityPageResponse, String> {
-        let store = Self::open_mode(path, None, true)?;
+        let store = Self::open_mode(path, None, true, None)?;
         Ok(store.query_activity_page(params, "saved_store"))
     }
 
-    pub(super) fn open_mode(path: &Path, boot_count: Option<u32>, saved: bool) -> Result<Self, String> {
+    pub(super) fn open_mode(
+        path: &Path,
+        boot_count: Option<u32>,
+        saved: bool,
+        uid_map: Option<&HashMap<u32, String>>,
+    ) -> Result<Self, String> {
         #[cfg(any(test, feature = "test-fault-hooks"))]
         let (limits, scaled_test) = RetentionLimits::load(path)?;
         #[cfg(not(any(test, feature = "test-fault-hooks")))]
@@ -102,7 +116,9 @@ impl ObservationStore {
                 meta: serde_json::from_slice(&meta).map_err(|e| e.to_string())?,
                 ..State::default()
             };
-            if state.meta.schema != 1 {
+            if state.meta.schema != OBSERVATION_STORE_SCHEMA_V1
+                && state.meta.schema != OBSERVATION_STORE_SCHEMA
+            {
                 return Err("observation_store_schema".into());
             }
             let check_capacity = |len: usize, limit: usize| -> Result<(), String> {
@@ -246,6 +262,14 @@ impl ObservationStore {
                 Err(e) => return Err(e.to_string()),
             }
         };
+        let migrated_from_v1 = if state.meta.schema == OBSERVATION_STORE_SCHEMA_V1 {
+            upgrade_state_v1_to_v2(&mut state, uid_map)?;
+            true
+        } else if state.meta.schema == OBSERVATION_STORE_SCHEMA {
+            false
+        } else {
+            return Err("observation_store_schema".into());
+        };
         if state.meta.evicted_attributed.packets == [0; 2]
             && state.meta.evicted_attributed.bytes == [0; 2]
             && (state.meta.evicted.packets != [0; 2] || state.meta.evicted.bytes != [0; 2]) {
@@ -285,6 +309,16 @@ impl ObservationStore {
                 row.record.generation != state.meta.current_generation)
                 || state.end_markers.keys().any(|key|
                     key_generation(key) != Some(state.meta.current_generation)));
+        let mut subject_directory = HashMap::new();
+        let mut uid_directory = HashMap::new();
+        if let Some(map) = uid_map {
+            for (&uid, subj) in map {
+                if !subj.is_empty() {
+                    subject_directory.insert(fnv1a64_subject_id(subj), subj.clone());
+                    uid_directory.insert(uid, subj.clone());
+                }
+            }
+        }
         let mut store = Self {
             path: database,
             _lock: lock,
@@ -310,6 +344,8 @@ impl ObservationStore {
             clock_reconcile: CLOCK_RECONCILE,
             stale_generations_pending,
             receipt_now,
+            subject_directory,
+            uid_directory,
         };
         if saved {
             // An interrupted writer is evidence of a possible missing tail,
@@ -317,8 +353,8 @@ impl ObservationStore {
             store.uncertain = store.state.meta.open_session;
             return Ok(store);
         }
-        if meta.is_none() {
-            store.migrate()?;
+        if meta.is_none() || migrated_from_v1 {
+            store.migrate(migrated_from_v1)?;
         }
         let vacuum_mode: i64 = store.db.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;

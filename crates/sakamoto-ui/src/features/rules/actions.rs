@@ -1,11 +1,12 @@
 use super::Store;
 use super::{
-    delete_rule, disable_standard_pack, merge_standard_pack, upsert_rule, RuleForm,
-    StandardRuleAction, STANDARD_PACK_VERSION,
+    delete_rule_v2, upsert_rule_v2, RuleForm, StandardRuleAction, STANDARD_PACK_VERSION,
 };
 use crate::app::Coordinator;
 use crate::client::{IpcError, IpcErrorKind};
-use sakamoto_control_ipc::NetworkContext;
+use sakamoto_control_ipc::{
+    merge_standard_mode_v2, remove_standard_mode_v2, NetworkContext, TargetPlatform,
+};
 
 impl Store {
     pub(crate) fn ensure_loaded(self, app: Coordinator) {
@@ -46,7 +47,13 @@ impl Store {
         let Some(snap) = self.rules.get_untracked() else {
             return;
         };
-        match RuleForm::from_entry_in_doc(&snap.document, index) {
+        let res = snap
+            .document_v2
+            .rules
+            .get(index)
+            .ok_or_else(|| format!("规则索引 #{index} 不存在"))
+            .and_then(RuleForm::from_v2_rule);
+        match res {
             Ok(form) => {
                 self.editor_index.set(Some(index));
                 self.form.set(form);
@@ -78,27 +85,28 @@ impl Store {
             }));
             return;
         };
-        let (expected_rev, current_doc) = (snap.saved_revision, snap.document);
+        let (expected_rev, current_v2) = (snap.saved_revision, snap.document_v2);
         let edit_index = self.editor_index.get_untracked();
         let form = self.form.get_untracked();
-        let next_doc = match upsert_rule(&current_doc, edit_index, &form) {
-            Ok(doc) => doc,
-            Err(msg) => {
-                self.rules_error.set(Some(IpcError {
-                    kind: IpcErrorKind::InvalidInput,
-                    code: "rule_form_invalid".into(),
-                    message: msg,
-                    error_index: None,
-                }));
-                return;
-            }
-        };
+        let next_doc =
+            match upsert_rule_v2(&current_v2, edit_index, &form, TargetPlatform::current()) {
+                Ok(doc) => doc,
+                Err(msg) => {
+                    self.rules_error.set(Some(IpcError {
+                        kind: IpcErrorKind::InvalidInput,
+                        code: "rule_form_invalid".into(),
+                        message: msg,
+                        error_index: None,
+                    }));
+                    return;
+                }
+            };
 
         self.rules_busy.set(true);
         self.rules_error.set(None);
         self.rules_feedback.set(Some("正在提交规则至 VPP…".into()));
         app.spawn_task(async move {
-            match app.context().import_rules(expected_rev, next_doc).await {
+            match app.context().import_rules_v2(expected_rev, next_doc).await {
                 Ok(updated) => {
                     let rev = updated.saved_revision;
                     app.apply_rules_snapshot(updated, false);
@@ -124,7 +132,7 @@ impl Store {
         let Some(snap) = self.rules.get_untracked() else {
             return;
         };
-        let next_doc = match delete_rule(&snap.document, index) {
+        let next_doc = match delete_rule_v2(&snap.document_v2, index) {
             Ok(doc) => doc,
             Err(msg) => {
                 self.rules_feedback.set(Some(msg));
@@ -135,7 +143,7 @@ impl Store {
         self.rules_busy.set(true);
         self.rules_error.set(None);
         app.spawn_task(async move {
-            match app.context().import_rules(expected_rev, next_doc).await {
+            match app.context().import_rules_v2(expected_rev, next_doc).await {
                 Ok(updated) => {
                     let rev = updated.saved_revision;
                     self.close_rule_editor();
@@ -223,7 +231,7 @@ impl Store {
                     }
                 },
             };
-            let outcome = match merge_standard_pack(&snap.document, action) {
+            let outcome = match merge_standard_mode_v2(&snap.document_v2, action) {
                 Ok(v) => v,
                 Err(reason) => {
                     self.rules_error.set(Some(IpcError {
@@ -239,7 +247,7 @@ impl Store {
             };
             match app
                 .context()
-                .import_rules(snap.saved_revision, outcome.document)
+                .import_rules_v2(snap.saved_revision, outcome.document)
                 .await
             {
                 Ok(updated) => {
@@ -249,7 +257,7 @@ impl Store {
                     self.rules_feedback.set(Some(format!(
                         "标准规则模式已启用（v{STANDARD_PACK_VERSION} · {} · {} 条域名，saved_revision={rev}）",
                         action.label(),
-                        outcome.total_standard_domains
+                        outcome.total_standard_domains,
                     )));
                     app.refresh_status();
                 }
@@ -286,7 +294,7 @@ impl Store {
                     }
                 },
             };
-            let next_doc = match disable_standard_pack(&snap.document) {
+            let next_doc = match remove_standard_mode_v2(&snap.document_v2) {
                 Ok(d) => d,
                 Err(reason) => {
                     self.rules_error.set(Some(IpcError {
@@ -302,7 +310,7 @@ impl Store {
             };
             match app
                 .context()
-                .import_rules(snap.saved_revision, next_doc)
+                .import_rules_v2(snap.saved_revision, next_doc)
                 .await
             {
                 Ok(updated) => {

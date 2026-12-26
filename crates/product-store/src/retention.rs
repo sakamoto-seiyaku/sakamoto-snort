@@ -41,9 +41,14 @@ impl ObservationStore {
     pub(super) fn next_tier_step_dirty_bound(&self, base: i32, start: u64, eviction: bool) -> usize {
         let (_, _, apps, _, protocols) = self.state.views(base);
         if let Some((_, app)) = first_at(apps, start) {
-            let prefix = format!("{start:020}:{}:{}:", app.uid, app.actual_action);
+            let prefix = format!(
+                "{start:020}:{}:{}:",
+                subject_key_part(&app.subject, app.subject_id),
+                app.actual_action
+            );
             let protocols = protocols.range(prefix.clone()..)
                 .take_while(|(key, _)| key.starts_with(&prefix))
+                .filter(|(_, row)| row.subject == app.subject && row.actual_action == app.actual_action)
                 .take(MAX_PROTOCOLS_PER_APP_BUCKET + 1).count();
             (1 + protocols) * if eviction { 1 } else { 2 }
         } else if eviction { 1 } else { 2 }
@@ -70,9 +75,14 @@ impl ObservationStore {
         }
         let (_, _, apps, rules, protocols) = self.state.views(14);
         if let Some((key, app)) = first_at(apps, start) {
-            let prefix = format!("{start:020}:{}:{}:", app.uid, app.actual_action);
+            let prefix = format!(
+                "{start:020}:{}:{}:",
+                subject_key_part(&app.subject, app.subject_id),
+                app.actual_action
+            );
             let protocol_rows: Vec<_> = protocols.range(prefix.clone()..)
                 .take_while(|(key, _)| key.starts_with(&prefix))
+                .filter(|(_, row)| row.subject == app.subject && row.actual_action == app.actual_action)
                 .take(MAX_PROTOCOLS_PER_APP_BUCKET + 1)
                 .map(|(key, row)| (key.clone(), row.clone())).collect();
             if protocol_rows.len() > MAX_PROTOCOLS_PER_APP_BUCKET {
@@ -127,9 +137,14 @@ impl ObservationStore {
         let target_start = start / divisor * divisor;
         let (_, _, source_apps, source_rules, source_protocols) = self.state.views(from);
         if let Some((key, app)) = first_at(source_apps, start) {
-            let source_prefix = format!("{start:020}:{}:{}:", app.uid, app.actual_action);
+            let source_prefix = format!(
+                "{start:020}:{}:{}:",
+                subject_key_part(&app.subject, app.subject_id),
+                app.actual_action
+            );
             let protocol_rows: Vec<_> = source_protocols.range(source_prefix.clone()..)
                 .take_while(|(key, _)| key.starts_with(&source_prefix))
+                .filter(|(_, row)| row.subject == app.subject && row.actual_action == app.actual_action)
                 .take(MAX_PROTOCOLS_PER_APP_BUCKET + 1)
                 .map(|(key, row)| (key.clone(), row.clone())).collect();
             if protocol_rows.len() > MAX_PROTOCOLS_PER_APP_BUCKET {

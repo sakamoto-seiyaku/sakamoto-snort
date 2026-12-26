@@ -491,6 +491,21 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlStart(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlPrepareSession(
+    JNIEnv *env, jclass type, jlong server, jlong handle, jlong generation) {
+    (void)env;
+    (void)type;
+    product_control_owner_t *owner = (product_control_owner_t *)(uintptr_t)server;
+    if (!owner || !owner->server || !handle || generation <= 0) {
+        return (jint)SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+    }
+    return (jint)sakamoto_product_control_server_prepare_session(
+        owner->server,
+        (sakamoto_product_core_handle_t *)(uintptr_t)handle,
+        (uint64_t)generation);
+}
+
+JNIEXPORT jint JNICALL
 Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlAttachSession(
     JNIEnv *env, jclass type, jlong server, jlong handle, jlong generation,
     jstring observation_store) {

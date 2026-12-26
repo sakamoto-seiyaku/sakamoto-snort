@@ -257,6 +257,21 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         return controlServer != 0L;
     }
 
+    private boolean prepareControlSession(RuntimeControlNative.Session session) {
+        long server = controlServer;
+        if (server == 0L || session == null || !session.isConnected()) {
+            appendLog("control_ipc=prepare_session_unavailable server=" + server);
+            return false;
+        }
+        int code = session.prepareForCapture(server);
+        if (code != 0) {
+            appendLog("control_ipc=prepare_session_failed code=" + code
+                    + " generation=" + session.generation());
+            return false;
+        }
+        return true;
+    }
+
     private boolean attachControlSession(RuntimeControlNative.Session session) {
         long server = controlServer;
         if (server == 0L || session == null || !session.isConnected()) {
@@ -1160,6 +1175,11 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             if (!validation.isEmpty()) {
                 readiness.logValidationFailure(validation, status);
                 failProductCoreGeneration(validation, "VPP published an invalid rule snapshot");
+                return;
+            }
+            if (!prepareControlSession(session)) {
+                failProductCoreGeneration("product_subject_map_prepare_failed",
+                        "Initial policy and application subject map could not be published before capture");
                 return;
             }
             if (!startObservation(session, observationStorePath())) {

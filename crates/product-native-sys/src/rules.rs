@@ -10,6 +10,21 @@ pub const DOMAIN_NAME_BYTES: usize = 256;
 pub const DNS_CONFIG_OP_QUERY: u32 = 0;
 pub const DNS_CONFIG_OP_APPLY: u32 = 1;
 
+pub const DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT: u32 = 1;
+
+pub const SUBJECT_MAP_MAX_IDS_PER_UID: usize = 6;
+pub const SUBJECT_MAP_FLAG_BEGIN: u32 = 1;
+pub const SUBJECT_MAP_FLAG_COMMIT: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubjectMapEntry {
+    pub uid: u32,
+    pub subject_count: u8,
+    pub reserved: [u8; 3],
+    pub subject_ids: [u64; SUBJECT_MAP_MAX_IDS_PER_UID],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DnsEndpoint {
@@ -146,5 +161,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<DnsConfigRequest>(), 24 + 11376);
         assert_eq!(std::mem::size_of::<DnsConfigStatus>(), 24 + 11376);
         assert_eq!(std::mem::size_of::<Skimg2PublishResult>(), 48);
+        assert_eq!(std::mem::size_of::<SubjectMapEntry>(), 56);
     }
 }

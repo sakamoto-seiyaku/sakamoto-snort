@@ -88,7 +88,7 @@ static void rules(unsigned action, int allowlist)
   };
   memcpy(b + hdr_sz, d, sizeof(d));
 
-  skimg2_bind_t bind = { SKIMG2_SUBJECT_UID, 0, 17, 0, rule_count };
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_APP, 0, sakamoto_subject_id_uid(SAKAMOTO_SUBJECT_PLATFORM_DEFAULT, 17), 0, rule_count };
   memcpy(b + off_bind, &bind, sizeof(bind));
   uint32_t rrefs[2] = { 0, 1 };
   memcpy(b + off_rref, rrefs, rule_count * 4U);
@@ -518,7 +518,7 @@ static void build_multi_target_skimg2(int case_mode)
   };
   memcpy(b + hdr_sz, d, sizeof(d));
 
-  skimg2_bind_t bind = { SKIMG2_SUBJECT_UID, 0, 17, 0, rule_count };
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_APP, 0, sakamoto_subject_id_uid(SAKAMOTO_SUBJECT_PLATFORM_DEFAULT, 17), 0, rule_count };
   memcpy(b + off_bind, &bind, sizeof(bind));
   uint32_t rrefs[2] = { 0, 1 };
   memcpy(b + off_rref, rrefs, rule_count * 4U);

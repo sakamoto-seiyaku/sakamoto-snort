@@ -120,6 +120,7 @@ files = [
   { path = "tests/host/product_plugin_init_contract.sh", kind = "executable", entrypoint = "sakamoto-product-plugin-init-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_policy_batch_test.py", kind = "executable", entrypoint = "sakamoto-product-policy-batch-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_protocol_catalog_46bit_test.c", kind = "executable", entrypoint = "sakamoto-product-protocol-catalog-46bit-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
+  { path = "tests/host/product_subject_datapath_test.c", kind = "executable", entrypoint = "sakamoto-product-subject-datapath-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_query_identity_contract.sh", kind = "executable", entrypoint = "sakamoto-product-host-query-identity-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_residue_contract.sh", kind = "executable", entrypoint = "sakamoto-product-host-residue-contract", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_root_capacity_test.py", kind = "executable", entrypoint = "product_root_capacity", owner = "G", required_inputs = ["root-build"], gate = "root" },
@@ -458,6 +459,7 @@ sakamoto-product-control-socket = "crates/product-host/tests/control_socket.rs"
 sakamoto-product-control-live = "tests/host/control_ipc_live_test.py"
 sakamoto-product-flow-lpi-test = "tests/host/product_flow_lpi_test.c"
 sakamoto-product-protocol-catalog-46bit-test = "tests/host/product_protocol_catalog_46bit_test.c"
+sakamoto-product-subject-datapath-test = "tests/host/product_subject_datapath_test.c"
 sakamoto-product-protocol-catalog-test = "tests/catalog/application_protocol_catalog_contract_test.py"
 sakamoto-product-flow-sni-test = "tests/host/product_flow_sni_test.c"
 sakamoto-product-flow-http-test = "tests/host/product_flow_http_test.c"

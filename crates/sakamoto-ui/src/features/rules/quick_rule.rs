@@ -7,7 +7,9 @@ use super::{
 };
 use crate::{client::RulesSnapshot, UiContext};
 use sakamoto_control_ipc::{
-    rule_observe_uid, set_rule_observe_binding, ActivityItem, ActivityKind,
+    rule_observe_uid, set_rule_observe_binding, subject, ActivityItem, ActivityKind,
+    DomainSelectorV2, IpSelectorV2, PolicyRuleV2, PortRangeV2, RuleActionV2, RuleDirectionV2,
+    RuleDocumentV2, TargetPlatform, TransportProtocolV2, CONFIG_FORMAT_V2, RULE_CONFIG_SCHEMA_V2,
 };
 
 pub use crate::app::QuickRuleAction;
@@ -21,13 +23,218 @@ pub(crate) async fn submit_quick_rule_action(
         .export_rules()
         .await
         .map_err(|e| format!("读取当前规则失败: {}", e.display_text()))?;
-    let (merged, name) = merge_quick_rule_from_activity_action(&snap.document, &item, action)
-        .map_err(|e| format!("生成快捷规则失败: {e}"))?;
+    let (merged, name) = merge_quick_rule_from_activity_action_v2(
+        &snap.document_v2,
+        &item,
+        action,
+        TargetPlatform::current(),
+    )
+    .map_err(|e| format!("生成快捷规则失败: {e}"))?;
     let updated = ctx
-        .import_rules(snap.saved_revision, merged)
+        .import_rules_v2(snap.saved_revision, merged)
         .await
         .map_err(|e| format!("提交快捷规则失败: {}", e.display_text()))?;
     Ok((updated, name))
+}
+
+/// Build and merge a one-click ALLOW / REJECT / DROP / SHADOW rule directly
+/// into the authoritative [`RuleDocumentV2`], preserving every other V2 rule,
+/// subject, selector, scope, and setting verbatim.
+pub fn merge_quick_rule_from_activity_action_v2(
+    existing: &RuleDocumentV2,
+    item: &ActivityItem,
+    quick_action: QuickRuleAction,
+    platform: TargetPlatform,
+) -> Result<(RuleDocumentV2, String), String> {
+    let mut next = existing.clone();
+    next.format = CONFIG_FORMAT_V2.to_string();
+    next.schema = RULE_CONFIG_SCHEMA_V2;
+    if next.rules.len() >= MAX_RULES {
+        return Err(format!("规则数量已达上限 {MAX_RULES} 条，无法创建快捷规则"));
+    }
+
+    let action = match quick_action {
+        QuickRuleAction::Allow => RuleActionV2::Allow,
+        QuickRuleAction::Reject => RuleActionV2::Reject,
+        QuickRuleAction::Drop | QuickRuleAction::Shadow => RuleActionV2::Block,
+    };
+    let want_shadow = matches!(quick_action, QuickRuleAction::Shadow);
+    let action_tag = quick_action.tag();
+    let target_subject = if !item.subject.trim().is_empty()
+        && subject::canonicalize_subject(&item.subject).is_ok()
+    {
+        subject::canonicalize_subject(&item.subject).ok()
+    } else if item.uid != UID_ANY {
+        Some(platform.uid_subject(item.uid))
+    } else {
+        None
+    };
+    let priority = if matches!(quick_action, QuickRuleAction::Allow) {
+        10
+    } else {
+        20
+    };
+    let next_order = next
+        .rules
+        .iter()
+        .map(|r| r.order)
+        .max()
+        .map_or(0, |m| m.saturating_add(1));
+
+    if let Some(domain) = item
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && d.len() <= 240 && !d.chars().any(char::is_whitespace))
+    {
+        let normalized_domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        if !normalized_domain.is_empty() && normalized_domain.is_ascii() {
+            let list_name = quick_domain_list_name(quick_action, &normalized_domain);
+            let entry_text = format!("descendants {normalized_domain}");
+            if let Some(pos) = next
+                .domain_lists
+                .iter()
+                .position(|l| l.source == QUICK_RULE_SOURCE && l.name == list_name)
+            {
+                if !next.domain_lists[pos].entries.contains(&entry_text) {
+                    if next.total_domain_entries() >= MAX_DOMAIN_ENTRIES {
+                        return Err(format!("域名条目总数已达上限 {MAX_DOMAIN_ENTRIES}"));
+                    }
+                    next.domain_lists[pos].entries.push(entry_text);
+                }
+            } else {
+                if next.domain_lists.len() >= MAX_LISTS {
+                    return Err(format!("域名列表数已达上限 {MAX_LISTS}"));
+                }
+                if next.total_domain_entries() >= MAX_DOMAIN_ENTRIES {
+                    return Err(format!("域名条目总数已达上限 {MAX_DOMAIN_ENTRIES}"));
+                }
+                next.domain_lists.push(DomainList {
+                    name: list_name.clone(),
+                    source: QUICK_RULE_SOURCE.to_string(),
+                    syntax: DomainListSyntax::Native,
+                    entries: vec![entry_text],
+                });
+            }
+
+            let rule_name = truncate_utf8(&format!("快捷{action_tag}: {normalized_domain}"), 62);
+            let direction = if target_subject
+                .as_deref()
+                .is_some_and(|s| s.starts_with("device.ip:") || s.starts_with("subnet:"))
+            {
+                RuleDirectionV2::Forward
+            } else {
+                match item.direction {
+                    1 => RuleDirectionV2::Inbound,
+                    2 => RuleDirectionV2::Forward,
+                    _ => RuleDirectionV2::Outbound,
+                }
+            };
+            let target_sel = Some(DomainSelectorV2 {
+                list_names: vec![list_name],
+                domains: Vec::new(),
+                sni_absent: false,
+            });
+            if next.rules.iter().any(|r| {
+                r.source == QUICK_RULE_SOURCE
+                    && r.subject == target_subject
+                    && r.direction == direction
+                    && r.action == action
+                    && r.observe == want_shadow
+                    && r.domain_selector == target_sel
+            }) {
+                return Ok((next, rule_name));
+            }
+            let mut rule = PolicyRuleV2::default();
+            rule.name = rule_name.clone();
+            rule.source = QUICK_RULE_SOURCE.to_string();
+            rule.subject = target_subject;
+            rule.direction = direction;
+            rule.transport = None;
+            rule.priority = priority;
+            rule.order = next_order;
+            rule.action = action;
+            rule.observe = want_shadow;
+            rule.domain_selector = target_sel;
+            next.rules.push(rule);
+            next.validate_and_normalize(platform)
+                .map_err(|e| e.message)?;
+            return Ok((next, rule_name));
+        }
+    }
+
+    let (_, dst_cidr) = if !item.dst_ip.is_empty() && item.dst_ip != "*" {
+        normalize_dst_cidr_pair(&item.dst_ip)?
+    } else {
+        ("*".to_string(), "*".to_string())
+    };
+    let dst_ip_selector = if dst_cidr == "*" {
+        None
+    } else {
+        Some(IpSelectorV2 {
+            list_names: Vec::new(),
+            cidrs: vec![dst_cidr],
+        })
+    };
+    let transport = match item.protocol {
+        6 => Some(TransportProtocolV2::Tcp),
+        17 => Some(TransportProtocolV2::Udp),
+        _ => None,
+    };
+    let dst_ports = if item.dst_port > 0 {
+        vec![PortRangeV2::single(item.dst_port)]
+    } else {
+        Vec::new()
+    };
+    let label_target = if item.kind == ActivityKind::Dns {
+        format!("DNS {}", item.dst_ip)
+    } else if item.dst_port > 0 {
+        format!("{}:{}", item.dst_ip, item.dst_port)
+    } else {
+        item.dst_ip.clone()
+    };
+    let rule_name = truncate_utf8(&format!("快捷{action_tag}: {label_target}"), 62);
+    let direction = if target_subject
+        .as_deref()
+        .is_some_and(|s| s.starts_with("device.ip:") || s.starts_with("subnet:"))
+    {
+        RuleDirectionV2::Forward
+    } else {
+        match item.direction {
+            1 => RuleDirectionV2::Inbound,
+            2 => RuleDirectionV2::Forward,
+            _ => RuleDirectionV2::Outbound,
+        }
+    };
+    if next.rules.iter().any(|r| {
+        r.source == QUICK_RULE_SOURCE
+            && r.subject == target_subject
+            && r.direction == direction
+            && r.action == action
+            && r.observe == want_shadow
+            && r.transport == transport
+            && r.dst_ip_selector == dst_ip_selector
+            && r.dst_ports == dst_ports
+            && r.domain_selector.is_none()
+    }) {
+        return Ok((next, rule_name));
+    }
+    let mut rule = PolicyRuleV2::default();
+    rule.name = rule_name.clone();
+    rule.source = QUICK_RULE_SOURCE.to_string();
+    rule.subject = target_subject;
+    rule.direction = direction;
+    rule.transport = transport;
+    rule.priority = priority;
+    rule.order = next_order;
+    rule.action = action;
+    rule.observe = want_shadow;
+    rule.dst_ip_selector = dst_ip_selector;
+    rule.dst_ports = dst_ports;
+    next.rules.push(rule);
+    next.validate_and_normalize(platform)
+        .map_err(|e| e.message)?;
+    Ok((next, rule_name))
 }
 
 pub const QUICK_RULE_SOURCE: &str = "sakamoto-ui-quick";

@@ -13,5 +13,6 @@ setup_message_id_table (void)
   (void) vl_api_product_core_network_publish_t_handler;
   (void) vl_api_product_core_root_stop_t_handler;
   (void) vl_api_product_core_ct_fastpath_config_t_handler;
+  (void) vl_api_product_core_subject_map_publish_t_handler;
   return sakamoto_test_message_id_base;
 }

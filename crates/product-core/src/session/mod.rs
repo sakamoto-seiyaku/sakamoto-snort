@@ -84,6 +84,9 @@ pub struct ProductCore {
     pub(super) generation: u64,
     pub(super) api_path: std::path::PathBuf,
     pub(super) observation: Option<crate::observation_service::ObservationService>,
+    pub(super) pending_observation_subjects: std::sync::Mutex<Vec<(u64, String)>>,
+    pub(super) pending_observation_uids: std::sync::Mutex<Vec<(u32, String)>>,
+    pub(super) last_subject_map_digest: Option<u64>,
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
@@ -104,6 +107,9 @@ impl ProductCore {
             generation,
             api_path: std::path::PathBuf::new(),
             observation: None,
+            pending_observation_subjects: std::sync::Mutex::new(Vec::new()),
+            pending_observation_uids: std::sync::Mutex::new(Vec::new()),
+            last_subject_map_digest: None,
             _not_sync: PhantomData,
         }
     }
@@ -193,6 +199,9 @@ impl ProductCore {
                 generation,
                 api_path,
                 observation: None,
+                pending_observation_subjects: std::sync::Mutex::new(Vec::new()),
+                pending_observation_uids: std::sync::Mutex::new(Vec::new()),
+                last_subject_map_digest: None,
                 _not_sync: PhantomData,
             },
             status,

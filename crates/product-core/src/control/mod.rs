@@ -170,7 +170,7 @@ pub fn query_saved_activity_page(
             .map_err(|error| ControlError::new("internal_error", error.to_string())),
         Err(error) if error == "observation_history_unavailable" => {
             serde_json::to_value(sakamoto_control_ipc::ActivityPageResponse {
-                schema: 1,
+                schema: 2,
                 source: "unavailable".into(),
                 kind: params.kind,
                 keyword: params.keyword.as_deref().unwrap_or("").trim().to_owned(),
@@ -283,6 +283,12 @@ fn dispatch_policy_request(
                 expected_saved_revision,
                 core.as_deref_mut(),
             );
+            if let Some(live) = core.as_deref() {
+                live.register_observation_subjects(
+                    policy.known_subject_map().into_iter().collect(),
+                    Vec::new(),
+                );
+            }
             serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }
@@ -314,26 +320,49 @@ fn dispatch_policy_request(
         RulesSetDnsSpec {
             expected_saved_revision,
             spec,
+            assoc_enforcement_enabled,
         } => {
             let reply = policy
-                .set_dns_spec(expected_saved_revision, spec, core.as_deref_mut())
+                .set_dns_spec_with_assoc(
+                    expected_saved_revision,
+                    spec,
+                    assoc_enforcement_enabled,
+                    core.as_deref_mut(),
+                )
                 .map_err(|msg| ControlError::new("invalid_argument", msg))?;
             serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }
         RulesSetNetworkGate {
             expected_saved_revision,
+            subject,
             uid,
             network_context,
             blocked,
         } => {
-            let reply = policy.set_network_gate(
+            let resolved_subject = if let Some(s) = subject.filter(|s| !s.trim().is_empty()) {
+                s
+            } else if let Some(u) = uid {
+                sakamoto_control_ipc::TargetPlatform::current().uid_subject(u)
+            } else {
+                return Err(ControlError::new(
+                    "invalid_argument",
+                    "rules.set_network_gate requires non-empty subject or uid",
+                ));
+            };
+            let reply = policy.set_network_gate_subject(
                 expected_saved_revision,
-                uid,
+                &resolved_subject,
                 network_context,
                 blocked,
                 core.as_deref_mut(),
             );
+            if let Some(live) = core.as_deref() {
+                live.register_observation_subjects(
+                    policy.known_subject_map().into_iter().collect(),
+                    Vec::new(),
+                );
+            }
             serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()))
         }

@@ -214,14 +214,14 @@ fn dns_settings_card(store: Store, app: Coordinator) -> impl IntoElement {
 fn config_import_export_card(store: Store, app: Coordinator) -> impl IntoElement {
     card()
         .child(
-            text("配置导入 / 导出 (sakamoto-config-v1)")
+            text("配置导入 / 导出 (sakamoto-config-v2)")
                 .text_base()
                 .font_weight(FontWeight::BOLD)
                 .text_color(move || theme().foreground),
         )
         .child(
             text(
-                "从 VPP 导出权威配置 JSON，或粘贴修改后的 sakamoto-config-v1 JSON 进行校验并导入。",
+                "从 VPP 导出权威配置 JSON，或粘贴修改后的 sakamoto-config-v2（兼容 v1）JSON 进行校验并导入。",
             )
             .text_xs()
             .text_color(move || theme().muted_foreground),
@@ -229,7 +229,7 @@ fn config_import_export_card(store: Store, app: Coordinator) -> impl IntoElement
         .child(
             styled_input(
                 move || store.json_buffer.get(),
-                "在此查看导出的 JSON，或粘贴待导入的 sakamoto-config-v1 JSON",
+                "在此查看导出的 JSON，或粘贴待导入的 sakamoto-config-v2 JSON",
                 move |v: &str| {
                     store.json_dirty.set(true);
                     store.json_buffer.set(v.to_owned());

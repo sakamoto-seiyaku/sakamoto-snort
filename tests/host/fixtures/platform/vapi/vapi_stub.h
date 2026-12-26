@@ -290,6 +290,36 @@ vapi_msg_product_core_ct_fastpath_config *vapi_alloc_product_core_ct_fastpath_co
 vapi_error_e vapi_product_core_ct_fastpath_config(vapi_ctx_t, vapi_msg_product_core_ct_fastpath_config *,
   vapi_product_core_ct_fastpath_config_callback_t, void *);
 
+typedef struct {
+  uint32_t uid;
+  uint8_t subject_count;
+  uint8_t reserved[3];
+  uint64_t subject_ids[6];
+} vapi_type_product_subject_map_entry;
+typedef struct {
+  struct {
+    uint64_t expected_generation;
+    uint64_t revision;
+    uint8_t platform;
+    uint8_t flags;
+    uint16_t entry_count;
+    vapi_type_product_subject_map_entry entries[64];
+  } payload;
+} vapi_msg_product_core_subject_map_publish;
+typedef struct {
+  int32_t retval;
+  uint64_t active_revision;
+  uint64_t active_version;
+  uint32_t entry_count;
+} vapi_payload_product_core_subject_map_publish_reply;
+typedef vapi_error_e (*vapi_product_core_subject_map_publish_callback_t)(vapi_ctx_t, void *,
+  vapi_error_e, bool, vapi_payload_product_core_subject_map_publish_reply *);
+extern vapi_msg_id_t vapi_msg_id_product_core_subject_map_publish;
+extern vapi_msg_id_t vapi_msg_id_product_core_subject_map_publish_reply;
+vapi_msg_product_core_subject_map_publish *vapi_alloc_product_core_subject_map_publish(vapi_ctx_t);
+vapi_error_e vapi_product_core_subject_map_publish(vapi_ctx_t, vapi_msg_product_core_subject_map_publish *,
+  vapi_product_core_subject_map_publish_callback_t, void *);
+
 typedef struct __attribute__((__packed__)) {
   uint16_t _vl_msg_id;
   uint32_t context;
@@ -338,6 +368,10 @@ typedef struct __attribute__((__packed__)) {
   vapi_type_msg_header1_t header;
   vapi_payload_product_core_ct_fastpath_config_reply payload;
 } vapi_msg_product_core_ct_fastpath_config_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_subject_map_publish_reply payload;
+} vapi_msg_product_core_subject_map_publish_reply;
 
 #define VAPI_OK 0
 #define VAPI_EINVAL 22
@@ -368,7 +402,9 @@ typedef struct __attribute__((__packed__)) {
   vapi_msg_id_t vapi_msg_id_product_core_root_stop; \
   vapi_msg_id_t vapi_msg_id_product_core_root_stop_reply; \
   vapi_msg_id_t vapi_msg_id_product_core_ct_fastpath_config; \
-  vapi_msg_id_t vapi_msg_id_product_core_ct_fastpath_config_reply;
+  vapi_msg_id_t vapi_msg_id_product_core_ct_fastpath_config_reply; \
+  vapi_msg_id_t vapi_msg_id_product_core_subject_map_publish; \
+  vapi_msg_id_t vapi_msg_id_product_core_subject_map_publish_reply;
 
 extern vapi_msg_id_t vapi_msg_id_product_core_status;
 extern vapi_msg_id_t vapi_msg_id_product_core_status_reply;

@@ -11,7 +11,7 @@ mod rule_config;
 mod runtime;
 mod session;
 mod status;
-mod vapi;
+pub mod vapi;
 
 pub use dispatcher::{ControlResult, RequestDispatcher};
 pub use error::{ErrorCode, ProductError};

@@ -6,19 +6,23 @@
 pub mod compile;
 pub mod model;
 
-pub use compile::{compile_canonical_to_skimg2, CompileFailure, CompileSummary};
+pub use compile::{
+    compile_canonical_to_skimg2, compile_canonical_to_skimg2_for_platform, CompileFailure,
+    CompileSummary,
+};
 pub use model::{
     CanonicalCidr, CanonicalDnsConfig, CanonicalDomainList, CanonicalIpList, CanonicalNetworkGate,
     CanonicalPolicyConfig, CanonicalPortRange, CanonicalPredExpr, CanonicalResourceScope,
     CanonicalRule, CanonicalRuleAction, CanonicalRuleSpec, CANONICAL_POLICY_SCHEMA,
+    CANONICAL_POLICY_SCHEMA_V3,
 };
 
 use crate::ProductCore;
 use sakamoto_control_ipc::{
-    DnsConfigSpec, DnsEndpointState, NetworkContext, RuleDocument, RulesDocumentReply,
-    RulesMutationReply, RulesVppDocumentReply, MAX_RULE_IMPORT_BYTES, RULE_CONFIG_COMPILE,
-    RULE_CONFIG_CONFLICT, RULE_CONFIG_EXHAUSTED, RULE_CONFIG_INVALID, RULE_CONFIG_IO,
-    RULE_CONFIG_OK, RULE_CONFIG_PUBLISH,
+    DnsConfigSpec, DnsEndpointState, NetworkContext, RuleDocumentV2, RulesDocumentReply,
+    RulesMutationReply, RulesVppDocumentReply, TargetPlatform, MAX_RULE_IMPORT_BYTES,
+    RULE_CONFIG_COMPILE, RULE_CONFIG_CONFLICT, RULE_CONFIG_EXHAUSTED, RULE_CONFIG_INVALID,
+    RULE_CONFIG_IO, RULE_CONFIG_OK, RULE_CONFIG_PUBLISH,
 };
 use skimg::v2::DEFAULT_MAX_BYTES;
 use std::fs::{self, File, OpenOptions};
@@ -87,8 +91,11 @@ fn write_dns_boot_snapshot(
     skimg2_dir: &Path,
     revision: u64,
     dns: &CanonicalDnsConfig,
+    assoc_enforcement_enabled: bool,
 ) -> Result<(), String> {
-    let c_dns = dns.to_c_dns_config().map_err(str::to_string)?;
+    let c_dns = dns
+        .to_c_dns_config_with_flags(assoc_enforcement_enabled)
+        .map_err(str::to_string)?;
     let payload = encode_dns_config_native_bytes(&c_dns);
     let mut buf = Vec::with_capacity(32 + payload.len());
     buf.extend_from_slice(b"SKDNS001");
@@ -278,6 +285,9 @@ fn ensure_trusted_dir(dir: &Path) -> Result<(), PolicyAuthorityError> {
 }
 
 fn atomic_write_json(path: &Path, config: &CanonicalPolicyConfig) -> Result<(), String> {
+    config
+        .validate_stored()
+        .map_err(|e| format!("validate policy before persist: {e}"))?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -345,7 +355,7 @@ impl PolicyAuthority {
             }
         }
 
-        let config = match fs::symlink_metadata(&policy_path) {
+        let (config, migrated) = match fs::symlink_metadata(&policy_path) {
             Ok(_) => {
                 let (_meta, raw_bytes) =
                     read_regular_file_nofollow(&policy_path, MAX_POLICY_JSON_BYTES).map_err(|e| {
@@ -360,21 +370,23 @@ impl PolicyAuthority {
                         policy_path.display()
                     ))
                 })?;
-                let parsed: CanonicalPolicyConfig = serde_json::from_str(&text).map_err(|e| {
-                    PolicyAuthorityError::CorruptedConfig(format!(
-                        "parse {}: {e}",
-                        policy_path.display()
-                    ))
-                })?;
-                parsed
-                    .validate_stored()
-                    .map_err(PolicyAuthorityError::CorruptedConfig)?;
-                parsed
+                let (parsed, migrated) =
+                    CanonicalPolicyConfig::parse_or_migrate(&text, TargetPlatform::current())
+                        .map_err(|e| {
+                        PolicyAuthorityError::CorruptedConfig(format!(
+                            "parse {}: {e}",
+                            policy_path.display()
+                        ))
+                    })?;
+                // ADR-0011 transactional compile-before-commit: do NOT overwrite the
+                // legacy schema=3 file until `.skimg` compilation and `current.dns`
+                // snapshot staging both succeed below.
+                (parsed, migrated)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let initial = CanonicalPolicyConfig::initial();
                 atomic_write_json(&policy_path, &initial).map_err(PolicyAuthorityError::Io)?;
-                initial
+                (initial, false)
             }
             Err(e) => {
                 return Err(PolicyAuthorityError::CorruptedConfig(format!(
@@ -386,44 +398,55 @@ impl PolicyAuthority {
 
         let filename = skimg_filename_for(config.saved_revision, 0);
         let full_path = skimg2_dir.join(&filename);
-        let reused_summary = match read_regular_file_nofollow(&full_path, DEFAULT_MAX_BYTES) {
-            Ok((m, bytes))
-                if (m.permissions().mode() & 0o222) == 0
-                    && m.len() >= 64
-                    && m.len() <= DEFAULT_MAX_BYTES =>
-            {
-                skimg::v2::verify_skimg2(&bytes).ok().and_then(|img| {
-                    if img.revision != config.saved_revision {
-                        return None;
-                    }
-                    Some(CompileSummary {
-                        image_bytes: bytes.len() as u64,
-                        rule_count: img.rule_count() as u32,
-                        domain_count: img.domain_count() as u32,
-                        scope_count: config.scopes.len() as u32,
+        let reused_summary = if migrated {
+            None
+        } else {
+            match read_regular_file_nofollow(&full_path, DEFAULT_MAX_BYTES) {
+                Ok((m, bytes))
+                    if (m.permissions().mode() & 0o222) == 0
+                        && m.len() >= 64
+                        && m.len() <= DEFAULT_MAX_BYTES =>
+                {
+                    skimg::v2::verify_skimg2(&bytes).ok().and_then(|img| {
+                        if img.revision != config.saved_revision {
+                            return None;
+                        }
+                        Some(CompileSummary {
+                            image_bytes: bytes.len() as u64,
+                            rule_count: img.rule_count() as u32,
+                            domain_count: img.domain_count() as u32,
+                            scope_count: config.scopes.len() as u32,
+                        })
                     })
-                })
+                }
+                _ => None,
             }
-            _ => None,
         };
 
         let (current_skimg_filename, summary, last_compile_error) = match reused_summary {
             Some(s) => (filename, s, RULE_CONFIG_OK),
-            None => {
-                let _ = fs::remove_file(&full_path);
-                match compile_canonical_to_skimg2(&config, &skimg2_dir, &full_path) {
-                    Ok(s) => (filename, s, RULE_CONFIG_OK),
-                    Err(failure) => {
-                        // Never lock out the control plane on restart: expose the
-                        // persisted config for inspection/repair (`rules.import`/`rules.clear`)
-                        // while blocking live activation until recompiled cleanly.
-                        (String::new(), CompileSummary::default(), failure.code)
-                    }
+            None => match compile_canonical_to_skimg2(&config, &skimg2_dir, &full_path) {
+                Ok(s) => (filename, s, RULE_CONFIG_OK),
+                Err(failure) => {
+                    // Never lock out the control plane on restart: expose the
+                    // persisted config for inspection/repair (`rules.import`/`rules.clear`)
+                    // while blocking live activation until recompiled cleanly.
+                    (String::new(), CompileSummary::default(), failure.code)
                 }
-            }
+            },
         };
-        write_dns_boot_snapshot(&skimg2_dir, config.saved_revision, &config.dns)
+        if !migrated || last_compile_error == RULE_CONFIG_OK {
+            write_dns_boot_snapshot(
+                &skimg2_dir,
+                config.saved_revision,
+                &config.dns,
+                config.dns_assoc_enforcement_enabled,
+            )
             .map_err(PolicyAuthorityError::Io)?;
+            if migrated {
+                atomic_write_json(&policy_path, &config).map_err(PolicyAuthorityError::Io)?;
+            }
+        }
 
         let mut authority = Self {
             policy_path,
@@ -435,7 +458,11 @@ impl PolicyAuthority {
             last_compile_error,
             read_only: false,
         };
-        authority.gc_old_images();
+        if authority.last_compile_error == RULE_CONFIG_OK
+            && !authority.current_skimg_filename.is_empty()
+        {
+            authority.gc_old_images();
+        }
         Ok(authority)
     }
 
@@ -461,15 +488,14 @@ impl PolicyAuthority {
                         policy_path.display()
                     ))
                 })?;
-                let parsed: CanonicalPolicyConfig = serde_json::from_str(&text).map_err(|e| {
-                    PolicyAuthorityError::CorruptedConfig(format!(
-                        "parse {}: {e}",
-                        policy_path.display()
-                    ))
-                })?;
-                parsed
-                    .validate_stored()
-                    .map_err(PolicyAuthorityError::CorruptedConfig)?;
+                let (parsed, _migrated) =
+                    CanonicalPolicyConfig::parse_or_migrate(&text, TargetPlatform::current())
+                        .map_err(|e| {
+                        PolicyAuthorityError::CorruptedConfig(format!(
+                            "parse {}: {e}",
+                            policy_path.display()
+                        ))
+                    })?;
                 parsed
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => CanonicalPolicyConfig::initial(),
@@ -528,6 +554,10 @@ impl PolicyAuthority {
 
     pub fn config(&self) -> &CanonicalPolicyConfig {
         &self.config
+    }
+
+    pub fn known_subject_map(&self) -> std::collections::HashMap<u64, String> {
+        self.config.known_subject_map()
     }
 
     pub fn last_summary(&self) -> &CompileSummary {
@@ -597,6 +627,7 @@ impl PolicyAuthority {
         mix(&dns.enabled.to_le_bytes());
         mix(&dns.family.to_le_bytes());
         mix(&dns.port.to_le_bytes());
+        mix(&dns.reserved2.to_le_bytes());
         mix(&dns.address);
         let ep_count = (dns.endpoint_count as usize).min(crate::rule_config::DNS_MAX_ENDPOINTS);
         let rt_count = (dns.route_count as usize).min(crate::rule_config::DNS_MAX_ROUTES);
@@ -681,7 +712,6 @@ impl PolicyAuthority {
 
         let dns_c = self
             .config
-            .dns
             .to_c_dns_config()
             .map_err(|e| format!("invalid canonical DNS config: {e}"))?;
         let dns_res = core
@@ -744,11 +774,10 @@ impl PolicyAuthority {
         active_versions: Vec<String>,
         active_dns: Option<DnsEndpointState>,
         live_dns_digest: Option<u64>,
-        configuration: Option<RuleDocument>,
+        configuration: Option<RuleDocumentV2>,
     ) -> RulesDocumentReply {
         let saved_digest = self
             .config
-            .dns
             .to_c_dns_config()
             .ok()
             .map(|c| Self::dns_config_digest(&c));
@@ -771,12 +800,14 @@ impl PolicyAuthority {
             dns_spec: Some(self.config.dns.to_spec()),
             dns_spec_applied,
             dns_spec_digest: saved_digest.map(|d| format!("{d:016x}")),
+            dns_assoc_enforcement_enabled: self.config.dns_assoc_enforcement_enabled,
+            forward_protection_enabled: self.config.forward_protection_enabled,
             configuration,
             export_error: None,
         })
     }
 
-    /// Import a complete `sakamoto-config-v1` JSON document.
+    /// Import a complete `sakamoto-config-v2` (or legacy `sakamoto-config-v1`) JSON document.
     ///
     /// Order of operations (ADR-0011):
     /// 1. Parse & syntax-validate JSON (failure -> `RulesDocumentReply::Prepare`).
@@ -785,8 +816,8 @@ impl PolicyAuthority {
     ///    BEFORE committing canonical JSON so invalid graphs/references never
     ///    pollute disk state or overwrite the previous valid `.skimg`.
     /// 4. Atomically persist `current.dns` + `canonical-policy.json` and commit in memory.
-    /// 5. If `core` is `Some`, hot-publish `.skimg` to live VPP generation;
-    ///    if `core` is `None` (stopped/paused), return `active_revision = 0`.
+    /// 5. If `core` is `Some`, hot-publish `.skimg` (and updated DNS config if changed)
+    ///    to live VPP generation; if `core` is `None` (stopped/paused), return `active_revision = 0`.
     pub fn import_document(
         &mut self,
         text: &str,
@@ -806,14 +837,20 @@ impl PolicyAuthority {
                 ),
             };
         }
-        let doc = match RuleDocument::parse_json(text) {
-            Ok(doc) => doc,
-            Err(err) => {
-                return RulesDocumentReply::Prepare { error: err.message };
-            }
-        };
+        let (mut doc, is_legacy_v1) =
+            match RuleDocumentV2::parse_json_or_v1_with_origin(text, TargetPlatform::current()) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return RulesDocumentReply::Prepare { error: err.message };
+                }
+            };
+        if is_legacy_v1 {
+            // Legacy v1 documents have no `forward_protection_enabled` field;
+            // preserve the persisted v2 toggle just like `dns`.
+            doc.forward_protection_enabled = self.config.forward_protection_enabled;
+        }
 
-        let (live_gen, live_active_rev, _live_active_count, live_active_dns, live_dns_digest) =
+        let (live_gen, live_active_rev, _live_active_count, mut live_active_dns, mut live_dns_digest) =
             Self::query_live_state(core.as_deref_mut());
 
         if expected_saved_revision != self.config.saved_revision {
@@ -832,8 +869,15 @@ impl PolicyAuthority {
             );
         }
 
+        let prev_dns_digest = self
+            .config
+            .to_c_dns_config()
+            .ok()
+            .map(|c| Self::dns_config_digest(&c));
         let mut candidate = self.config.clone();
-        if let Err((code, err_idx)) = candidate.apply_rule_document(&doc) {
+        if let Err((code, err_idx)) =
+            candidate.apply_rule_document_v2(&doc, TargetPlatform::current())
+        {
             return self.doc_vpp_reply(
                 live_gen,
                 live_active_rev,
@@ -853,7 +897,7 @@ impl PolicyAuthority {
         // 1) Validate DNS config & compile immutable `.skimg` first.
         // 2) Stage `current.dns` (`SKDNS001`) before committing JSON.
         // 3) Commit `canonical-policy.json` atomically as the single final commit point.
-        if candidate.dns.to_c_dns_config().is_err() {
+        if candidate.validate_stored().is_err() {
             return self.doc_vpp_reply(
                 live_gen,
                 live_active_rev,
@@ -868,6 +912,27 @@ impl PolicyAuthority {
                 None,
             );
         }
+        let candidate_dns_c = match candidate.to_c_dns_config() {
+            Ok(c) => c,
+            Err(_) => {
+                return self.doc_vpp_reply(
+                    live_gen,
+                    live_active_rev,
+                    RULE_CONFIG_INVALID,
+                    RULE_CONFIG_INVALID,
+                    self.last_compile_error,
+                    u32::MAX,
+                    0,
+                    Vec::new(),
+                    live_active_dns,
+                    live_dns_digest,
+                    None,
+                );
+            }
+        };
+        let new_dns_digest = Some(Self::dns_config_digest(&candidate_dns_c));
+        let dns_changed = prev_dns_digest != new_dns_digest;
+
         let (filename, summary) = match self.compile_fresh_image(&candidate) {
             Ok(pair) => pair,
             Err(failure) => {
@@ -887,8 +952,13 @@ impl PolicyAuthority {
             }
         };
 
-        if write_dns_boot_snapshot(&self.skimg2_dir, candidate.saved_revision, &candidate.dns)
-            .is_err()
+        if write_dns_boot_snapshot(
+            &self.skimg2_dir,
+            candidate.saved_revision,
+            &candidate.dns,
+            candidate.dns_assoc_enforcement_enabled,
+        )
+        .is_err()
         {
             let _ = fs::remove_file(self.skimg2_dir.join(&filename));
             return self.doc_vpp_reply(
@@ -911,6 +981,7 @@ impl PolicyAuthority {
                 &self.skimg2_dir,
                 self.config.saved_revision,
                 &self.config.dns,
+                self.config.dns_assoc_enforcement_enabled,
             );
             return self.doc_vpp_reply(
                 live_gen,
@@ -931,6 +1002,36 @@ impl PolicyAuthority {
 
         let (generation, active_revision, result, active_versions) =
             if let Some(core) = core {
+                if dns_changed {
+                    match core.apply_dns_config(self.config.saved_revision, &candidate_dns_c) {
+                        Ok(dns_status) if dns_status.error_code == RULE_CONFIG_OK => {
+                            live_active_dns =
+                                Some(CanonicalDnsConfig::endpoint_state_from_c(&dns_status.dns));
+                            live_dns_digest = Some(Self::dns_config_digest(&dns_status.dns));
+                        }
+                        Ok(dns_status) => {
+                            return self.doc_vpp_reply(
+                                dns_status.generation,
+                                live_active_rev,
+                                dns_status.error_code,
+                                RULE_CONFIG_OK,
+                                RULE_CONFIG_OK,
+                                u32::MAX,
+                                0,
+                                Vec::new(),
+                                Some(CanonicalDnsConfig::endpoint_state_from_c(&dns_status.dns)),
+                                Some(Self::dns_config_digest(&dns_status.dns)),
+                                Some(self.config.to_rule_document()),
+                            );
+                        }
+                        Err(err) => {
+                            return RulesDocumentReply::Transport {
+                                code: i64::from(err.code().raw()),
+                                error: format!("{err:?}"),
+                            };
+                        }
+                    }
+                }
                 match core.skimg2_publish(&self.current_skimg_filename, DEFAULT_MAX_BYTES) {
                     Ok(pub_res) => (
                         pub_res.generation,
@@ -1013,11 +1114,11 @@ impl PolicyAuthority {
         self.persist_compile_and_publish_mutation(candidate, core, live_gen, live_active_rev, live_active_count, live_active_dns, false)
     }
 
-    /// Toggle a first-class per-UID network gate `(uid, network_context, blocked)`.
-    pub fn set_network_gate(
+    /// Toggle a first-class per-subject network gate `(subject, network_context, blocked)`.
+    pub fn set_network_gate_subject(
         &mut self,
         expected_saved_revision: u64,
-        uid: u32,
+        subject: &str,
         network_context: NetworkContext,
         blocked: bool,
         mut core: Option<&mut ProductCore>,
@@ -1047,7 +1148,12 @@ impl PolicyAuthority {
             );
         }
         let mut candidate = self.config.clone();
-        if let Err(code) = candidate.set_network_gate(uid, network_context, blocked) {
+        if let Err(code) = candidate.set_network_gate_subject(
+            subject,
+            network_context,
+            blocked,
+            TargetPlatform::current(),
+        ) {
             return self.mutation_error_reply(
                 live_gen,
                 live_active_rev,
@@ -1061,6 +1167,19 @@ impl PolicyAuthority {
         self.persist_compile_and_publish_mutation(candidate, core, live_gen, live_active_rev, live_active_count, live_active_dns, false)
     }
 
+    /// Legacy UID convenience wrapper for `set_network_gate_subject`.
+    pub fn set_network_gate(
+        &mut self,
+        expected_saved_revision: u64,
+        uid: u32,
+        network_context: NetworkContext,
+        blocked: bool,
+        core: Option<&mut ProductCore>,
+    ) -> RulesMutationReply {
+        let subject = TargetPlatform::current().uid_subject(uid);
+        self.set_network_gate_subject(expected_saved_revision, &subject, network_context, blocked, core)
+    }
+
     /// Update simple DNS upstream (`off` or UDP `<ip> [port]`) offline or online.
     pub fn set_dns_simple(
         &mut self,
@@ -1072,25 +1191,39 @@ impl PolicyAuthority {
     ) -> Result<RulesMutationReply, String> {
         let dns = CanonicalDnsConfig::from_simple_ip(enabled, address, port)
             .map_err(str::to_string)?;
-        Ok(self.set_dns_canonical(expected_saved_revision, dns, core))
+        Ok(self.set_dns_canonical(expected_saved_revision, dns, None, core))
     }
 
-    /// Update full DNS routing program (`Off | SimpleUdp | Program { DoT/DoH/routes/exceptions }`).
+    /// Update full DNS routing program (`Off | SimpleUdp | Program { DoT/DoH/routes/exceptions }`)
+    /// and optionally toggle DNS association enforcement (`assoc_enforcement_enabled`).
     pub fn set_dns_spec(
         &mut self,
         expected_saved_revision: u64,
         spec: DnsConfigSpec,
         core: Option<&mut ProductCore>,
     ) -> Result<RulesMutationReply, String> {
+        self.set_dns_spec_with_assoc(expected_saved_revision, spec, None, core)
+    }
+
+    pub fn set_dns_spec_with_assoc(
+        &mut self,
+        expected_saved_revision: u64,
+        spec: DnsConfigSpec,
+        assoc_enforcement_enabled: Option<bool>,
+        core: Option<&mut ProductCore>,
+    ) -> Result<RulesMutationReply, String> {
         let dns = CanonicalDnsConfig::from_spec(spec);
-        dns.to_c_dns_config().map_err(str::to_string)?;
-        Ok(self.set_dns_canonical(expected_saved_revision, dns, core))
+        let assoc = assoc_enforcement_enabled.unwrap_or(self.config.dns_assoc_enforcement_enabled);
+        dns.to_c_dns_config_with_flags(assoc)
+            .map_err(str::to_string)?;
+        Ok(self.set_dns_canonical(expected_saved_revision, dns, assoc_enforcement_enabled, core))
     }
 
     pub fn set_dns_canonical(
         &mut self,
         expected_saved_revision: u64,
         dns: CanonicalDnsConfig,
+        assoc_enforcement_enabled: Option<bool>,
         mut core: Option<&mut ProductCore>,
     ) -> RulesMutationReply {
         if self.read_only {
@@ -1117,7 +1250,9 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        if dns.to_c_dns_config().is_err() {
+        let next_assoc =
+            assoc_enforcement_enabled.unwrap_or(self.config.dns_assoc_enforcement_enabled);
+        if dns.to_c_dns_config_with_flags(next_assoc).is_err() {
             return self.mutation_error_reply(
                 live_gen,
                 live_active_rev,
@@ -1130,6 +1265,7 @@ impl PolicyAuthority {
         }
         let mut candidate = self.config.clone();
         candidate.dns = dns;
+        candidate.dns_assoc_enforcement_enabled = next_assoc;
         let Some(next_rev) = candidate.saved_revision.checked_add(1) else {
             return self.mutation_error_reply(
                 live_gen,
@@ -1171,7 +1307,7 @@ impl PolicyAuthority {
         // 1) Validate DNS config & compile immutable `.skimg` first.
         // 2) Stage `current.dns` (`SKDNS001`) before committing JSON.
         // 3) Commit `canonical-policy.json` atomically as the single final commit point.
-        if candidate.dns.to_c_dns_config().is_err() {
+        if candidate.validate_stored().is_err() || candidate.to_c_dns_config().is_err() {
             return self.mutation_error_reply(
                 live_gen,
                 live_active_rev,
@@ -1205,8 +1341,13 @@ impl PolicyAuthority {
             }
         };
 
-        if write_dns_boot_snapshot(&self.skimg2_dir, candidate.saved_revision, &candidate.dns)
-            .is_err()
+        if write_dns_boot_snapshot(
+            &self.skimg2_dir,
+            candidate.saved_revision,
+            &candidate.dns,
+            candidate.dns_assoc_enforcement_enabled,
+        )
+        .is_err()
         {
             let _ = fs::remove_file(self.skimg2_dir.join(&filename));
             return self.mutation_error_reply(
@@ -1225,6 +1366,7 @@ impl PolicyAuthority {
                 &self.skimg2_dir,
                 self.config.saved_revision,
                 &self.config.dns,
+                self.config.dns_assoc_enforcement_enabled,
             );
             return self.mutation_error_reply(
                 live_gen,
@@ -1261,7 +1403,7 @@ impl PolicyAuthority {
 
         let mut active_dns_state = live_active_dns.unwrap_or_default();
         if publish_dns {
-            let Ok(dns_c) = self.config.dns.to_c_dns_config() else {
+            let Ok(dns_c) = self.config.to_c_dns_config() else {
                 return self.mutation_error_reply(
                     live_gen,
                     live_active_rev,
@@ -1382,9 +1524,15 @@ impl PolicyAuthority {
 mod tests {
     use super::*;
     use sakamoto_control_ipc::{
-        DomainList, DomainListSyntax, RuleEntry, CONFIG_FORMAT_V1, RULE_CONFIG_CYCLE,
+        subject_id, DomainList, DomainListSyntax, DomainSelectorV2, IpSelectorV2, PolicyRuleV2,
+        PortRangeV2, ResourceScopeRefV2, RuleActionV2, RuleDirectionV2, RuleDocument, RuleEntry,
+        TransportProtocolV2, CONFIG_FORMAT_V1, CONFIG_FORMAT_V2, RULE_CONFIG_CYCLE,
         RULE_CONFIG_MODE_CONFLICT, RULE_CONFIG_REFERENCE,
     };
+
+    fn uid_subject_id(uid: u32) -> u64 {
+        subject_id(&TargetPlatform::current().uid_subject(uid))
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1645,10 +1793,12 @@ mod tests {
         ))
         .unwrap();
         cfg.rules.push(CanonicalRule {
+            id: "r-quota".into(),
             version: ver,
             name: "quota-only".into(),
             source: "test".into(),
-            spec: CanonicalRuleSpec::from_direct_fields(&fields, false).unwrap(),
+            spec: CanonicalRuleSpec::from_direct_fields(&fields, false, TargetPlatform::current())
+                .unwrap(),
             scope_id: Some(42),
         });
         fs::create_dir_all(&skimg_dir).unwrap();
@@ -1823,8 +1973,8 @@ mod tests {
         let img = skimg::v2::verify_skimg2(&bytes).unwrap();
         let mut pkt = skimg::v2::EvalPacket::default();
         pkt.subjects = vec![skimg::v2::SubjectKey {
-            kind: skimg::v2::SUBJECT_UID,
-            id: 10001,
+            kind: skimg::v2::SUBJECT_APP,
+            id: uid_subject_id(10001),
         }];
         pkt.protocol = 17;
         pkt.direction = 3;
@@ -1993,11 +2143,15 @@ mod tests {
         // High-priority (prio 1) UID=10042 POST ENFORCE ALLOW (AppProtocol HTTP=1002 -> bit 1)
         let v_uid = cfg.allocate_new_version().unwrap();
         cfg.rules.push(CanonicalRule {
+            id: "r-uid-http".into(),
             version: v_uid,
             name: "uid-http-allow".into(),
             source: "test".into(),
             spec: CanonicalRuleSpec {
-                uid: 10042,
+                subject: Some(TargetPlatform::current().uid_subject(10042)),
+                foreign_platform_inactive: false,
+                enabled: true,
+                observe: false,
                 priority: 1,
                 order: 0,
                 reason_id: 11,
@@ -2011,10 +2165,15 @@ mod tests {
                 dst_cidr: None,
                 src_ports: None,
                 dst_ports: None,
+                extra_src_ports: vec![],
+                extra_dst_ports: vec![],
                 app_protocols: vec![1002],
                 domain_lists: vec![],
+                inline_domains: vec![],
                 src_ip_lists: vec![],
                 dst_ip_lists: vec![],
+                inline_src_ips: vec![],
+                inline_dst_ips: vec![],
                 sni_absent: false,
                 ct_state: None,
                 flow_direction: None,
@@ -2026,11 +2185,15 @@ mod tests {
         // Low-priority (prio 10) UID_ANY L4 (PRE predicate) SHADOW DROP via binding
         let v_any = cfg.allocate_new_version().unwrap();
         cfg.rules.push(CanonicalRule {
+            id: "r-any-l4".into(),
             version: v_any,
             name: "any-l4-shadow".into(),
             source: "test".into(),
             spec: CanonicalRuleSpec {
-                uid: sakamoto_control_ipc::UID_ANY,
+                subject: None,
+                foreign_platform_inactive: false,
+                enabled: true,
+                observe: false,
                 priority: 10,
                 order: 1,
                 reason_id: 22,
@@ -2044,10 +2207,15 @@ mod tests {
                 dst_cidr: None,
                 src_ports: None,
                 dst_ports: None,
+                extra_src_ports: vec![],
+                extra_dst_ports: vec![],
                 app_protocols: vec![],
                 domain_lists: vec![],
+                inline_domains: vec![],
                 src_ip_lists: vec![],
                 dst_ip_lists: vec![],
+                inline_src_ips: vec![],
+                inline_dst_ips: vec![],
                 sni_absent: false,
                 ct_state: None,
                 flow_direction: None,
@@ -2072,8 +2240,8 @@ mod tests {
                 id: 0,
             },
             skimg::v2::SubjectKey {
-                kind: skimg::v2::SUBJECT_UID,
-                id: 10042,
+                kind: skimg::v2::SUBJECT_APP,
+                id: uid_subject_id(10042),
             },
         ];
         pkt_10042.protocol = 6;
@@ -2101,8 +2269,8 @@ mod tests {
                 id: 0,
             },
             skimg::v2::SubjectKey {
-                kind: skimg::v2::SUBJECT_UID,
-                id: 10099,
+                kind: skimg::v2::SUBJECT_APP,
+                id: uid_subject_id(10099),
             },
         ];
         pkt_10099.protocol = 6;
@@ -2149,11 +2317,15 @@ mod tests {
         });
         let v_reject = cfg.allocate_new_version().unwrap();
         cfg.rules.push(CanonicalRule {
+            id: "r-reject-corp".into(),
             version: v_reject,
             name: "reject-corp-ipset".into(),
             source: "test".into(),
             spec: CanonicalRuleSpec {
-                uid: 10050,
+                subject: Some(TargetPlatform::current().uid_subject(10050)),
+                foreign_platform_inactive: false,
+                enabled: true,
+                observe: false,
                 priority: 5,
                 order: 0,
                 reason_id: 77,
@@ -2170,10 +2342,15 @@ mod tests {
                     first: 443,
                     last: 443,
                 }),
+                extra_src_ports: vec![],
+                extra_dst_ports: vec![],
                 app_protocols: vec![],
                 domain_lists: vec![],
+                inline_domains: vec![],
                 src_ip_lists: vec![],
                 dst_ip_lists: vec![0],
+                inline_src_ips: vec![],
+                inline_dst_ips: vec![],
                 sni_absent: false,
                 ct_state: None,
                 flow_direction: None,
@@ -2185,10 +2362,10 @@ mod tests {
             .unwrap();
         let v_gate = cfg.network_gates[0].version;
 
-        // 1) Verify on-disk canonical-policy.json uses schema=3 structured spec & ip_lists (zero legacy "definition" field!)
+        // 1) Verify on-disk canonical-policy.json uses schema=4 structured spec & ip_lists (zero legacy "definition" field!)
         let disk_json = serde_json::to_string_pretty(&cfg).unwrap();
         let disk_val: serde_json::Value = serde_json::from_str(&disk_json).unwrap();
-        assert_eq!(disk_val["schema"], 3);
+        assert_eq!(disk_val["schema"], CANONICAL_POLICY_SCHEMA);
         assert!(disk_val["rules"][0].get("definition").is_none());
         assert!(disk_val["rules"][0].get("spec").is_some());
         assert_eq!(disk_val["rules"][0]["spec"]["action"], "reject");
@@ -2203,8 +2380,8 @@ mod tests {
         let img = skimg::v2::verify_skimg2(&bytes).unwrap();
         let mut pkt = skimg::v2::EvalPacket::default();
         pkt.subjects = vec![skimg::v2::SubjectKey {
-            kind: skimg::v2::SUBJECT_UID,
-            id: 10050,
+            kind: skimg::v2::SUBJECT_APP,
+            id: uid_subject_id(10050),
         }];
         pkt.family = 4;
         pkt.protocol = 6;
@@ -2232,17 +2409,25 @@ mod tests {
         assert_eq!(r_v6_hit.rule_id, v_reject);
         assert_eq!(r_v6_hit.action.access, skimg::v2::ACCESS_REJECT);
 
-        // 3) Full rules.export -> JSON -> rules.import round-trip MUST preserve first-class
-        //    network_gates, scope_id=7, Reject action, dst_ip_lists=[0], ip_lists, scopes!
+        // 3) Full rules.export (sakamoto-config-v2) -> JSON -> rules.import round-trip MUST preserve
+        //    first-class network_gates, scope_id=7, Reject action, dst_ip_lists, ip_lists, scopes!
         let RulesDocumentReply::Vpp(exported) = auth.export_document(None) else {
             panic!("expected Vpp export");
         };
         let doc = exported.configuration.unwrap();
-        assert_eq!(doc.rules.len(), 2);
-        assert_eq!(doc.rules[0].scope_id, Some(7));
-        assert_eq!(doc.rules[0].reject_action, Some(true));
-        assert!(!doc.rules[0].network_gate);
-        assert!(doc.rules[1].network_gate);
+        assert_eq!(doc.format, CONFIG_FORMAT_V2);
+        assert_eq!(doc.schema, CANONICAL_POLICY_SCHEMA);
+        assert_eq!(doc.rules.len(), 1);
+        assert_eq!(doc.network_gates.len(), 1);
+        assert_eq!(
+            doc.rules[0].resource_scope,
+            Some(ResourceScopeRefV2::ById { scope_id: 7 })
+        );
+        assert_eq!(doc.rules[0].action, RuleActionV2::Reject);
+        assert_eq!(
+            doc.network_gates[0].subject,
+            TargetPlatform::current().uid_subject(10050)
+        );
 
         let rev = auth.saved_revision();
         let RulesDocumentReply::Vpp(reimp) =
@@ -2255,30 +2440,6 @@ mod tests {
         assert_eq!(auth.config().network_gates.len(), 1);
         assert_eq!(auth.config().network_gates[0].version, v_gate);
         assert_eq!(auth.config().rules[0].version, v_reject);
-        assert_eq!(auth.config().rules[0].scope_id, Some(7));
-        assert_eq!(auth.config().rules[0].spec.action, CanonicalRuleAction::Reject);
-        assert_eq!(auth.config().rules[0].spec.dst_ip_lists, vec![0]);
-        assert_eq!(auth.config().ip_lists.len(), 1);
-
-        // 4) Legacy client round-trip (stripping optional scope_id/reject_action/network_gate JSON fields)
-        //    MUST STILL preserve network_gates, scope_id, Reject, and dst_ip_lists!
-        let mut legacy_val = serde_json::to_value(&doc).unwrap();
-        for item in legacy_val["rules"].as_array_mut().unwrap() {
-            let obj = item.as_object_mut().unwrap();
-            obj.remove("scope_id");
-            obj.remove("reject_action");
-            obj.remove("network_gate");
-        }
-        let rev2 = auth.saved_revision();
-        let RulesDocumentReply::Vpp(reimp2) =
-            auth.import_document(&serde_json::to_string(&legacy_val).unwrap(), rev2, None)
-        else {
-            panic!("expected Vpp legacy reimport");
-        };
-        assert_eq!(reimp2.result, RULE_CONFIG_OK);
-        assert_eq!(auth.config().rules.len(), 1);
-        assert_eq!(auth.config().network_gates.len(), 1);
-        assert_eq!(auth.config().network_gates[0].version, v_gate);
         assert_eq!(auth.config().rules[0].scope_id, Some(7));
         assert_eq!(auth.config().rules[0].spec.action, CanonicalRuleAction::Reject);
         assert_eq!(auth.config().rules[0].spec.dst_ip_lists, vec![0]);
@@ -2326,7 +2487,10 @@ mod tests {
         };
         let v_rule = cfg.allocate_new_version().unwrap();
         let orig_spec = CanonicalRuleSpec {
-            uid: 10077,
+            subject: Some(TargetPlatform::current().uid_subject(10077)),
+            foreign_platform_inactive: false,
+            enabled: true,
+            observe: false,
             priority: 10,
             order: 0,
             reason_id: 99,
@@ -2343,17 +2507,23 @@ mod tests {
                 first: 443,
                 last: 443,
             }),
+            extra_src_ports: vec![],
+            extra_dst_ports: vec![],
             app_protocols: vec![1002],
             domain_lists: vec![0],
+            inline_domains: vec![],
             src_ip_lists: vec![],
             dst_ip_lists: vec![0],
+            inline_src_ips: vec![],
+            inline_dst_ips: vec![],
             sni_absent: false,
             ct_state: Some(2),
             flow_direction: Some(1),
             expr: Some(complex_expr.clone()),
         };
-        assert!(orig_spec.needs_structured_pred_extension());
+        assert!(orig_spec.has_structured_pred_extension());
         cfg.rules.push(CanonicalRule {
+            id: "r-complex".into(),
             version: v_rule,
             name: "complex-ip-or-rule".into(),
             source: "test".into(),
@@ -2369,10 +2539,17 @@ mod tests {
             panic!("expected Vpp export");
         };
         let doc = exported.configuration.unwrap();
-        assert!(doc.ip_lists.is_some());
-        assert_eq!(doc.rules[0].dst_ip_lists, vec![0]);
+        assert_eq!(doc.ip_lists.len(), 1);
+        assert_eq!(
+            doc.rules[0]
+                .dst_ip_selector
+                .as_ref()
+                .unwrap()
+                .list_names,
+            vec!["corp-net".to_string()]
+        );
         assert!(doc.rules[0].structured_pred.is_some());
-        assert_eq!(doc.rules[0].reject_action, Some(true));
+        assert_eq!(doc.rules[0].action, RuleActionV2::Reject);
 
         let rev = auth.saved_revision();
         let RulesDocumentReply::Vpp(r1) =
@@ -2383,38 +2560,13 @@ mod tests {
         assert_eq!(r1.result, RULE_CONFIG_OK);
         assert_eq!(auth.config().rules[0].spec, orig_spec);
 
-        // (a2) Legacy client stripping ALL optional fields (structured_pred/src_ip_lists/dst_ip_lists/ip_lists/reject_action/scope_id)
-        //      MUST NOT degrade to match-all Pred::True!
-        let mut legacy_val = serde_json::to_value(&doc).unwrap();
-        legacy_val.as_object_mut().unwrap().remove("ip_lists");
-        let obj = legacy_val["rules"][0].as_object_mut().unwrap();
-        obj.remove("structured_pred");
-        obj.remove("src_ip_lists");
-        obj.remove("dst_ip_lists");
-        obj.remove("scope_id");
-        obj.remove("reject_action");
-        let rev = auth.saved_revision();
-        let RulesDocumentReply::Vpp(r2) =
-            auth.import_document(&serde_json::to_string(&legacy_val).unwrap(), rev, None)
-        else {
-            panic!("expected Vpp");
-        };
-        assert_eq!(r2.result, RULE_CONFIG_OK);
-        assert_eq!(auth.config().rules[0].spec, orig_spec);
-        assert_eq!(auth.config().rules[0].scope_id, Some(7));
-
-        // (b) Editing priority (10 -> 25) and dst_port (443 -> 8443) — even when a legacy client
-        //     strips `reject_action` — preserves structured_pred, dst_ip_lists & Reject!
+        // (b) Editing priority (10 -> 25) and dst_port (443 -> 8443) in v2 preserves structured_pred & Reject!
         let mut edited_doc = doc.clone();
-        let mut f = sakamoto_control_ipc::DirectRuleFields::parse(&edited_doc.rules[0].definition)
-            .unwrap();
-        f.base_version = f.version;
-        f.version = 0;
-        f.priority = 25;
-        f.dport_first = 8443;
-        f.dport_last = 8443;
-        edited_doc.rules[0].definition = f.format();
-        edited_doc.rules[0].reject_action = None; // simulate legacy client stripping optional field
+        edited_doc.rules[0].priority = 25;
+        edited_doc.rules[0].dst_ports = vec![PortRangeV2 {
+            start: 8443,
+            end: 8443,
+        }];
         let rev = auth.saved_revision();
         let RulesDocumentReply::Vpp(r3) =
             auth.import_document(&serde_json::to_string(&edited_doc).unwrap(), rev, None)
@@ -2436,14 +2588,9 @@ mod tests {
         assert_eq!(auth.config().rules[0].spec.app_protocols, vec![1002]);
         assert_eq!(auth.config().rules[0].spec.expr, Some(complex_expr.clone()));
 
-        // Explicitly passing `reject_action: Some(false)` converts Reject -> Drop.
+        // Explicitly changing action to Block converts Reject -> Drop.
         let mut downgrade_doc = auth.config().to_rule_document();
-        let mut fd = sakamoto_control_ipc::DirectRuleFields::parse(&downgrade_doc.rules[0].definition)
-            .unwrap();
-        fd.base_version = fd.version;
-        fd.version = 0;
-        downgrade_doc.rules[0].definition = fd.format();
-        downgrade_doc.rules[0].reject_action = Some(false);
+        downgrade_doc.rules[0].action = RuleActionV2::Block;
         let rev = auth.saved_revision();
         let RulesDocumentReply::Vpp(r_down) =
             auth.import_document(&serde_json::to_string(&downgrade_doc).unwrap(), rev, None)
@@ -2461,7 +2608,8 @@ mod tests {
         let mut fresh_auth =
             PolicyAuthority::open(fresh_policy.clone(), fresh_skimg.clone()).unwrap();
         assert!(fresh_auth.config().scopes.is_empty());
-        assert!(doc.scopes.as_ref().is_some_and(|s| s.len() == 1 && s[0].scope_id == 7));
+        assert_eq!(doc.scopes.len(), 1);
+        assert_eq!(doc.scopes[0].scope_id, 7);
         let RulesDocumentReply::Vpp(r_fresh) =
             fresh_auth.import_document(&serde_json::to_string(&doc).unwrap(), 1, None)
         else {
@@ -2490,8 +2638,8 @@ mod tests {
         let img = skimg::v2::verify_skimg2(&bytes).unwrap();
         let mut pkt = skimg::v2::EvalPacket::default();
         pkt.subjects = vec![skimg::v2::SubjectKey {
-            kind: skimg::v2::SUBJECT_UID,
-            id: 10077,
+            kind: skimg::v2::SUBJECT_APP,
+            id: uid_subject_id(10077),
         }];
         pkt.family = 4;
         pkt.protocol = 6;
@@ -2512,7 +2660,7 @@ mod tests {
         pkt.dst_addr[..4].copy_from_slice(&[203, 0, 113, 9]);
         assert!(!img.eval(&pkt).matched);
 
-        // (d) Malformed structured_pred & out-of-bounds src_ip_lists MUST fail with RULE_CONFIG_INVALID
+        // (d) Malformed structured_pred & unknown src_ip_lists MUST fail with RULE_CONFIG_INVALID
         let mut bad_doc = doc.clone();
         bad_doc.rules[0].structured_pred = Some(serde_json::json!({"unknown_field": 123}));
         let RulesDocumentReply::Vpp(bad_r) = fresh_auth.import_document(
@@ -2525,7 +2673,10 @@ mod tests {
         assert_eq!(bad_r.result, RULE_CONFIG_INVALID);
 
         let mut oob_doc = doc.clone();
-        oob_doc.rules[0].src_ip_lists = vec![9];
+        oob_doc.rules[0].src_ip_selector = Some(IpSelectorV2 {
+            list_names: vec!["does-not-exist".into()],
+            cidrs: vec![],
+        });
         let RulesDocumentReply::Vpp(oob_r) = fresh_auth.import_document(
             &serde_json::to_string(&oob_doc).unwrap(),
             fresh_auth.saved_revision(),
@@ -2581,11 +2732,15 @@ mod tests {
         }
         let ver = cfg.allocate_new_version().unwrap();
         cfg.rules.push(CanonicalRule {
+            id: "r-twenty".into(),
             version: ver,
             name: "twenty-lists".into(),
             source: "test".into(),
             spec: CanonicalRuleSpec {
-                uid: 10088,
+                subject: Some(TargetPlatform::current().uid_subject(10088)),
+                foreign_platform_inactive: false,
+                enabled: true,
+                observe: false,
                 priority: 1,
                 order: 0,
                 reason_id: 1,
@@ -2599,10 +2754,15 @@ mod tests {
                 dst_cidr: None,
                 src_ports: None,
                 dst_ports: None,
+                extra_src_ports: vec![],
+                extra_dst_ports: vec![],
                 app_protocols: vec![],
                 domain_lists: (0..20u32).collect(),
+                inline_domains: vec![],
                 src_ip_lists: vec![],
                 dst_ip_lists: vec![],
+                inline_src_ips: vec![],
+                inline_dst_ips: vec![],
                 sni_absent: false,
                 ct_state: None,
                 flow_direction: None,
@@ -2617,8 +2777,8 @@ mod tests {
         let img = skimg::v2::verify_skimg2(&bytes).unwrap();
         let mut pkt = skimg::v2::EvalPacket::default();
         pkt.subjects = vec![skimg::v2::SubjectKey {
-            kind: skimg::v2::SUBJECT_UID,
-            id: 10088,
+            kind: skimg::v2::SUBJECT_APP,
+            id: uid_subject_id(10088),
         }];
         pkt.protocol = 17;
         pkt.direction = 3;
@@ -2629,8 +2789,8 @@ mod tests {
         assert!(!img.eval(&pkt).matched);
 
         // (d) R8: 10-list AND 20-list rules exported via `to_rule_document()` -> edited (priority/dport)
-        //     -> `apply_rule_document()` AND imported into a brand-new empty PolicyAuthority MUST
-        //     flatten left-deep RPN chains and compile to SKIMG002 cleanly!
+        //     -> `apply_rule_document_v2()` AND imported into a brand-new empty PolicyAuthority MUST
+        //     compile to SKIMG002 cleanly!
         for list_count in [10u32, 20u32] {
             let mut mcfg = CanonicalPolicyConfig::initial();
             for i in 0..list_count {
@@ -2643,11 +2803,15 @@ mod tests {
             }
             let v = mcfg.allocate_new_version().unwrap();
             mcfg.rules.push(CanonicalRule {
+                id: format!("r-and-{list_count}"),
                 version: v,
                 name: format!("and-{list_count}"),
                 source: "test".into(),
                 spec: CanonicalRuleSpec {
-                    uid: 10091,
+                    subject: Some(TargetPlatform::current().uid_subject(10091)),
+                    foreign_platform_inactive: false,
+                    enabled: true,
+                    observe: false,
                     priority: 5,
                     order: 0,
                     reason_id: 1,
@@ -2661,10 +2825,15 @@ mod tests {
                     dst_cidr: None,
                     src_ports: None,
                     dst_ports: Some(CanonicalPortRange { first: 53, last: 53 }),
+                    extra_src_ports: vec![],
+                    extra_dst_ports: vec![],
                     app_protocols: vec![],
                     domain_lists: (0..list_count).collect(),
+                    inline_domains: vec![],
                     src_ip_lists: vec![],
                     dst_ip_lists: vec![],
+                    inline_src_ips: vec![],
+                    inline_dst_ips: vec![],
                     sni_absent: false,
                     ct_state: None,
                     flow_direction: None,
@@ -2673,20 +2842,15 @@ mod tests {
                 scope_id: None,
             });
             let exported_doc = mcfg.to_rule_document();
-            // 10-list & 20-list fit in <= 64B RPN (10*2+9=29B, 20*2+19=59B), so decode_rpn flattening
-            // handles them directly without even needing structured_pred!
             assert!(exported_doc.rules[0].structured_pred.is_none());
 
             // Edit base fields (priority 5 -> 9, dport 53 -> 5353) and apply to same config:
             let mut edited = exported_doc.clone();
-            let mut df =
-                sakamoto_control_ipc::DirectRuleFields::parse(&edited.rules[0].definition).unwrap();
-            df.base_version = df.version;
-            df.version = 0;
-            df.priority = 9;
-            df.dport_first = 5353;
-            df.dport_last = 5353;
-            edited.rules[0].definition = df.format();
+            edited.rules[0].priority = 9;
+            edited.rules[0].dst_ports = vec![PortRangeV2 {
+                start: 5353,
+                end: 5353,
+            }];
 
             let r8_dir = temp_dir(&format!("r8-rpn-flatten-{list_count}"));
             let r8_policy = r8_dir.join("canonical-policy.json");
@@ -2702,14 +2866,10 @@ mod tests {
             };
             assert_eq!(rep_edit.result, RULE_CONFIG_OK, "list_count={list_count} edit failed: {rep_edit:?}");
 
-            // Fresh empty PolicyAuthority import (as brand-new rule with base_version=0):
+            // Fresh empty PolicyAuthority import:
             let mut fresh_doc = edited.clone();
-            let mut ff =
-                sakamoto_control_ipc::DirectRuleFields::parse(&fresh_doc.rules[0].definition)
-                    .unwrap();
-            ff.base_version = 0;
-            ff.version = 0;
-            fresh_doc.rules[0].definition = ff.format();
+            fresh_doc.rules[0].legacy_version = None;
+            fresh_doc.rules[0].legacy_base_version = None;
             let fresh_dir = temp_dir(&format!("r8-rpn-fresh-{list_count}"));
             let mut fresh_auth = PolicyAuthority::open(
                 fresh_dir.join("canonical-policy.json"),
@@ -2726,8 +2886,8 @@ mod tests {
             let img = skimg::v2::verify_skimg2(&b).unwrap();
             let mut ep = skimg::v2::EvalPacket::default();
             ep.subjects = vec![skimg::v2::SubjectKey {
-                kind: skimg::v2::SUBJECT_UID,
-                id: 10091,
+                kind: skimg::v2::SUBJECT_APP,
+                id: uid_subject_id(10091),
             }];
             ep.protocol = 17;
             ep.direction = 3;
@@ -2748,7 +2908,7 @@ mod tests {
     #[test]
     fn standard_pack_compiles_to_skimg2_in_reject_and_shadow_modes_with_user_allow_override() {
         use sakamoto_control_ipc::{
-            disable_standard_pack, inspect_standard_mode, merge_standard_pack, RuleDocument,
+            inspect_standard_mode_v2, merge_standard_mode_v2, remove_standard_mode_v2,
             StandardRuleAction,
         };
 
@@ -2760,7 +2920,8 @@ mod tests {
         .unwrap();
 
         // 1. Merge 18k+ standard pack in REJECT mode and verify SKIMG002 binary & evaluation.
-        let merged = merge_standard_pack(&RuleDocument::empty(), StandardRuleAction::Reject).unwrap();
+        let merged =
+            merge_standard_mode_v2(&RuleDocumentV2::empty(), StandardRuleAction::Reject).unwrap();
         assert!(merged.total_standard_domains >= 10_000);
         let json = serde_json::to_string(&merged.document).unwrap();
         let RulesDocumentReply::Vpp(rep) = auth.import_document(&json, 1, None) else {
@@ -2795,27 +2956,23 @@ mod tests {
 
         // 1b. User ALLOW rule (priority 10) overrides standard REJECT rule (priority 50)!
         let mut with_allow = rep.configuration.clone().expect("exported config");
-        let allow_list_idx = with_allow.lists.len();
-        with_allow.lists.push(sakamoto_control_ipc::DomainList {
+        with_allow.domain_lists.push(sakamoto_control_ipc::DomainList {
             name: "user-allow".into(),
             source: "sakamoto-ui".into(),
             syntax: sakamoto_control_ipc::DomainListSyntax::Native,
             entries: vec!["exact stats.g.doubleclick.net".into()],
         });
-        let allow_expr = sakamoto_control_ipc::DirectRuleFields::encode_domain_list_expr(allow_list_idx).unwrap();
-        with_allow.rules.push(sakamoto_control_ipc::RuleEntry::new(
-            "放行 stats.g.doubleclick.net",
-            "sakamoto-ui-quick",
-            format!(
-                "0 0 {} {} {} 10 99 {} {} {} * * 0 65535 0 65535 {allow_expr}",
-                sakamoto_control_ipc::UID_ANY,
-                sakamoto_control_ipc::NETWORK_ANY,
-                sakamoto_control_ipc::IFINDEX_ANY,
-                sakamoto_control_ipc::PROTOCOL_ANY,
-                sakamoto_control_ipc::DIRECTION_OUTPUT,
-                sakamoto_control_ipc::ACTION_ALLOW,
-            ),
-        ));
+        let mut allow_rule = PolicyRuleV2::new("放行 stats.g.doubleclick.net", "sakamoto-ui-quick");
+        allow_rule.priority = 10;
+        allow_rule.order = 99;
+        allow_rule.direction = RuleDirectionV2::Outbound;
+        allow_rule.action = RuleActionV2::Allow;
+        allow_rule.domain_selector = Some(DomainSelectorV2 {
+            list_names: vec!["user-allow".into()],
+            domains: vec![],
+            sni_absent: false,
+        });
+        with_allow.rules.push(allow_rule);
         let RulesDocumentReply::Vpp(rep_allow) = auth.import_document(
             &serde_json::to_string(&with_allow).unwrap(),
             rep.saved_revision,
@@ -2832,8 +2989,8 @@ mod tests {
 
         // 2. Switch to SHADOW mode and verify SKIMG002 produces shadow match without blocking.
         let exported = rep_allow.configuration.expect("exported config");
-        assert!(inspect_standard_mode(&exported).enabled);
-        let shadow = merge_standard_pack(&exported, StandardRuleAction::Shadow).unwrap();
+        assert!(inspect_standard_mode_v2(&exported).enabled);
+        let shadow = merge_standard_mode_v2(&exported, StandardRuleAction::Shadow).unwrap();
         let RulesDocumentReply::Vpp(rep_shadow) = auth.import_document(
             &serde_json::to_string(&shadow.document).unwrap(),
             rep_allow.saved_revision,
@@ -2850,7 +3007,7 @@ mod tests {
         assert!(sres.shadow_count > 0 && sres.shadow_rule_id != 0, "shadow rule must record shadow hit");
 
         // 3. Disable standard mode cleanly.
-        let disabled = disable_standard_pack(&rep_shadow.configuration.unwrap()).unwrap();
+        let disabled = remove_standard_mode_v2(&rep_shadow.configuration.unwrap()).unwrap();
         let RulesDocumentReply::Vpp(rep_off) = auth.import_document(
             &serde_json::to_string(&disabled).unwrap(),
             rep_shadow.saved_revision,
@@ -2859,8 +3016,1137 @@ mod tests {
             panic!("expected Vpp");
         };
         assert_eq!(rep_off.result, RULE_CONFIG_OK);
-        assert!(!inspect_standard_mode(&rep_off.configuration.unwrap()).enabled);
+        assert!(!inspect_standard_mode_v2(&rep_off.configuration.unwrap()).enabled);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase_b_schema_v3_auto_migration_v1_import_foreign_subjects_46bit_forward_and_dns_assoc() {
+        let root = temp_dir("phase-b-end-to-end");
+        let policy_path = root.join("canonical-policy.json");
+        let skimg_dir = root.join("skimg2");
+        fs::create_dir_all(&skimg_dir).unwrap();
+
+        // 1. Seed legacy schema = 3 canonical-policy.json on disk and verify startup auto-migration to schema = 4
+        let v3_json = serde_json::json!({
+            "schema": 3,
+            "saved_revision": 4,
+            "version_high_watermark": 5,
+            "retained_versions": { "1": 65537, "2": 131073 },
+            "rules": [{
+                "version": 65537,
+                "name": "legacy-uid-tls",
+                "source": "legacy",
+                "spec": {
+                    "uid": 1000,
+                    "priority": 5,
+                    "order": 0,
+                    "reason_id": 11,
+                    "action": "drop",
+                    "protocol": 6,
+                    "direction": 3,
+                    "app_protocols": [1003],
+                    "domain_lists": [],
+                    "src_ip_lists": [],
+                    "dst_ip_lists": [],
+                    "sni_absent": false
+                },
+                "scope_id": null
+            }],
+            "groups": [],
+            "edges": [],
+            "bindings": [],
+            "network_gates": [{
+                "version": 131073,
+                "uid": 1000,
+                "network_context": 1,
+                "blocked": true,
+                "name": "gate-1000-wifi",
+                "source": "control-network-gate"
+            }],
+            "lists": [],
+            "ip_lists": [],
+            "scopes": [],
+            "dns": { "kind": "off" }
+        });
+        fs::write(&policy_path, serde_json::to_string_pretty(&v3_json).unwrap()).unwrap();
+
+        let mut auth = PolicyAuthority::open(policy_path.clone(), skimg_dir.clone()).unwrap();
+        assert_eq!(auth.config().schema, CANONICAL_POLICY_SCHEMA);
+        assert_eq!(auth.config().saved_revision, 4);
+        assert_eq!(
+            auth.config().rules[0].spec.subject.as_deref(),
+            Some(TargetPlatform::current().uid_subject(1000).as_str())
+        );
+        assert_eq!(
+            auth.config().network_gates[0].subject,
+            TargetPlatform::current().uid_subject(1000)
+        );
+        // Verify upgraded schema = 4 persisted atomically on disk
+        let upgraded_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&policy_path).unwrap()).unwrap();
+        assert_eq!(upgraded_disk["schema"], CANONICAL_POLICY_SCHEMA);
+
+        // 2. Build a full sakamoto-config-v2 document exercising:
+        //    - Foreign platform subjects (android.app:* & win.exe:*) preserved with foreign_platform_inactive=true & skipped in .skimg
+        //    - All 43 SVI L7 protocols (sampling 1001..1020 and 2001..2023) + ech_only + quic_v2 + grpc (bits 43/44/45)
+        //    - sni_absent + Inline ResourceScopeSpec (rate_bps/quota_bytes/max_conns)
+        //    - FORWARD device.ip:<ip> & subnet:<cidr>
+        //    - dns.assoc_enforcement_enabled = true & forward_protection_enabled = true
+        let mut doc = RuleDocumentV2::empty();
+        doc.forward_protection_enabled = true;
+        let mut dns_addr = [0u8; 16];
+        dns_addr[..4].copy_from_slice(&[1, 1, 1, 1]);
+        doc.dns = Some(sakamoto_control_ipc::DnsSettingsV2 {
+            spec: DnsConfigSpec::SimpleUdp {
+                family: sakamoto_control_ipc::IpFamily::V4,
+                address: dns_addr,
+                port: 53,
+            },
+            assoc_enforcement_enabled: true,
+        });
+
+        // Foreign Android rule (when running on Linux) + Windows rule (foreign on both Linux & Android)
+        let mut win_rule = PolicyRuleV2::new("win-svchost", "cross-platform");
+        win_rule.subject = Some("win.exe:C:/Windows/System32/svchost.exe".into());
+        win_rule.direction = RuleDirectionV2::Outbound;
+        win_rule.action = RuleActionV2::Block;
+        doc.rules.push(win_rule);
+
+        let foreign_mobile_subj = match TargetPlatform::current() {
+            TargetPlatform::Linux => "android.app:com.example.browser",
+            TargetPlatform::Android => "linux.app:org.mozilla.firefox",
+        };
+        let mut foreign_rule = PolicyRuleV2::new("foreign-app", "cross-platform");
+        foreign_rule.subject = Some(foreign_mobile_subj.into());
+        foreign_rule.direction = RuleDirectionV2::Outbound;
+        foreign_rule.action = RuleActionV2::Block;
+        doc.rules.push(foreign_rule);
+
+        // 46-bit L7 rule: wireguard (1012 -> bit 11) + websocket (2023 -> bit 42) + ech_only (bit 43) + quic_v2 (bit 44) + grpc (bit 45)
+        // + sni_absent + inline resource scope
+        let mut l7_rule = PolicyRuleV2::new("block-wg-ech-sni-absent", "v2");
+        l7_rule.priority = 10;
+        l7_rule.subject = Some(match TargetPlatform::current() {
+            TargetPlatform::Linux => "linux.app:org.mozilla.firefox".into(),
+            TargetPlatform::Android => "android.app:com.example.browser".into(),
+        });
+        l7_rule.direction = RuleDirectionV2::Outbound;
+        l7_rule.transport = Some(TransportProtocolV2::Udp);
+        l7_rule.l7_protocols = vec!["wireguard".into(), "websocket".into()];
+        l7_rule.ech_only = true;
+        l7_rule.quic_v2 = true;
+        l7_rule.grpc = true;
+        l7_rule.domain_selector = Some(DomainSelectorV2 {
+            list_names: vec![],
+            domains: vec![],
+            sni_absent: true,
+        });
+        l7_rule.action = RuleActionV2::Reject;
+        l7_rule.resource_scope = Some(ResourceScopeRefV2::Inline(
+            sakamoto_control_ipc::ResourceScopeSpecV2 {
+                scope_id: Some(77),
+                mode: 0,
+                rate_bps: 2_000_000,
+                burst_bytes: 131_072,
+                quota_bytes: 10_000_000,
+                max_conns: 32,
+                flags: 0,
+            },
+        ));
+        doc.rules.push(l7_rule);
+
+        // FORWARD device.ip rule
+        let mut dev_rule = PolicyRuleV2::new("lan-tv-block", "v2");
+        dev_rule.priority = 20;
+        dev_rule.subject = Some("device.ip:192.168.1.50".into());
+        dev_rule.direction = RuleDirectionV2::Forward;
+        dev_rule.transport = Some(TransportProtocolV2::Tcp);
+        dev_rule.dst_ports = vec![PortRangeV2 {
+            start: 443,
+            end: 443,
+        }];
+        dev_rule.action = RuleActionV2::Block;
+        doc.rules.push(dev_rule);
+
+        // FORWARD subnet rule
+        let mut subnet_rule = PolicyRuleV2::new("lan-iot-subnet", "v2");
+        subnet_rule.priority = 30;
+        subnet_rule.subject = Some("subnet:10.42.0.0/24".into());
+        subnet_rule.direction = RuleDirectionV2::Forward;
+        subnet_rule.action = RuleActionV2::Reject;
+        doc.rules.push(subnet_rule);
+
+        let RulesDocumentReply::Vpp(imp) = auth.import_document(
+            &serde_json::to_string(&doc).unwrap(),
+            auth.saved_revision(),
+            None,
+        ) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(imp.result, RULE_CONFIG_OK, "v2 import failed: {imp:?}");
+        assert!(imp.dns_assoc_enforcement_enabled);
+        assert!(imp.forward_protection_enabled);
+
+        // Exported document MUST retain all 5 rules with foreign_platform_inactive accurately set
+        let exported_doc = imp.configuration.expect("exported v2 doc");
+        assert_eq!(exported_doc.rules.len(), 5);
+        assert!(exported_doc.rules[0].foreign_platform_inactive);
+        assert!(exported_doc.rules[1].foreign_platform_inactive);
+        assert!(!exported_doc.rules[2].foreign_platform_inactive);
+        assert!(!exported_doc.rules[3].foreign_platform_inactive);
+        assert!(!exported_doc.rules[4].foreign_platform_inactive);
+        assert!(exported_doc.forward_protection_enabled);
+        assert!(exported_doc.dns.as_ref().unwrap().assoc_enforcement_enabled);
+
+        // Verify SKDNS001 boot snapshot carries reserved2 bit 0 (assoc_enforcement_enabled = true)!
+        let dns_boot = skimg_dir.join(DNS_BOOT_FILENAME);
+        let raw_boot = fs::read(&dns_boot).unwrap();
+        assert_eq!(&raw_boot[0..8], b"SKDNS001");
+        let c_dns = auth.config().to_c_dns_config().unwrap();
+        assert_eq!(
+            c_dns.reserved2 & sakamoto_product_native_sys::DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT,
+            sakamoto_product_native_sys::DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT
+        );
+        // Verify raw file contains exact reserved2 at offset 32 (SKDNS001 header) + 44 (reserved2 offset in DnsConfig)
+        let reserved2_on_disk = u32::from_ne_bytes(raw_boot[32 + 44..32 + 48].try_into().unwrap());
+        assert_eq!(
+            reserved2_on_disk & sakamoto_product_native_sys::DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT,
+            sakamoto_product_native_sys::DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT
+        );
+
+        // Verify compiled SKIMG002:
+        // - Contains ONLY the 3 active rules (foreign win/mobile rules skipped!)
+        let skimg_bytes = fs::read(auth.current_skimg_path().unwrap()).unwrap();
+        let img = skimg::v2::verify_skimg2(&skimg_bytes).unwrap();
+        assert_eq!(img.rule_count(), 3);
+
+        // (a) Test 46-bit L7 + ECH + QUIC_V2 + gRPC + SniAbsent + Scope(77)
+        let active_app_subj = match TargetPlatform::current() {
+            TargetPlatform::Linux => "linux.app:org.mozilla.firefox",
+            TargetPlatform::Android => "android.app:com.example.browser",
+        };
+        let mut p_app = skimg::v2::EvalPacket::default();
+        p_app.subjects = vec![skimg::v2::SubjectKey {
+            kind: skimg::v2::SUBJECT_APP,
+            id: subject_id(active_app_subj),
+        }];
+        p_app.protocol = 17;
+        p_app.direction = 3;
+        p_app.sni_result = 2; // SNI absent
+        p_app.protocol_set_known = true;
+        // wireguard (1012 -> bit 11), websocket (2023 -> bit 42), ech (43), quic_v2 (44), grpc (45)
+        p_app.protocol_set =
+            (1u64 << 11) | (1u64 << 42) | (1u64 << 43) | (1u64 << 44) | (1u64 << 45);
+        p_app.position = skimg::v2::POS_ALL;
+        let res_app = img.eval(&p_app);
+        assert!(res_app.matched);
+        assert_eq!(res_app.action.access, skimg::v2::ACCESS_REJECT);
+        assert_eq!(res_app.action.scope_id, 77);
+        // Removing ECH bit must miss!
+        p_app.protocol_set &= !(1u64 << 43);
+        assert!(!img.eval(&p_app).matched);
+
+        // (b) Test FORWARD device.ip:192.168.1.50
+        let mut p_dev = skimg::v2::EvalPacket::default();
+        p_dev.subjects = vec![skimg::v2::SubjectKey {
+            kind: skimg::v2::SUBJECT_DEVICE,
+            id: subject_id("device.ip:192.168.1.50"),
+        }];
+        p_dev.family = 4;
+        p_dev.protocol = 6;
+        p_dev.direction = 2; // FORWARD
+        p_dev.dst_port = 443;
+        p_dev.ports_available = true;
+        p_dev.position = skimg::v2::POS_ALL;
+        let res_dev = img.eval(&p_dev);
+        assert!(res_dev.matched);
+        assert_eq!(res_dev.action.access, skimg::v2::ACCESS_DROP);
+
+        // (c) Test FORWARD subnet:10.42.0.0/24 (both origin LAN->WAN and reply WAN->LAN)
+        let mut p_sub = skimg::v2::EvalPacket::default();
+        p_sub.subjects = vec![skimg::v2::SubjectKey {
+            kind: skimg::v2::SUBJECT_SUBNET,
+            id: 0,
+        }];
+        p_sub.family = 4;
+        p_sub.protocol = 6;
+        p_sub.direction = 2; // FORWARD
+        p_sub.src_addr[..4].copy_from_slice(&[10, 42, 0, 88]);
+        p_sub.dst_addr[..4].copy_from_slice(&[93, 184, 216, 34]);
+        p_sub.flow_direction_known = true;
+        p_sub.flow_direction = 1; // ORIGIN
+        p_sub.position = skimg::v2::POS_ALL;
+        let res_sub_orig = img.eval(&p_sub);
+        assert!(res_sub_orig.matched);
+        assert_eq!(res_sub_orig.action.access, skimg::v2::ACCESS_REJECT);
+
+        // Reply direction: src=WAN, dst=10.42.0.88
+        p_sub.src_addr[..4].copy_from_slice(&[93, 184, 216, 34]);
+        p_sub.dst_addr[..4].copy_from_slice(&[10, 42, 0, 88]);
+        p_sub.flow_direction = 2; // REPLY
+        let res_sub_reply = img.eval(&p_sub);
+        assert!(res_sub_reply.matched);
+        assert_eq!(res_sub_reply.action.access, skimg::v2::ACCESS_REJECT);
+
+        // Non-reply WAN -> LAN (origin from WAN) must NOT match subnet rule
+        p_sub.flow_direction = 1;
+        assert!(!img.eval(&p_sub).matched);
+
+        // (d) Verify ALL 43 active SVI protocol catalog IDs compile cleanly into 46-bit protocol_mask
+        let mut all_proto_doc = RuleDocumentV2::empty();
+        for entry in sakamoto_control_ipc::active_l7_protocol_entries() {
+            let mut r = PolicyRuleV2::new(format!("proto-{}", entry.key), "catalog-test");
+            r.l7_protocols = vec![entry.key.to_string()];
+            r.action = RuleActionV2::Block;
+            all_proto_doc.rules.push(r);
+        }
+        assert_eq!(all_proto_doc.rules.len(), 43);
+        let RulesDocumentReply::Vpp(rep_all) = auth.import_document(
+            &serde_json::to_string(&all_proto_doc).unwrap(),
+            auth.saved_revision(),
+            None,
+        ) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(rep_all.result, RULE_CONFIG_OK);
+        let all_bytes = fs::read(auth.current_skimg_path().unwrap()).unwrap();
+        let all_img = skimg::v2::verify_skimg2(&all_bytes).unwrap();
+        assert_eq!(all_img.rule_count(), 43);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase_b_full_46bit_sni_absent_scope_forward_rust_to_c_skimg2_eval() {
+        use sakamoto_control_ipc::{
+            DomainSelectorV2, PolicyRuleV2, ResourceScopeRefV2, ResourceScopeSpecV2,
+            RuleActionV2, RuleDirectionV2, RuleDocumentV2, TransportProtocolV2,
+        };
+
+        let root = temp_dir("phase-b-rust-to-c-skimg2");
+        let mut auth = PolicyAuthority::open(root.join("canonical-policy.json"), root.join("skimg2"))
+            .expect("open authority");
+        let mut doc = RuleDocumentV2::empty();
+
+        // 1. All 43 active SVI L7 protocols bound to linux.app:org.mozilla.firefox
+        for (idx, entry) in sakamoto_control_ipc::active_l7_protocol_entries()
+            .into_iter()
+            .enumerate()
+        {
+            let mut r = PolicyRuleV2::new(format!("l7-{}", entry.key), "phase-b-e2e");
+            r.priority = 100 + idx as u32;
+            r.subject = Some("linux.app:org.mozilla.firefox".into());
+            r.direction = RuleDirectionV2::Outbound;
+            r.l7_protocols = vec![entry.key.to_string()];
+            r.action = RuleActionV2::Block;
+            doc.rules.push(r);
+        }
+
+        // 2. Handshake signal rules (bits 43, 44, 45)
+        let mut r_ech = PolicyRuleV2::new("sig-ech", "phase-b-e2e");
+        r_ech.priority = 200;
+        r_ech.subject = Some("linux.app:org.mozilla.firefox".into());
+        r_ech.direction = RuleDirectionV2::Outbound;
+        r_ech.ech_only = true;
+        r_ech.action = RuleActionV2::Block;
+        doc.rules.push(r_ech);
+
+        let mut r_qv2 = PolicyRuleV2::new("sig-quic-v2", "phase-b-e2e");
+        r_qv2.priority = 201;
+        r_qv2.subject = Some("linux.app:org.mozilla.firefox".into());
+        r_qv2.direction = RuleDirectionV2::Outbound;
+        r_qv2.quic_v2 = true;
+        r_qv2.action = RuleActionV2::Block;
+        doc.rules.push(r_qv2);
+
+        let mut r_grpc = PolicyRuleV2::new("sig-grpc", "phase-b-e2e");
+        r_grpc.priority = 202;
+        r_grpc.subject = Some("linux.app:org.mozilla.firefox".into());
+        r_grpc.direction = RuleDirectionV2::Outbound;
+        r_grpc.grpc = true;
+        r_grpc.action = RuleActionV2::Block;
+        doc.rules.push(r_grpc);
+
+        // 3. SniAbsent rule on linux.uid:1000
+        let mut r_sni = PolicyRuleV2::new("sni-absent", "phase-b-e2e");
+        r_sni.priority = 300;
+        r_sni.subject = Some("linux.uid:1000".into());
+        r_sni.direction = RuleDirectionV2::Outbound;
+        r_sni.domain_selector = Some(DomainSelectorV2 {
+            list_names: vec![],
+            domains: vec![],
+            sni_absent: true,
+        });
+        r_sni.action = RuleActionV2::Reject;
+        doc.rules.push(r_sni);
+
+        // 4. ResourceScope rule on linux.svc:systemd-resolved.service
+        let mut r_scope = PolicyRuleV2::new("svc-scope", "phase-b-e2e");
+        r_scope.priority = 400;
+        r_scope.subject = Some("linux.svc:systemd-resolved.service".into());
+        r_scope.direction = RuleDirectionV2::Outbound;
+        r_scope.transport = Some(TransportProtocolV2::Udp);
+        r_scope.action = RuleActionV2::Allow;
+        r_scope.resource_scope = Some(ResourceScopeRefV2::Inline(ResourceScopeSpecV2 {
+            scope_id: Some(7),
+            mode: 0,
+            rate_bps: 1_000_000,
+            burst_bytes: 65_536,
+            quota_bytes: 10_000_000,
+            max_conns: 16,
+            flags: 0,
+        }));
+        doc.rules.push(r_scope);
+
+        // 5. FORWARD device.ip:192.168.1.50 & subnet:10.42.0.0/24
+        let mut r_dev = PolicyRuleV2::new("fwd-device", "phase-b-e2e");
+        r_dev.priority = 500;
+        r_dev.subject = Some("device.ip:192.168.1.50".into());
+        r_dev.direction = RuleDirectionV2::Forward;
+        r_dev.action = RuleActionV2::Block;
+        doc.rules.push(r_dev);
+
+        let mut r_sub = PolicyRuleV2::new("fwd-subnet", "phase-b-e2e");
+        r_sub.priority = 501;
+        r_sub.subject = Some("subnet:10.42.0.0/24".into());
+        r_sub.direction = RuleDirectionV2::Forward;
+        r_sub.action = RuleActionV2::Reject;
+        doc.rules.push(r_sub);
+
+        // 6. Foreign-platform rules (retained in doc, skipped in compiled .skimg)
+        let mut r_f1 = PolicyRuleV2::new("foreign-android", "phase-b-e2e");
+        r_f1.priority = 600;
+        r_f1.subject = Some("android.app:com.example.browser".into());
+        r_f1.action = RuleActionV2::Block;
+        doc.rules.push(r_f1);
+
+        let mut r_f2 = PolicyRuleV2::new("foreign-win", "phase-b-e2e");
+        r_f2.priority = 601;
+        r_f2.subject = Some("win.exe:C:/Windows/System32/svchost.exe".into());
+        r_f2.action = RuleActionV2::Block;
+        doc.rules.push(r_f2);
+
+        let RulesDocumentReply::Vpp(imp) = auth.import_document(
+            &serde_json::to_string(&doc).unwrap(),
+            auth.saved_revision(),
+            None,
+        ) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(imp.result, RULE_CONFIG_OK, "import failed: {imp:?}");
+        let exported = imp.configuration.as_ref().expect("exported v2 doc");
+        assert_eq!(exported.rules.len(), 52);
+        assert_eq!(
+            exported
+                .rules
+                .iter()
+                .filter(|r| r.foreign_platform_inactive)
+                .count(),
+            2
+        );
+
+        let skimg_path = auth.current_skimg_path().expect("compiled skimg");
+        let bytes = fs::read(&skimg_path).unwrap();
+        let verified = skimg::v2::verify_skimg2(&bytes).unwrap();
+        assert_eq!(verified.rule_count(), 50); // 43 + 3 + 1 + 1 + 1 + 1 (2 foreign skipped)
+
+        // Cross-language Rust -> C product_skimg2 evaluator verification
+        let c_eval_bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build-output/host-tests/sakamoto-product-subject-datapath-test");
+        if c_eval_bin.is_file() {
+            let status = std::process::Command::new(&c_eval_bin)
+                .arg("--eval-phase-b")
+                .arg(&skimg_path)
+                .status()
+                .expect("run C product_skimg2 evaluator");
+            assert!(
+                status.success(),
+                "C product_skimg2 evaluation failed on Rust-compiled SKIMG002"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r1_schema3_migration_compile_failure_leaves_v3_file_untouched() {
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-r1-tx-open-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let policy_path = root.join("canonical-policy.json");
+        let bad_v3 = serde_json::json!({
+            "schema": 3,
+            "saved_revision": 7,
+            "next_rule_id": 2,
+            "rules": [{
+                "rule_id": 1,
+                "version": 65537,
+                "name": "bad-pred",
+                "source": "user",
+                "spec": {
+                    "action": "drop",
+                    "direction": 1,
+                    "protocol": 6,
+                    "uid": 1000,
+                    "network": 0,
+                    "priority": 10,
+                    "order": 0,
+                    "src_cidr": "*",
+                    "dst_cidr": "*",
+                    "src_port_first": 0,
+                    "src_port_last": 65535,
+                    "dst_port_first": 443,
+                    "dst_port_last": 443,
+                    "app_protocols": [99999]
+                }
+            }],
+            "bindings": [],
+            "domain_lists": [],
+            "ip_lists": [],
+            "scopes": [],
+            "network_gates": []
+        });
+        let raw_v3 = serde_json::to_string_pretty(&bad_v3).unwrap();
+        fs::write(&policy_path, &raw_v3).unwrap();
+
+        let opened = PolicyAuthority::open(policy_path.clone(), root.join("skimg2"));
+        assert!(opened.is_err(), "uncompilable schema=3 migration must fail");
+        let after = fs::read_to_string(&policy_path).unwrap();
+        assert_eq!(
+            after, raw_v3,
+            "compile-before-commit violated: legacy schema=3 file was modified on compile failure"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r1_multi_l7_or_with_ech_and_domain_ip_or_and_dual_stack_and_structured_pred_clean() {
+        use sakamoto_control_ipc::subject::subject_id;
+        use skimg::v2::{ACCESS_DROP, EvalPacket, POS_POST, SUBJECT_ANY, SUBJECT_APP, SubjectKey};
+
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-r1-selectors-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut auth =
+            PolicyAuthority::open(root.join("canonical-policy.json"), root.join("skimg2"))
+                .unwrap();
+
+        let mut doc = RuleDocumentV2::empty();
+        doc.ip_lists.push(sakamoto_control_ipc::IpList {
+            name: "dual-cdn".into(),
+            source: "user".into(),
+            entries: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
+        });
+        doc.domain_lists.push(sakamoto_control_ipc::DomainList {
+            name: "list-a".into(),
+            source: "user".into(),
+            syntax: sakamoto_control_ipc::DomainListSyntax::Native,
+            entries: vec!["exact a.example.com".into()],
+        });
+
+        // 1. Multi-l7_protocols ["tls", "quic"] (intra-group OR) AND ech_only=true
+        let mut r_l7 = PolicyRuleV2::new("tls-or-quic-ech", "user");
+        r_l7.priority = 10;
+        r_l7.subject = Some("linux.uid:1000".into());
+        r_l7.l7_protocols = vec!["tls".into(), "quic".into()];
+        r_l7.ech_only = true;
+        r_l7.action = RuleActionV2::Block;
+        doc.rules.push(r_l7);
+
+        // 2. Dual-stack rule (family=None) with BOTH an IPv4 inline CIDR and dual-stack ip_list
+        //    + domain_selector combining list_names + inline domains + sni_absent
+        let mut r_dual = PolicyRuleV2::new("dual-or-sel", "user");
+        r_dual.priority = 20;
+        r_dual.subject = Some("linux.uid:1000".into());
+        r_dual.family = None;
+        r_dual.dst_ip_selector = Some(sakamoto_control_ipc::IpSelectorV2 {
+            list_names: vec!["dual-cdn".into()],
+            cidrs: vec!["198.51.100.1/32".into()],
+        });
+        r_dual.domain_selector = Some(sakamoto_control_ipc::DomainSelectorV2 {
+            list_names: vec!["list-a".into()],
+            domains: vec!["b.example.com".into()],
+            sni_absent: true,
+        });
+        r_dual.action = RuleActionV2::Block;
+        doc.rules.push(r_dual);
+
+        // 3. NetworkGate with custom name + blocked=false (must not trip history.rs)
+        doc.network_gates.push(sakamoto_control_ipc::NetworkGateV2 {
+            subject: "linux.uid:1000".into(),
+            network_context: sakamoto_control_ipc::NetworkContext::Wifi,
+            blocked: false,
+            name: "custom-wifi-allow-gate".into(),
+            foreign_platform_inactive: false,
+        });
+        doc.network_gates.push(sakamoto_control_ipc::NetworkGateV2 {
+            subject: "linux.uid:1001".into(),
+            network_context: sakamoto_control_ipc::NetworkContext::Mobile,
+            blocked: true,
+            name: "custom-cell-block-gate".into(),
+            foreign_platform_inactive: false,
+        });
+
+        let RulesDocumentReply::Vpp(imp) = auth.import_document(
+            &serde_json::to_string(&doc).unwrap(),
+            auth.saved_revision(),
+            None,
+        ) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(imp.result, RULE_CONFIG_OK, "import failed: {imp:?}");
+        let exported = imp.configuration.clone().unwrap();
+
+        // NetworkGate custom names preserved and history::build_rule_source succeeds
+        assert_eq!(exported.network_gates[0].name, "custom-wifi-allow-gate");
+        assert_eq!(exported.network_gates[1].name, "custom-cell-block-gate");
+        let val = serde_json::to_value(&exported).unwrap();
+        let hist_src =
+            crate::history::build_rule_source(auth.saved_revision(), 1, auth.config(), val);
+        assert!(
+            hist_src.is_ok(),
+            "history::build_rule_source failed: {:?}",
+            hist_src.err()
+        );
+
+        // Evaluate compiled SKIMG002 directly to verify OR/AND semantics & dual-stack preservation
+        let bytes = fs::read(auth.current_skimg_path().unwrap()).unwrap();
+        let img = skimg::v2::verify_skimg2(&bytes).unwrap();
+        let uid1000_sid = subject_id("linux.uid:1000");
+        let base_pkt = |family: u8, dst: [u8; 16], proto_set: u64, sni_res: u8, dom: Option<&'static str>| {
+            EvalPacket {
+                subjects: vec![
+                    SubjectKey { kind: SUBJECT_ANY, id: 0 },
+                    SubjectKey { kind: SUBJECT_APP, id: uid1000_sid },
+                ],
+                family,
+                protocol: 6,
+                direction: 3, // OUTPUT
+                network_ctx: 0,
+                network_ctx_known: false,
+                ifindex: 0,
+                ifindex_known: false,
+                src_port: 50000,
+                dst_port: 443,
+                ports_available: true,
+                src_addr: [0; 16],
+                dst_addr: dst,
+                ct_state: 0,
+                ct_state_known: false,
+                flow_direction: 1,
+                flow_direction_known: true,
+                protocol_set: proto_set,
+                protocol_set_known: true,
+                sni_result: sni_res,
+                domain: dom,
+                position: POS_POST,
+            }
+        };
+        let bit_for = |key: &str| -> u64 {
+            let id = sakamoto_control_ipc::l7_protocol_id_from_name(key)
+                .expect("known L7 protocol key");
+            1u64 << sakamoto_control_ipc::l7_protocol_catalog_bit(id).expect("known L7 bit")
+        };
+        let tls_bit = bit_for("tls");
+        let quic_bit = bit_for("quic");
+        let http_bit = bit_for("http");
+        let ech_bit = 1u64 << 43;
+        let other_v4 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 93, 184, 216, 34];
+
+        // TLS + ECH -> MATCH DROP
+        let r1 = img.eval(&base_pkt(4, other_v4, tls_bit | ech_bit, 1, Some("x.test")));
+        assert!(r1.matched && r1.action.access == ACCESS_DROP);
+        // QUIC + ECH -> MATCH DROP (proves ["tls", "quic"] is intra-group OR!)
+        let r2 = img.eval(&base_pkt(4, other_v4, quic_bit | ech_bit, 1, Some("x.test")));
+        assert!(r2.matched && r2.action.access == ACCESS_DROP);
+        // TLS without ECH -> NO MATCH (proves ech_only is ANDed with l7_protocols!)
+        let r3 = img.eval(&base_pkt(4, other_v4, tls_bit, 1, Some("x.test")));
+        assert!(!r3.matched);
+        // HTTP + ECH -> NO MATCH
+        let r4 = img.eval(&base_pkt(4, other_v4, http_bit | ech_bit, 1, Some("x.test")));
+        assert!(!r4.matched);
+
+        // Dual-stack IPv6 from ip_list + inline domain b.example.com -> MATCH DROP!
+        let v6_cdn: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let r5 = img.eval(&base_pkt(6, v6_cdn, 0, 1, Some("b.example.com")));
+        assert!(r5.matched && r5.action.access == ACCESS_DROP, "IPv6 ip_list + inline domain OR must match");
+        // Inline IPv4 CIDR + sni_absent -> MATCH DROP!
+        let v4_inline = [198, 51, 100, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let r6 = img.eval(&base_pkt(4, v4_inline, 0, 2, None));
+        assert!(r6.matched && r6.action.access == ACCESS_DROP, "inline IPv4 + sni_absent OR must match");
+
+        // structured_pred must NOT mirror l7_protocols/domain_selector (no ghost resurrection!)
+        assert!(exported.rules[0].structured_pred.is_none());
+        assert!(exported.rules[1].structured_pred.is_none());
+        assert_eq!(exported.rules[1].family, None);
+
+        // Removing l7_protocols and ech_only on re-import must actually clear the protocol constraint
+        let mut edited = exported.clone();
+        edited.rules[0].l7_protocols.clear();
+        edited.rules[0].ech_only = false;
+        let RulesDocumentReply::Vpp(imp2) = auth.import_document(
+            &serde_json::to_string(&edited).unwrap(),
+            auth.saved_revision(),
+            None,
+        ) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(imp2.result, RULE_CONFIG_OK, "re-import failed: {imp2:?}");
+        let re_exported = imp2.configuration.unwrap();
+        assert!(re_exported.rules[0].l7_protocols.is_empty());
+        assert!(!re_exported.rules[0].ech_only);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r1_forward_device_and_lower_priority_any_allow_both_compile_to_post() {
+        use sakamoto_control_ipc::subject::subject_id;
+        use skimg::v2::{
+            ACCESS_ALLOW, ACCESS_DROP, EvalPacket, POS_POST, POS_PRE, SUBJECT_ANY, SUBJECT_DEVICE,
+            SUBJECT_SUBNET, SubjectKey,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "sakamoto-r1-fwd-post-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut auth =
+            PolicyAuthority::open(root.join("canonical-policy.json"), root.join("skimg2"))
+                .unwrap();
+        let mut doc = RuleDocumentV2::empty();
+
+        // Higher-priority FORWARD device DROP
+        let mut r_dev = PolicyRuleV2::new("lan-drop", "user");
+        r_dev.priority = 10;
+        r_dev.subject = Some("device.ip:192.168.1.50".into());
+        r_dev.direction = RuleDirectionV2::Forward;
+        r_dev.action = RuleActionV2::Block;
+        doc.rules.push(r_dev);
+
+        // Lower-priority FORWARD ANY ALLOW — must ALSO be pushed to POS_POST
+        let mut r_any = PolicyRuleV2::new("fwd-allow-all", "user");
+        r_any.priority = 100;
+        r_any.subject = None;
+        r_any.direction = RuleDirectionV2::Forward;
+        r_any.action = RuleActionV2::Allow;
+        doc.rules.push(r_any);
+
+        let RulesDocumentReply::Vpp(imp) = auth.import_document(
+            &serde_json::to_string(&doc).unwrap(),
+            auth.saved_revision(),
+            None,
+        ) else {
+            panic!("expected Vpp");
+        };
+        assert_eq!(imp.result, RULE_CONFIG_OK);
+        let bytes = fs::read(auth.current_skimg_path().unwrap()).unwrap();
+        let img = skimg::v2::verify_skimg2(&bytes).unwrap();
+        assert_eq!(img.rule_count(), 2);
+
+        let wan = [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let lan_hit = [192, 168, 1, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let lan_other = [192, 168, 1, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        // PRE with WAN src (unknown flow_direction): must NOT finalize ALLOW!
+        let pre_pkt = EvalPacket {
+            subjects: vec![
+                SubjectKey { kind: SUBJECT_ANY, id: 0 },
+                SubjectKey { kind: SUBJECT_DEVICE, id: subject_id("device.ip:1.1.1.1") },
+                SubjectKey { kind: SUBJECT_SUBNET, id: 0 },
+            ],
+            family: 4,
+            protocol: 6,
+            direction: 2, // FORWARD
+            network_ctx: 0,
+            network_ctx_known: false,
+            ifindex: 0,
+            ifindex_known: false,
+            src_port: 443,
+            dst_port: 50000,
+            ports_available: true,
+            src_addr: wan,
+            dst_addr: lan_hit,
+            ct_state: 0,
+            ct_state_known: false,
+            flow_direction: 0,
+            flow_direction_known: false,
+            protocol_set: 0,
+            protocol_set_known: false,
+            sni_result: 0,
+            domain: None,
+            position: POS_PRE,
+        };
+        let pre_res = img.eval(&pre_pkt);
+        assert!(!pre_res.matched, "PRE must NOT bypass device.ip DROP via lower-priority ANY ALLOW");
+
+        // POST with known reply direction -> client IP resolved to 192.168.1.50 -> DROP
+        let mut post_hit = pre_pkt.clone();
+        post_hit.position = POS_POST;
+        post_hit.flow_direction = 2;
+        post_hit.flow_direction_known = true;
+        post_hit.subjects[1] = SubjectKey {
+            kind: SUBJECT_DEVICE,
+            id: subject_id("device.ip:192.168.1.50"),
+        };
+        let hit_res = img.eval(&post_hit);
+        assert!(hit_res.matched && hit_res.action.access == ACCESS_DROP);
+
+        // POST for other LAN client -> ALLOW
+        let mut post_other = post_hit;
+        post_other.dst_addr = lan_other;
+        post_other.subjects[1] = SubjectKey {
+            kind: SUBJECT_DEVICE,
+            id: subject_id("device.ip:192.168.1.99"),
+        };
+        let other_res = img.eval(&post_other);
+        assert!(other_res.matched && other_res.action.access == ACCESS_ALLOW);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r1_subject_map_builder_prioritizes_policy_subjects_under_shared_uid_and_capacity_limits() {
+        use sakamoto_control_ipc::AppCatalogItem;
+        use sakamoto_control_ipc::subject::subject_id;
+        use std::collections::HashSet;
+
+        let mut items = Vec::new();
+        for name in [
+            "a.pkg", "b.pkg", "c.pkg", "d.pkg", "e.pkg", "f.pkg", "g.pkg", "z.critical",
+        ] {
+            let subj = format!("android.app:{name}");
+            items.push(AppCatalogItem {
+                uid: 10150,
+                subject: subj.clone(),
+                subject_id: subject_id(&subj),
+                label: name.into(),
+                package: Some(name.into()),
+                kind: sakamoto_control_ipc::AppCatalogKind::App,
+                user_id: Some(0),
+                profile: None,
+                available: true,
+            });
+        }
+        let mut prioritized = HashSet::new();
+        let z_id = subject_id("android.app:z.critical");
+        prioritized.insert(z_id);
+        let (entries, _subj_map, _uid_map, _digest) =
+            crate::vapi::build_subject_map_entries(&items, &prioritized);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].uid, 10150);
+        assert_eq!(entries[0].subject_count as usize, 6);
+        assert_eq!(
+            entries[0].subject_ids[0], z_id,
+            "policy-referenced sharedUserId package must be prioritized into slot 0"
+        );
+
+        let mut many = Vec::with_capacity(4110);
+        for uid in 1000..5105u32 {
+            let subj = format!("linux.uid:{uid}");
+            many.push(AppCatalogItem {
+                uid,
+                subject: subj.clone(),
+                subject_id: subject_id(&subj),
+                label: subj,
+                package: None,
+                kind: sakamoto_control_ipc::AppCatalogKind::System,
+                user_id: None,
+                profile: None,
+                available: true,
+            });
+        }
+        let hi_subj = "linux.app:org.example.critical".to_string();
+        let hi_id = subject_id(&hi_subj);
+        many.push(AppCatalogItem {
+            uid: 90000,
+            subject: hi_subj,
+            subject_id: hi_id,
+            label: "critical".into(),
+            package: None,
+            kind: sakamoto_control_ipc::AppCatalogKind::App,
+            user_id: None,
+            profile: None,
+            available: true,
+        });
+        let mut prio2 = HashSet::new();
+        prio2.insert(hi_id);
+        let (capped, _, _, _) = crate::vapi::build_subject_map_entries(&many, &prio2);
+        assert_eq!(capped.len(), crate::vapi::SUBJECT_MAP_MAX_ENTRIES);
+        assert!(
+            capped.iter().any(|e| e.uid == 90000 && e.subject_ids[0] == hi_id),
+            "policy-referenced UID 90000 must be kept under 4096-entry capacity cap"
+        );
+    }
+
+    #[test]
+    fn inline_scope_auto_allocation_avoids_later_explicit_and_u32_max_overflow() {
+        use sakamoto_control_ipc::rule_model::ResourceScopeSpecV2;
+
+        let root = std::env::temp_dir().join(format!(
+            "r2-inline-scope-prescan-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut auth = PolicyAuthority::open(
+            root.join("canonical-policy.json"),
+            root.join("skimg2"),
+        )
+        .unwrap();
+
+        let mut doc = RuleDocumentV2::empty();
+        let mut r0 = PolicyRuleV2::new("auto-first", "user");
+        r0.subject = Some("linux.uid:1000".into());
+        r0.action = RuleActionV2::Allow;
+        r0.resource_scope = Some(ResourceScopeRefV2::Inline(ResourceScopeSpecV2 {
+            scope_id: None,
+            mode: 0,
+            rate_bps: 100_000,
+            burst_bytes: 32_768,
+            quota_bytes: 0,
+            max_conns: 4,
+            flags: 0,
+        }));
+        doc.rules.push(r0);
+
+        let mut r1 = PolicyRuleV2::new("explicit-1", "user");
+        r1.subject = Some("linux.uid:1001".into());
+        r1.action = RuleActionV2::Allow;
+        r1.resource_scope = Some(ResourceScopeRefV2::Inline(ResourceScopeSpecV2 {
+            scope_id: Some(1),
+            mode: 0,
+            rate_bps: 200_000,
+            burst_bytes: 65_536,
+            quota_bytes: 0,
+            max_conns: 8,
+            flags: 0,
+        }));
+        doc.rules.push(r1);
+
+        let mut r2 = PolicyRuleV2::new("explicit-max", "user");
+        r2.subject = Some("linux.uid:1002".into());
+        r2.action = RuleActionV2::Allow;
+        r2.resource_scope = Some(ResourceScopeRefV2::Inline(ResourceScopeSpecV2 {
+            scope_id: Some(u32::MAX),
+            mode: 0,
+            rate_bps: 300_000,
+            burst_bytes: 65_536,
+            quota_bytes: 0,
+            max_conns: 12,
+            flags: 0,
+        }));
+        doc.rules.push(r2);
+
+        let mut r3 = PolicyRuleV2::new("auto-after-max", "user");
+        r3.subject = Some("linux.uid:1003".into());
+        r3.action = RuleActionV2::Allow;
+        r3.resource_scope = Some(ResourceScopeRefV2::Inline(ResourceScopeSpecV2 {
+            scope_id: None,
+            mode: 0,
+            rate_bps: 400_000,
+            burst_bytes: 65_536,
+            quota_bytes: 0,
+            max_conns: 16,
+            flags: 0,
+        }));
+        doc.rules.push(r3);
+
+        let RulesDocumentReply::Vpp(imp) = auth.import_document(
+            &serde_json::to_string(&doc).unwrap(),
+            auth.saved_revision(),
+            None,
+        ) else {
+            panic!("expected Vpp reply");
+        };
+        assert_eq!(imp.result, RULE_CONFIG_OK, "import failed: {imp:?}");
+        let exported = imp.configuration.as_ref().unwrap();
+        assert_eq!(exported.scopes.len(), 4);
+        let ids: std::collections::BTreeSet<u32> =
+            exported.scopes.iter().map(|s| s.scope_id).collect();
+        assert!(ids.contains(&1));
+        assert!(ids.contains(&2));
+        assert!(ids.contains(&3));
+        assert!(ids.contains(&u32::MAX));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r3_long_subject_network_gate_v1_observe_roundtrip_and_migration_failure_preservation() {
+        let root = temp_dir("r3-polish");
+        let policy_path = root.join("canonical-policy.json");
+        let skimg_dir = root.join("skimg2");
+
+        // 1) Long subjects (>43B common Android package and max 160B canonical subject)
+        // must synthesize <=63B network-gate names and reopen cleanly without CorruptedConfig.
+        let mut auth = PolicyAuthority::open(policy_path.clone(), skimg_dir.clone()).unwrap();
+        let pkg_45 = "android.app:com.google.android.apps.messaging";
+        let pkg_160 = format!("android.app:com.{}", "a".repeat(144));
+        assert_eq!(pkg_160.len(), 160);
+
+        for subj in [pkg_45, pkg_160.as_str()] {
+            let reply = auth.set_network_gate_subject(
+                auth.saved_revision(),
+                subj,
+                NetworkContext::Mobile,
+                true,
+                None,
+            );
+            assert_eq!(reply.result, RULE_CONFIG_OK, "gate failed for {subj}: {reply:?}");
+        }
+        assert!(auth
+            .config()
+            .network_gates
+            .iter()
+            .all(|g| g.name.len() <= 63));
+        drop(auth);
+
+        // Reopen must succeed cleanly via validate_stored().
+        let mut reopened = PolicyAuthority::open(policy_path.clone(), skimg_dir.clone())
+            .expect("reopen after long-subject network gates must succeed");
+        assert_eq!(reopened.config().network_gates.len(), 2);
+
+        // Explicit >63B gate.name in RuleDocumentV2 must be rejected cleanly.
+        let mut bad_gate_doc = RuleDocumentV2::empty();
+        bad_gate_doc.network_gates.push(
+            sakamoto_control_ipc::rule_model::NetworkGateV2 {
+                subject: "linux.uid:1000".into(),
+                foreign_platform_inactive: false,
+                network_context: NetworkContext::Wifi,
+                blocked: true,
+                name: "x".repeat(64),
+            },
+        );
+        let bad_reply = reopened.import_document(
+            &serde_json::to_string(&bad_gate_doc).unwrap(),
+            reopened.saved_revision(),
+            None,
+        );
+        match bad_reply {
+            RulesDocumentReply::Prepare { error } => {
+                assert!(
+                    error.contains("network_gates[0] invalid name"),
+                    "unexpected prepare error: {error}"
+                );
+            }
+            other => panic!("expected Prepare error for >63B gate.name, got {other:?}"),
+        }
+
+        // 2) Single-UID observe V2 rule -> to_v1_compat() -> import_document compiles cleanly
+        // (no RULE_CONFIG_MODE_CONFLICT), whereas a conflicting V1 (fields.uid=1000 + MODE_OBSERVE)
+        // still fails with RULE_CONFIG_MODE_CONFLICT.
+        let mut obs_doc = RuleDocumentV2::empty();
+        let mut obs_rule = PolicyRuleV2::new("uid-shadow", "user");
+        obs_rule.subject = Some("linux.uid:1000".into());
+        obs_rule.action = RuleActionV2::Block;
+        obs_rule.observe = true;
+        obs_doc.rules.push(obs_rule);
+        let compat_v1 = obs_doc.to_v1_compat();
+        let RulesDocumentReply::Vpp(obs_imp) = reopened.import_document(
+            &serde_json::to_string(&compat_v1).unwrap(),
+            reopened.saved_revision(),
+            None,
+        ) else {
+            panic!("expected Vpp reply");
+        };
+        assert_eq!(
+            obs_imp.result, RULE_CONFIG_OK,
+            "to_v1_compat single-UID observe rule must compile cleanly: {obs_imp:?}"
+        );
+        let exported_obs = obs_imp.configuration.as_ref().unwrap();
+        assert_eq!(exported_obs.rules.len(), 1);
+        assert!(exported_obs.rules[0].observe);
+        assert_eq!(
+            exported_obs.rules[0].subject.as_deref(),
+            Some("linux.uid:1000")
+        );
+        assert!(exported_obs.bindings.is_empty());
+
+        // Deliberate V1 conflict (fields.uid=1000 AND MODE_OBSERVE binding on 1000) must still fail.
+        let conflict_v1 = serde_json::json!({
+            "format": "sakamoto-config-v1",
+            "rules": [{
+                "name": "conflict",
+                "source": "user",
+                "definition": "0 0 1000 4294967295 4294967295 10 0 6 2 2 * * 0 65535 443 443"
+            }],
+            "groups": [],
+            "edges": [],
+            "bindings": [[1, 1000, sakamoto_control_ipc::RULE_CONFIG_KIND_RULE, 0, sakamoto_control_ipc::RULE_CONFIG_MODE_OBSERVE]],
+            "lists": []
+        })
+        .to_string();
+        let RulesDocumentReply::Vpp(conf_imp) = reopened.import_document(
+            &conflict_v1,
+            reopened.saved_revision(),
+            None,
+        ) else {
+            panic!("expected Vpp reply");
+        };
+        assert_eq!(conf_imp.result, sakamoto_control_ipc::RULE_CONFIG_MODE_CONFLICT);
+        drop(reopened);
+
+        // 3) PolicyAuthority::open migrating a schema=3 policy with compile-time error
+        // (group cycle) must preserve original schema=3 JSON AND existing valid .skimg.
+        let root_mig = temp_dir("r3-mig-preserve");
+        let mig_policy = root_mig.join("canonical-policy.json");
+        let mig_skimg_dir = root_mig.join("skimg2");
+        fs::create_dir_all(&mig_skimg_dir).unwrap();
+        let existing_skimg = mig_skimg_dir.join("policy-rev-0000000000000007.skimg");
+        fs::write(&existing_skimg, b"KEEP-EXISTING-SKIMG").unwrap();
+        let legacy_cycle = serde_json::json!({
+            "schema": 3,
+            "saved_revision": 7,
+            "version_high_watermark": 1,
+            "retained_versions": {},
+            "rules": [],
+            "groups": [1],
+            "edges": [[1, sakamoto_control_ipc::RULE_CONFIG_KIND_GROUP, 1]],
+            "bindings": [],
+            "network_gates": [],
+            "lists": [],
+            "ip_lists": [],
+            "scopes": [],
+            "dns": CanonicalDnsConfig::default()
+        });
+        let raw_legacy = serde_json::to_string_pretty(&legacy_cycle).unwrap();
+        fs::write(&mig_policy, &raw_legacy).unwrap();
+
+        let opened = PolicyAuthority::open(mig_policy.clone(), mig_skimg_dir.clone())
+            .expect("compile failure during migration must not lock out control plane");
+        assert_eq!(
+            opened.last_compile_error(),
+            sakamoto_control_ipc::RULE_CONFIG_CYCLE
+        );
+        assert_eq!(
+            fs::read_to_string(&mig_policy).unwrap(),
+            raw_legacy,
+            "original schema=3 JSON must remain untouched when migration compile fails"
+        );
+        assert!(
+            existing_skimg.exists(),
+            "pre-existing .skimg must not be deleted when migration compile fails"
+        );
+        assert_eq!(fs::read(&existing_skimg).unwrap(), b"KEEP-EXISTING-SKIMG");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root_mig);
     }
 }

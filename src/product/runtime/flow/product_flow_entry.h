@@ -94,7 +94,9 @@ typedef struct
   uint32_t network_context;
   uint32_t packet_bytes;
   uint8_t device_direction;
-  uint8_t reserved[3];
+  uint8_t subject_kind;
+  uint8_t reserved[2];
+  uint64_t subject_id;
   uint64_t timestamp;
 } product_flow_entry_packet_t;
 
@@ -137,17 +139,27 @@ typedef struct
   uint64_t incarnation, deadline_us, last_seen, packets, bytes;
   uint64_t side_packets[2];
   uint32_t heap_position;
-  uint8_t in_use, linked, origin_is_endpoint_a, last_flow_direction;
+  uint16_t recognition_revision;
+  uint8_t in_use : 1;
+  uint8_t linked : 1;
+  uint8_t origin_is_endpoint_a : 1;
+  uint8_t last_flow_direction : 2;
+  uint8_t subject_kind : 3;
+  uint8_t last_device_direction : 2;
+  uint8_t decision : 2;
+  uint8_t timeout_class : 4;
 
-  /* CL 1 (64..127): Transport state, revisions and mode. */
+  /* CL 1 (64..127): Transport state, 64-bit Application Subject ID, revisions and mode. */
   uint64_t side_bytes[2]; /* ORIG, REPLY */
+  uint64_t subject_id;    /* 64-bit FNV-1a Application/Device Subject ID; 0 = unresolved */
   union {
     product_tcp_state_t tcp;
     product_udp_state_t udp;
     product_icmp_state_t icmp;
   } protocol_state;
-  uint32_t recognition_revision, names_revision;
-  uint8_t last_device_direction, decision, timeout_class, http_mode;
+  uint16_t names_revision;
+  uint8_t http_mode;
+  uint8_t cl1_reserved;
 
   /* CL 2 (128..191): Policy identity, canonical hash, attribution and control flags. */
   uint64_t policy_generation, policy_revision, policy_snapshot_hash;
@@ -178,6 +190,8 @@ typedef struct
 } product_flow_entry_t;
 
 _Static_assert (sizeof (product_flow_entry_t) == 256, "Keep owner entry at 4 cache lines");
+_Static_assert (offsetof (product_flow_entry_t, subject_id) == 80,
+                "Keep 64-bit subject_id 8-byte aligned in cache line 1");
 _Static_assert (PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT <= 3, "Device direction fits in 2 bits");
 _Static_assert (PRODUCT_FLOW_END_REPLACED <= 3, "Flow end reason fits in 2 bits");
 _Static_assert (offsetof (product_flow_entry_t, http_mode) < 128,

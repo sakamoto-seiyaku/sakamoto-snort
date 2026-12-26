@@ -321,6 +321,25 @@ uint32_t sakamoto_product_session_ct_fastpath_config(
     uint8_t enable, uint32_t flush_slot_mask,
     uint8_t *out_active_enabled, uint32_t *out_flushed_entries);
 
+/* Active UID -> 64-bit Application Subject ID mapping entry published to VPP. */
+typedef struct {
+    uint32_t uid;
+    uint8_t subject_count;
+    uint8_t reserved[3];
+    uint64_t subject_ids[6];
+} sakamoto_product_subject_map_entry_t;
+
+#define SAKAMOTO_PRODUCT_SUBJECT_PLATFORM_LINUX 0U
+#define SAKAMOTO_PRODUCT_SUBJECT_PLATFORM_ANDROID 1U
+#define SAKAMOTO_PRODUCT_SUBJECT_MAP_FLAG_BEGIN 1U
+#define SAKAMOTO_PRODUCT_SUBJECT_MAP_FLAG_COMMIT 2U
+
+uint32_t sakamoto_product_session_publish_subject_map(
+    sakamoto_product_session_t *session, uint64_t expected_generation,
+    uint64_t revision, uint8_t platform,
+    const sakamoto_product_subject_map_entry_t *entries, uint32_t count,
+    uint64_t *out_active_revision, uint32_t *out_entry_count);
+
 /* Retires transport state but keeps a tombstone so stale use is explicit. */
 uint32_t sakamoto_product_session_disconnect(
     sakamoto_product_session_t *session);

@@ -1,5 +1,5 @@
 use super::{
-    DnsEndpointState, RuleDocument, RULE_CONFIG_COMPILE, RULE_CONFIG_CONFLICT, RULE_CONFIG_CYCLE,
+    DnsEndpointState, RuleDocumentV2, RULE_CONFIG_COMPILE, RULE_CONFIG_CONFLICT, RULE_CONFIG_CYCLE,
     RULE_CONFIG_DURABILITY_UNCERTAIN, RULE_CONFIG_EXHAUSTED, RULE_CONFIG_INVALID, RULE_CONFIG_IO,
     RULE_CONFIG_LIMIT, RULE_CONFIG_MODE_CONFLICT, RULE_CONFIG_NOT_READY, RULE_CONFIG_OK,
     RULE_CONFIG_PUBLISH, RULE_CONFIG_REFERENCE, RULE_CONFIG_UNSUPPORTED,
@@ -283,11 +283,15 @@ pub struct RulesVppDocumentReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_spec: Option<super::DnsConfigSpec>,
     #[serde(default)]
+    pub dns_assoc_enforcement_enabled: bool,
+    #[serde(default)]
     pub dns_spec_applied: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_spec_digest: Option<String>,
     #[serde(default)]
-    pub configuration: Option<RuleDocument>,
+    pub forward_protection_enabled: bool,
+    #[serde(default)]
+    pub configuration: Option<RuleDocumentV2>,
     #[serde(default)]
     pub export_error: Option<String>,
 }
@@ -435,7 +439,9 @@ impl Serialize for RulesDocumentReply {
             Self::Vpp(vpp) => {
                 let len = 15
                     + usize::from(vpp.dns_spec.is_some())
-                    + usize::from(vpp.dns_spec_digest.is_some());
+                    + usize::from(vpp.dns_spec_digest.is_some())
+                    + usize::from(vpp.dns_assoc_enforcement_enabled)
+                    + usize::from(vpp.forward_protection_enabled);
                 let mut map = serializer.serialize_map(Some(len))?;
                 map.serialize_entry("stage", "vpp")?;
                 map.serialize_entry("generation", &vpp.generation)?;
@@ -452,9 +458,21 @@ impl Serialize for RulesDocumentReply {
                 if let Some(spec) = &vpp.dns_spec {
                     map.serialize_entry("dns_spec", spec)?;
                 }
+                if vpp.dns_assoc_enforcement_enabled {
+                    map.serialize_entry(
+                        "dns_assoc_enforcement_enabled",
+                        &vpp.dns_assoc_enforcement_enabled,
+                    )?;
+                }
                 map.serialize_entry("dns_spec_applied", &vpp.dns_spec_applied)?;
                 if let Some(digest) = &vpp.dns_spec_digest {
                     map.serialize_entry("dns_spec_digest", digest)?;
+                }
+                if vpp.forward_protection_enabled {
+                    map.serialize_entry(
+                        "forward_protection_enabled",
+                        &vpp.forward_protection_enabled,
+                    )?;
                 }
                 map.serialize_entry("configuration", &vpp.configuration)?;
                 map.serialize_entry("export_error", &vpp.export_error)?;

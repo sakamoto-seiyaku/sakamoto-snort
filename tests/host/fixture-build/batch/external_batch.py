@@ -112,7 +112,13 @@ typedef struct {
   void *dns_tcp_deferred[PRODUCT_GRAPH_WORKERS];
   void *http_txn_scratch[PRODUCT_GRAPH_WORKERS];
   product_dns_assoc_t *dns_assoc[PRODUCT_GRAPH_WORKERS];
+  u32 subject_map;
 } product_packet_graph_main_t;
+#define SAKAMOTO_SUBJECT_PLATFORM_DEFAULT 0U
+static int product_subject_map_replace(void *map, u64 gen, u64 rev, u8 plat, const void *entries, u32 count) {
+  (void)map; (void)gen; (void)rev; (void)plat; (void)entries; (void)count;
+  return 0;
+}
 static product_packet_graph_main_t product_packet_graph_main;
 static u32 product_dns_bank_readers_total(const product_packet_graph_main_t *graph, u32 bank) {
   return __atomic_load_n(&graph->dns_bank_readers[bank], __ATOMIC_ACQUIRE);

@@ -17,6 +17,10 @@ void product_observation_ct_fastpath_promoted (vlib_main_t *, const product_flow
 void product_observation_blocked (vlib_main_t *, const product_owner_assignment_t *,
                                   uint32_t, uint32_t, uint8_t, uint32_t,
                                   const product_observation_attribution_t *);
+void product_observation_blocked_subject (vlib_main_t *, const product_owner_assignment_t *,
+                                          uint32_t uid, uint64_t subject_id, uint8_t subject_kind,
+                                          uint32_t network, uint8_t device_direction, uint32_t bytes,
+                                          const product_observation_attribution_t *);
 void product_observation_end (vlib_main_t *, const product_flow_entry_t *, uint32_t);
 uint64_t product_observation_deadline (unsigned owner);
 void product_observation_flush_due (vlib_main_t *, uint64_t);

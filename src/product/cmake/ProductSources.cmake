@@ -80,6 +80,7 @@ set(PRODUCT_VPP_SVI_SOURCES
   "${PRODUCT_ROOT}/vpp/product_flow_slab.c"
   "${PRODUCT_ROOT}/vpp/product_resource_scope.c"
   "${PRODUCT_ROOT}/vpp/product_skimg2.c"
+  "${PRODUCT_ROOT}/vpp/product_subject_map.c"
   "${PRODUCT_ROOT}/vpp/product_svi.c")
 set(PRODUCT_FLOW_RUNTIME_SOURCES
   "${PRODUCT_ROOT}/runtime/flow/product_flow_entry.c"

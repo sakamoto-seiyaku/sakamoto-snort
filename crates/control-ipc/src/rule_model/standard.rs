@@ -558,6 +558,294 @@ pub fn disable_standard_pack(existing: &RuleDocument) -> Result<RuleDocument, St
     Ok(next)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandardMergeOutcomeV2 {
+    pub document: super::RuleDocumentV2,
+    pub action: StandardRuleAction,
+    pub added_rules: usize,
+    pub updated_rules: usize,
+    pub added_lists: usize,
+    pub updated_lists: usize,
+    pub total_standard_domains: usize,
+}
+
+/// Inspect whether `sakamoto-standard` is currently enabled in a `sakamoto-config-v2` document.
+pub fn inspect_standard_mode_v2(doc: &super::RuleDocumentV2) -> StandardPackSummary {
+    let pack = load_standard_pack();
+    let mut installed_rules = 0usize;
+    let mut reject_count = 0usize;
+    let mut shadow_count = 0usize;
+    let mut drop_count = 0usize;
+    let mut referenced_lists = BTreeSet::new();
+
+    for (idx, rule) in doc.rules.iter().enumerate() {
+        if !is_standard_source(&rule.source) || !rule.enabled {
+            continue;
+        }
+        installed_rules += 1;
+        let has_observe_binding = doc.bindings.iter().any(|b| {
+            b[2] == RULE_CONFIG_KIND_RULE
+                && b[3] == idx as u32
+                && b[4] == RULE_CONFIG_MODE_OBSERVE
+        });
+        if rule.observe || has_observe_binding {
+            shadow_count += 1;
+        } else if rule.action == super::RuleActionV2::Reject {
+            reject_count += 1;
+        } else {
+            drop_count += 1;
+        }
+        if let Some(sel) = rule.domain_selector.as_ref() {
+            for name in &sel.list_names {
+                referenced_lists.insert(name.clone());
+            }
+        }
+    }
+
+    let installed_domains = doc
+        .domain_lists
+        .iter()
+        .filter(|list| referenced_lists.contains(&list.name))
+        .map(|list| list.entries.len())
+        .sum();
+
+    let installed_action = if installed_rules == 0 {
+        None
+    } else if shadow_count == installed_rules {
+        Some(StandardRuleAction::Shadow)
+    } else if reject_count == installed_rules {
+        Some(StandardRuleAction::Reject)
+    } else if drop_count == installed_rules {
+        Some(StandardRuleAction::Drop)
+    } else {
+        Some(StandardRuleAction::Reject)
+    };
+
+    StandardPackSummary {
+        enabled: installed_rules >= StandardCategory::ALL.len() && installed_domains > 0,
+        pack_version: pack.version,
+        installed_action,
+        installed_rules,
+        installed_domains,
+        catalog_total_domains: pack.total_domains(),
+        catalog_ads: pack.ads.len(),
+        catalog_telemetry: pack.telemetry.len(),
+        catalog_tracking: pack.tracking.len(),
+    }
+}
+
+/// Idempotently merge `sakamoto-standard` into a `sakamoto-config-v2` document.
+pub fn merge_standard_mode_v2(
+    existing: &super::RuleDocumentV2,
+    action: StandardRuleAction,
+) -> Result<StandardMergeOutcomeV2, String> {
+    let pack = load_standard_pack();
+    let mut next = existing.clone();
+    next.format = super::CONFIG_FORMAT_V2.to_string();
+    next.schema = super::RULE_CONFIG_SCHEMA_V2;
+
+    let mut added_lists = 0usize;
+    let mut updated_lists = 0usize;
+    let mut added_rules = 0usize;
+    let mut updated_rules = 0usize;
+
+    let (rule_action, want_observe) = match action {
+        StandardRuleAction::Reject => (super::RuleActionV2::Reject, false),
+        StandardRuleAction::Drop => (super::RuleActionV2::Block, false),
+        StandardRuleAction::Shadow => (super::RuleActionV2::Block, true),
+    };
+
+    for category in StandardCategory::ALL {
+        let entries: Vec<String> = pack.entries_for(category).to_vec();
+        let list_name = category.list_name().to_string();
+        if let Some(pos) = next.domain_lists.iter().position(|l| l.name == list_name) {
+            next.domain_lists[pos] = DomainList {
+                name: list_name.clone(),
+                source: STANDARD_PACK_SOURCE.to_string(),
+                syntax: DomainListSyntax::Native,
+                entries,
+            };
+            updated_lists += 1;
+        } else {
+            next.domain_lists.push(DomainList {
+                name: list_name.clone(),
+                source: STANDARD_PACK_SOURCE.to_string(),
+                syntax: DomainListSyntax::Native,
+                entries,
+            });
+            added_lists += 1;
+        }
+
+        let rule_name = category.rule_name().to_string();
+        let new_rule = super::PolicyRuleV2 {
+            id: format!("std-{}", category.as_str()),
+            name: rule_name.clone(),
+            source: STANDARD_PACK_SOURCE.to_string(),
+            enabled: true,
+            priority: category.priority(),
+            order: 0,
+            subject: None,
+            foreign_platform_inactive: false,
+            direction: super::RuleDirectionV2::Outbound,
+            family: None,
+            network_context: None,
+            ifindex: None,
+            transport: None,
+            src_ports: Vec::new(),
+            dst_ports: Vec::new(),
+            domain_selector: Some(super::DomainSelectorV2 {
+                list_names: vec![list_name],
+                domains: Vec::new(),
+                sni_absent: false,
+            }),
+            src_ip_selector: None,
+            dst_ip_selector: None,
+            l7_protocols: Vec::new(),
+            ech_only: false,
+            quic_v2: false,
+            grpc: false,
+            action: rule_action,
+            observe: want_observe,
+            network_gate: false,
+            resource_scope: None,
+            legacy_expression_hex: None,
+            structured_pred: None,
+            legacy_version: None,
+            legacy_base_version: None,
+        };
+        if let Some(pos) = next
+            .rules
+            .iter()
+            .position(|r| is_standard_source(&r.source) && r.name == rule_name)
+        {
+            next.rules[pos] = new_rule;
+            // Clear any legacy direct bindings targeting this standard rule so switching
+            // Shadow <-> Reject/Drop never leaves conflicting v1 bindings behind.
+            next.bindings
+                .retain(|b| !(b[2] == RULE_CONFIG_KIND_RULE && b[3] == pos as u32));
+            updated_rules += 1;
+        } else {
+            next.rules.push(new_rule);
+            added_rules += 1;
+        }
+    }
+
+    next.subscriptions
+        .retain(|s| !is_standard_source(&s.id));
+    next.subscriptions.push(super::SubscriptionToggleV2 {
+        id: STANDARD_PACK_SOURCE.to_string(),
+        enabled: true,
+        action: Some(rule_action),
+        observe: want_observe,
+    });
+
+    if next.rules.len() > RULE_CONFIG_MAX_RULES {
+        return Err(format!("规则总数超过上限 {RULE_CONFIG_MAX_RULES}"));
+    }
+    if next.domain_lists.len() > DOMAIN_MAX_LISTS {
+        return Err(format!("域名列表总数超过上限 {DOMAIN_MAX_LISTS}"));
+    }
+    if next.total_domain_entries() > DOMAIN_MAX_ENTRIES {
+        return Err(format!("域名条目总数超过上限 {DOMAIN_MAX_ENTRIES}"));
+    }
+
+    Ok(StandardMergeOutcomeV2 {
+        document: next,
+        action,
+        added_rules,
+        updated_rules,
+        added_lists,
+        updated_lists,
+        total_standard_domains: pack.total_domains(),
+    })
+}
+
+/// Remove `sakamoto-standard` rules & safely clean its domain lists in a
+/// `sakamoto-config-v2` document while remapping remaining rule graph indices
+/// and preserving any non-standard references.
+pub fn remove_standard_mode_v2(
+    existing: &super::RuleDocumentV2,
+) -> Result<super::RuleDocumentV2, String> {
+    let mut next = existing.clone();
+    next.format = super::CONFIG_FORMAT_V2.to_string();
+    next.schema = super::RULE_CONFIG_SCHEMA_V2;
+
+    let mut idx = 0usize;
+    while idx < next.rules.len() {
+        if is_standard_source(&next.rules[idx].source) {
+            remove_rule_v2_and_remap_indices(&mut next, idx);
+        } else {
+            idx += 1;
+        }
+    }
+
+    let mut referenced_list_names: BTreeSet<String> = BTreeSet::new();
+    let mut has_raw_index_pred = false;
+    for rule in &next.rules {
+        if let Some(sel) = rule.domain_selector.as_ref() {
+            for name in &sel.list_names {
+                referenced_list_names.insert(name.clone());
+            }
+        }
+        if rule
+            .legacy_expression_hex
+            .as_deref()
+            .is_some_and(|h| !h.is_empty() && h != "-")
+            || rule.structured_pred.is_some()
+        {
+            has_raw_index_pred = true;
+        }
+    }
+
+    if has_raw_index_pred {
+        // Preserve slot indices for remaining raw-index predicates by emptying
+        // unreferenced standard lists in place rather than shifting indices.
+        for list in &mut next.domain_lists {
+            if is_standard_source(&list.source) && !referenced_list_names.contains(&list.name) {
+                list.entries.clear();
+            }
+        }
+    } else {
+        next.domain_lists
+            .retain(|l| !is_standard_source(&l.source) || referenced_list_names.contains(&l.name));
+    }
+
+    next.subscriptions.retain(|s| !is_standard_source(&s.id));
+    Ok(next)
+}
+
+/// Remove rule at `index` from a `RuleDocumentV2` and remap all `edges` and `bindings`
+/// targeting rule indices `> index`.
+pub fn remove_rule_v2_and_remap_indices(doc: &mut super::RuleDocumentV2, index: usize) {
+    if index >= doc.rules.len() {
+        return;
+    }
+    doc.rules.remove(index);
+    let target_u32 = index as u32;
+    doc.edges.retain_mut(|edge| {
+        if edge[1] == RULE_CONFIG_KIND_RULE {
+            if edge[2] == target_u32 {
+                return false;
+            }
+            if edge[2] > target_u32 {
+                edge[2] -= 1;
+            }
+        }
+        true
+    });
+    doc.bindings.retain_mut(|binding| {
+        if binding[2] == RULE_CONFIG_KIND_RULE {
+            if binding[3] == target_u32 {
+                return false;
+            }
+            if binding[3] > target_u32 {
+                binding[3] -= 1;
+            }
+        }
+        true
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

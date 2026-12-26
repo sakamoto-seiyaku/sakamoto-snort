@@ -34,7 +34,15 @@ typedef struct {
   void *dns_tcp_deferred[2];
   void *http_txn_scratch[2];
   product_dns_assoc_t *dns_assoc[2];
+  unsigned subject_map;
 } product_packet_graph_main_t;
+#define SAKAMOTO_SUBJECT_PLATFORM_DEFAULT 0U
+static int subject_map_resets;
+static int product_subject_map_replace(void *map, uint64_t gen, uint64_t rev, uint8_t plat, const void *entries, uint32_t count) {
+  (void)map; (void)gen; (void)rev; (void)plat; (void)entries; (void)count;
+  ++subject_map_resets;
+  return 0;
+}
 static product_packet_graph_main_t product_packet_graph_main;
 static int workers_ready, calls, debt, dns_stops, tcp_stops, dns_adapter_stops, assoc_clears;
 static unsigned product_packet_graph_worker_count(void) { return 2; }
@@ -68,7 +76,7 @@ int main(void) {
    * as valid pools with no packets. */
   product_packet_graph_stop_external(0);
   assert(calls==0 && dns_stops==0 && tcp_stops==0 && !product_packet_graph_main.enabled);
-  assert(dns_adapter_stops==0 && assoc_clears==0);
+  assert(dns_adapter_stops==0 && assoc_clears==0 && subject_map_resets==0);
   vlib_main_t vm={0}; workers_ready=1;
   product_dns_assoc_t tables[2]={{3},{4}};
   product_packet_graph_main.dns_assoc[0]=&tables[0];
@@ -85,7 +93,7 @@ int main(void) {
   }
   product_packet_graph_stop_external(&vm);
   assert(calls==7 && !product_packet_graph_main.accepting && !product_packet_graph_main.enabled);
-  assert(dns_adapter_stops==1);
+  assert(dns_adapter_stops==1 && subject_map_resets==1);
   assert(assoc_clears==2 && !tables[0].pairs && !tables[1].pairs);
   assert(dns_stops==2 && !product_packet_graph_main.dns_requests[0].active
     && !product_packet_graph_main.dns_requests[1].active);

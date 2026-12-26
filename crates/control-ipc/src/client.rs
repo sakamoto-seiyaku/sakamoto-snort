@@ -5,7 +5,7 @@ use crate::protocol::{
     ObservationsQueryParams, RequestFrame, RuntimeProfile, StartParams, PROTOCOL_VERSION,
 };
 use crate::rule_model::{
-    RuleDocument, RulesClearReply, RulesExportReply, RulesImportReply, RulesSetDnsReply,
+    RulesClearReply, RulesExportReply, RulesImportReply, RulesSetDnsReply,
     RulesSetNetworkGateReply,
 };
 use crate::transport::{ClientError, ControlTransport, Timeouts};
@@ -93,10 +93,10 @@ impl ControlClient {
     pub fn rules_export_reply(&self) -> Result<RulesExportReply, ClientError> {
         self.call(ControlRequest::RulesExport)
     }
-    pub fn rules_import_reply(
+    pub fn rules_import_reply<D: serde::Serialize>(
         &self,
         expected_saved_revision: u64,
-        document: &RuleDocument,
+        document: &D,
     ) -> Result<RulesImportReply, ClientError> {
         let value = serde_json::to_value(document)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
@@ -139,21 +139,31 @@ impl ControlClient {
         expected_saved_revision: u64,
         spec: crate::DnsConfigSpec,
     ) -> Result<RulesSetDnsReply, ClientError> {
+        self.rules_set_dns_spec_with_assoc_reply(expected_saved_revision, spec, None)
+    }
+    pub fn rules_set_dns_spec_with_assoc_reply(
+        &self,
+        expected_saved_revision: u64,
+        spec: crate::DnsConfigSpec,
+        assoc_enforcement_enabled: Option<bool>,
+    ) -> Result<RulesSetDnsReply, ClientError> {
         self.call(ControlRequest::RulesSetDnsSpec {
             expected_saved_revision,
             spec,
+            assoc_enforcement_enabled,
         })
     }
     pub fn rules_set_network_gate_reply(
         &self,
         expected_saved_revision: u64,
-        uid: u32,
+        subject: impl Into<String>,
         network_context: NetworkContext,
         blocked: bool,
     ) -> Result<RulesSetNetworkGateReply, ClientError> {
         self.call(ControlRequest::RulesSetNetworkGate {
             expected_saved_revision,
-            uid,
+            subject: Some(subject.into()),
+            uid: None,
             network_context,
             blocked,
         })

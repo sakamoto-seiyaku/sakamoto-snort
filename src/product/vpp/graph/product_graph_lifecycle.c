@@ -348,6 +348,8 @@ product_packet_graph_stop_external (vlib_main_t *vm)
   product_packet_graph_fragment_abort ();
 #endif
   product_packet_graph_policy_writer_lock (graph);
+  (void) product_subject_map_replace (
+    &graph->subject_map, 0U, 0U, SAKAMOTO_SUBJECT_PLATFORM_DEFAULT, NULL, 0U);
   __atomic_store_n (&graph->root_ct_fastpath_enabled, 0U, __ATOMIC_RELEASE);
   __atomic_store_n (&graph->root_ct_fastpath_slot_mask, 0U, __ATOMIC_RELEASE);
   __atomic_store_n (&graph->root_ct_fastpath_degraded, 0U, __ATOMIC_RELEASE);
@@ -822,6 +824,7 @@ product_packet_graph_init (vlib_main_t *vm)
   if (product_lpi_init ())
     return clib_error_return (0, "application protocol registry initialization failed");
   product_packet_graph_main_t *graph = &product_packet_graph_main;
+  product_subject_map_init (&graph->subject_map, SAKAMOTO_SUBJECT_PLATFORM_DEFAULT);
   u32 worker;
   graph->vlib_main = vm;
   const char *ct_fp_env = getenv ("SAKAMOTO_PRODUCT_ROOT_CT_FASTPATH");
@@ -1305,4 +1308,26 @@ product_packet_graph_ct_fastpath_config (vlib_main_t *vm, uint8_t enable,
   if (flushed_entries_out)
     *flushed_entries_out = flushed;
   return 0;
+}
+
+int
+product_packet_graph_subject_map_publish (
+  uint64_t expected_generation, uint64_t revision, uint8_t platform,
+  uint8_t flags, const void *entries, uint32_t count,
+  uint64_t *active_revision_out, uint64_t *active_version_out,
+  uint32_t *entry_count_out)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  if (expected_generation != 0U && graph->generation != expected_generation)
+    return -ESTALE;
+  int rc = product_subject_map_publish_chunk (
+    &graph->subject_map, graph->generation, revision, platform, flags,
+    (const product_subject_map_entry_t *) entries, count);
+  if (active_revision_out)
+    *active_revision_out = product_subject_map_revision (&graph->subject_map);
+  if (active_version_out)
+    *active_version_out = product_subject_map_version (&graph->subject_map);
+  if (entry_count_out)
+    *entry_count_out = product_subject_map_entry_count (&graph->subject_map);
+  return rc;
 }

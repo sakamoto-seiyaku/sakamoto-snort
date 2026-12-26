@@ -70,9 +70,17 @@ impl Store {
             .with_untracked(|s| s.as_ref().map(|snap| snap.saved_revision))
     }
     pub(crate) fn replace(self, snapshot: RulesSnapshot) {
-        let summary = super::inspect_standard_mode(&snapshot.document);
+        let summary = sakamoto_control_ipc::inspect_standard_mode_v2(&snapshot.document_v2);
         if let Some(action) = summary.installed_action {
             self.standard_action.set(action);
+        }
+        if self.editor_open.get_untracked() {
+            if let Some(idx) = self.editor_index.get_untracked() {
+                if idx >= snapshot.document_v2.rules.len() {
+                    self.editor_open.set(false);
+                    self.editor_index.set(None);
+                }
+            }
         }
         self.rules.set(Some(snapshot));
     }

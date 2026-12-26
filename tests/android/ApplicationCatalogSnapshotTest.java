@@ -40,7 +40,66 @@ public final class ApplicationCatalogSnapshotTest {
         testInvalidationSeqDropsStaleInFlightWriteback();
         testCloseDegradesGracefullyWithoutThrowing();
         testSurrogateSafeTruncationAndRevisionParity();
+        testCrossLanguageFnv1aGoldenVectorsAndAndroidAppSubjects();
         System.out.println("ApplicationCatalogSnapshotTest: PASS");
+    }
+
+    private static void testCrossLanguageFnv1aGoldenVectorsAndAndroidAppSubjects() {
+        check(ApplicationSubjectId.subjectId("") == ApplicationSubjectId.SUBJECT_ID_UNRESOLVED,
+                "empty subject must be UNRESOLVED (0)");
+        check(ApplicationSubjectId.fnv1a64Fold(0L) == 1L, "FNV-1a zero fold must map 0 -> 1");
+        check(ApplicationSubjectId.subjectId("android.app:com.example.browser") == 0xf3c908ae7bdb9b78L,
+                "golden android.app:com.example.browser mismatch");
+        check(ApplicationSubjectId.subjectId("android.uid:10150") == 0xa615daebd661bdf3L,
+                "golden android.uid:10150 mismatch");
+        check(ApplicationSubjectId.subjectId("linux.app:org.mozilla.firefox") == 0x27f94506ad33e711L,
+                "golden linux.app:org.mozilla.firefox mismatch");
+        check(ApplicationSubjectId.subjectId("linux.svc:systemd-resolved.service") == 0xb0a562f42a35e202L,
+                "golden linux.svc:systemd-resolved.service mismatch");
+        check(ApplicationSubjectId.subjectId("linux.uid:1000") == 0x3dc9060a2d083a78L,
+                "golden linux.uid:1000 mismatch");
+        check(ApplicationSubjectId.subjectId("device.ip:192.168.1.50") == 0xae0361e9426fc835L,
+                "golden device.ip:192.168.1.50 mismatch");
+        check(ApplicationSubjectId.subjectId("device.ip:fd00::5") == 0x6be10e428cb5d4c5L,
+                "golden device.ip:fd00::5 mismatch");
+        check(ApplicationSubjectId.subjectId("subnet:192.168.1.0/24") == 0x7461b7defd57e0c1L,
+                "golden subnet:192.168.1.0/24 mismatch");
+        check(ApplicationSubjectId.subjectId("win.exe:C:/Windows/System32/svchost.exe") == 0x132e20d8caf3c3f8L,
+                "golden win.exe mismatch");
+        check(ApplicationSubjectId.subjectId("win.sys:system") == 0x8d411e18e8a5080dL,
+                "golden win.sys:system mismatch");
+
+        // SharedUserId: two packages sharing UID 10150 keep distinct android.app:<pkg> + subject_id
+        ApplicationCatalogSnapshot.Clock clock = new ApplicationCatalogSnapshot.Clock() {
+            @Override public long monotonicMillis() { return 5_000L; }
+            @Override public long wallMicros() { return 1_700_000_000_000_000L; }
+        };
+        ApplicationCatalogSnapshot snap = new ApplicationCatalogSnapshot(
+                () -> Arrays.asList(
+                        entry(10150, "com.example.browser", "Browser"),
+                        entry(10150, "com.example.browser.helper", "Browser Helper")),
+                clock, 60_000L, 2_000L, 128);
+        try {
+            String json = utf8(snap.queryControlResponse(false));
+            String expectedId = Long.toUnsignedString(0xf3c908ae7bdb9b78L);
+            check(json.contains("\"subject\":\"android.app:com.example.browser\""), json);
+            check(json.contains("\"subject_id\":" + expectedId), json);
+            check(json.contains("\"subject\":\"android.app:com.example.browser.helper\""), json);
+        } finally {
+            snap.close();
+        }
+
+        // ApplicationProtocolCatalog exposes 43 active SVI protocols + 3 handshake signals, no lpi:* keys
+        List<ApplicationProtocolCatalog.Entry> active = ApplicationProtocolCatalog.activeEntries();
+        check(active.size() == 43, "expected 43 active SVI entries, got " + active.size());
+        for (ApplicationProtocolCatalog.Entry e : active) {
+            check(!e.key.startsWith("lpi:"), "catalog entry key must not expose lpi:*: " + e.key);
+        }
+        check(ApplicationProtocolCatalog.ID_ECH_SEEN == 3001
+                        && ApplicationProtocolCatalog.ID_QUIC_V2_SEEN == 3002
+                        && ApplicationProtocolCatalog.ID_GRPC_SEEN == 3003
+                        && ApplicationProtocolCatalog.PROTOCOL_BITMAP_BITS == 46,
+                "handshake signal constants must match 46-bit bitmap");
     }
 
     private static void testSingleFlightDeduplication() throws Exception {

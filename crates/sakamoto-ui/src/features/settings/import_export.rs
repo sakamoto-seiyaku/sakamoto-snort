@@ -1,20 +1,36 @@
 use super::Store;
 use crate::app::Coordinator;
-use sakamoto_control_ipc::RuleDocument;
+use sakamoto_control_ipc::{RuleDocumentV2, TargetPlatform};
 
-/// Validation failure returned before submitting raw `sakamoto-config-v1` JSON.
+/// Validation failure returned before submitting raw `sakamoto-config-v2` (or legacy `v1`) JSON.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportValidationError {
     pub message: String,
     pub error_index: Option<usize>,
 }
 
-/// Parse and validate a caller-pasted `sakamoto-config-v1` JSON document.
-pub fn validate_import_json(text: &str) -> Result<RuleDocument, ImportValidationError> {
-    RuleDocument::parse_json(text).map_err(|err| ImportValidationError {
-        message: err.message,
-        error_index: err.error_index,
-    })
+/// Parse and validate a caller-pasted `sakamoto-config-v2` or `sakamoto-config-v1` JSON document.
+pub fn validate_import_json(text: &str) -> Result<RuleDocumentV2, ImportValidationError> {
+    validate_import_json_preserving(text, false)
+}
+
+/// Parse and validate a caller-pasted `sakamoto-config-v2` or `sakamoto-config-v1` JSON document,
+/// preserving the current authoritative `forward_protection_enabled` flag when importing legacy v1.
+pub fn validate_import_json_preserving(
+    text: &str,
+    current_forward_protection: bool,
+) -> Result<RuleDocumentV2, ImportValidationError> {
+    let (mut doc, from_v1) =
+        RuleDocumentV2::parse_json_or_v1_with_origin(text, TargetPlatform::current()).map_err(
+            |err| ImportValidationError {
+                message: err.message,
+                error_index: err.error_index,
+            },
+        )?;
+    if from_v1 {
+        doc.forward_protection_enabled = current_forward_protection;
+    }
+    Ok(doc)
 }
 
 impl Store {
@@ -27,11 +43,11 @@ impl Store {
         app.spawn_task(async move {
             match app.context().export_rules().await {
                 Ok(snap) => {
-                    let count = snap.document.rules.len();
+                    let count = snap.document_v2.rules.len();
                     let rev = snap.saved_revision;
                     app.apply_rules_snapshot(snap, true);
                     self.json_feedback.set(Some(format!(
-                        "已导出 sakamoto-config-v1（{count} 条规则，saved_revision={rev}）"
+                        "已导出 sakamoto-config-v2（{count} 条规则，saved_revision={rev}）"
                     )));
                 }
                 Err(err) => {
@@ -55,7 +71,10 @@ impl Store {
             return;
         };
         let raw = self.json_buffer.get_untracked();
-        let doc = match validate_import_json(&raw) {
+        let current_forward_protection = app
+            .rules_snapshot()
+            .is_some_and(|snap| snap.document_v2.forward_protection_enabled);
+        let doc = match validate_import_json_preserving(&raw, current_forward_protection) {
             Ok(doc) => doc,
             Err(err) => {
                 let msg = match err.error_index {
@@ -74,9 +93,9 @@ impl Store {
         self.json_feedback
             .set(Some("正在校验并导入配置至 VPP…".into()));
         app.spawn_task(async move {
-            match app.context().import_rules(expected_rev, doc).await {
+            match app.context().import_rules_v2(expected_rev, doc).await {
                 Ok(updated) => {
-                    let count = updated.document.rules.len();
+                    let count = updated.document_v2.rules.len();
                     let rev = updated.saved_revision;
                     app.apply_rules_snapshot(updated, true);
                     self.json_error.set(None);
@@ -122,5 +141,32 @@ mod tests {
         .to_string();
         let err = validate_import_json(&bad).unwrap_err();
         assert_eq!(err.error_index, Some(1));
+    }
+
+    #[test]
+    fn validate_import_json_preserving_keeps_forward_protection_for_v1_only() {
+        let v1 = serde_json::json!({
+            "format": "sakamoto-config-v1",
+            "rules": [],
+            "groups": [],
+            "edges": [],
+            "bindings": [],
+            "lists": []
+        })
+        .to_string();
+        let upgraded = validate_import_json_preserving(&v1, true).unwrap();
+        assert!(
+            upgraded.forward_protection_enabled,
+            "legacy v1 import must preserve current authoritative forward_protection_enabled"
+        );
+
+        let mut v2 = RuleDocumentV2::empty();
+        v2.forward_protection_enabled = false;
+        let v2_json = serde_json::to_string(&v2).unwrap();
+        let imported_v2 = validate_import_json_preserving(&v2_json, true).unwrap();
+        assert!(
+            !imported_v2.forward_protection_enabled,
+            "explicit v2 import must honor its own forward_protection_enabled"
+        );
     }
 }

@@ -70,7 +70,7 @@ pub(crate) fn live_source(
     build_rule_source(revision, hash, cfg, configuration)
 }
 
-fn build_rule_source(
+pub(crate) fn build_rule_source(
     revision: u64,
     hash: u64,
     cfg: &crate::policy::CanonicalPolicyConfig,
@@ -79,8 +79,10 @@ fn build_rule_source(
     let rules = configuration["rules"]
         .as_array()
         .ok_or("saved_source_invalid")?;
-    let active_gate_count = cfg.network_gates.iter().filter(|g| g.blocked).count();
-    if rules.len() != cfg.rules.len() + active_gate_count {
+    let gates_len = configuration["network_gates"]
+        .as_array()
+        .map_or(0, Vec::len);
+    if rules.len() != cfg.rules.len() || gates_len != cfg.network_gates.len() {
         return Err("saved_source_invalid");
     }
     let mut indexes = BTreeMap::new();
@@ -93,12 +95,7 @@ fn build_rule_source(
             return Err("saved_source_invalid");
         }
     }
-    for (offset, gate) in cfg
-        .network_gates
-        .iter()
-        .filter(|g| g.blocked)
-        .enumerate()
-    {
+    for (offset, gate) in cfg.network_gates.iter().enumerate() {
         let version = gate.version;
         if version >> 16 == 0 || version & 65535 == 0 {
             return Err("saved_source_invalid");
@@ -151,7 +148,12 @@ fn interpret_reference(
         unavailable(interpretation, "rule_version_absent");
         return false;
     };
-    let saved_name = source.configuration["rules"][index]["name"].as_str();
+    let rules_len = source.configuration["rules"].as_array().map_or(0, Vec::len);
+    let saved_name = if index < rules_len {
+        source.configuration["rules"][index]["name"].as_str()
+    } else {
+        source.configuration["network_gates"][index - rules_len]["name"].as_str()
+    };
     if interpretation["name_status"] == "conflict"
         || saved_name.is_none()
         || interpretation["name"]
@@ -326,10 +328,16 @@ mod tests {
         ))
         .unwrap();
         cfg.rules.push(crate::policy::CanonicalRule {
+            id: "r-1".into(),
             version: r_ver,
             name: "normal".into(),
             source: "user".into(),
-            spec: crate::policy::CanonicalRuleSpec::from_direct_fields(&fields, false).unwrap(),
+            spec: crate::policy::CanonicalRuleSpec::from_direct_fields(
+                &fields,
+                false,
+                sakamoto_control_ipc::TargetPlatform::current(),
+            )
+            .unwrap(),
             scope_id: None,
         });
         cfg.set_network_gate(10001, sakamoto_control_ipc::NetworkContext::Wifi, true)
@@ -348,7 +356,8 @@ mod tests {
                 gate_slot += 1;
             }
         }
-        assert_eq!(doc.rules.len(), cfg.rules.len() + 1);
+        assert_eq!(doc.rules.len(), cfg.rules.len());
+        assert_eq!(doc.network_gates.len(), 1);
         assert_eq!(indexes.get(&r_ver), Some(&0));
         assert_eq!(indexes.get(&g_ver), Some(&1));
 

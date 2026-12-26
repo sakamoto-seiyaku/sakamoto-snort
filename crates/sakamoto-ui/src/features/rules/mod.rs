@@ -9,7 +9,8 @@ pub(crate) use state::Store;
 pub(crate) use view::rules_tab;
 
 pub use form::{
-    delete_rule, extract_network_gates, upsert_rule, NetworkGateSummary, RuleForm, USER_RULE_SOURCE,
+    delete_rule, delete_rule_v2, extract_network_gates, upsert_rule, upsert_rule_v2,
+    NetworkGateSummary, RuleForm, USER_RULE_SOURCE,
 };
 pub use preset::{
     disable_standard_pack, inspect_standard_mode, merge_standard_pack, merge_standard_preset,
@@ -20,6 +21,8 @@ pub use quick_rule::{
     merge_quick_rule_from_activity, merge_quick_rule_from_activity_action, QuickRuleAction,
     QUICK_RULE_SOURCE,
 };
+#[allow(unused_imports)]
+pub use quick_rule::merge_quick_rule_from_activity_action_v2;
 
 pub use sakamoto_control_ipc::{
     describe_vpp_result, normalize_dst_cidr_pair, DirectRuleFields, DomainList, DomainListSyntax,
@@ -109,6 +112,9 @@ mod tests {
             kind: ActivityKind::Dns,
             timestamp_us: 100,
             uid: 10088,
+            subject: "linux.uid:10088".into(),
+            subject_id: 0,
+            raw_uid: Some(10088),
             network: 1,
             family: 2,
             protocol: 17,
@@ -125,6 +131,12 @@ mod tests {
             packets: [1, 0],
             bytes: [64, 0],
             ct_fastpath: false,
+            l7_protocols: Vec::new(),
+            ech_seen: false,
+            quic_v2_seen: false,
+            grpc_seen: false,
+            scope_id: None,
+            scope_drop_reason: None,
         };
         let (doc1, name1) = merge_quick_rule_from_activity(&base, &dns_item, false).unwrap();
         assert!(name1.contains("ads.example.com"));
@@ -232,6 +244,9 @@ mod tests {
             id: "1".into(),
             kind: ActivityKind::Dns,
             uid: 10001,
+            subject: "linux.uid:10001".into(),
+            subject_id: 0,
+            raw_uid: Some(10001),
             family: 4,
             protocol: 17,
             direction: 3,
@@ -249,6 +264,12 @@ mod tests {
             timestamp_us: 1,
             network: 1,
             ct_fastpath: false,
+            l7_protocols: Vec::new(),
+            ech_seen: false,
+            quic_v2_seen: false,
+            grpc_seen: false,
+            scope_id: None,
+            scope_drop_reason: None,
         };
         let item_b = ActivityItem {
             domain: Some(format!("{prefix}-beta.example.com")),
@@ -305,6 +326,9 @@ mod tests {
             id: "q1".into(),
             kind: ActivityKind::Connections,
             uid: 10099,
+            subject: "linux.uid:10099".into(),
+            subject_id: 0,
+            raw_uid: Some(10099),
             family: 4,
             protocol: 6,
             direction: 3,
@@ -322,6 +346,12 @@ mod tests {
             timestamp_us: 1,
             network: 1,
             ct_fastpath: false,
+            l7_protocols: Vec::new(),
+            ech_seen: false,
+            quic_v2_seen: false,
+            grpc_seen: false,
+            scope_id: None,
+            scope_drop_reason: None,
         };
         let (doc_rej, _) =
             merge_quick_rule_from_activity_action(&RuleDocument::empty(), &item, QuickRuleAction::Reject)

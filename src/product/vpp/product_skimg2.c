@@ -103,6 +103,7 @@ typedef struct {
     uint8_t any_subject_has_scope;
     uint8_t any_uid_bind_has_scope;
     uint8_t any_other_subject_has_scope;
+    uint8_t has_forward_subjects;
     uint8_t *bind_has_scope;
 } skimg2_aux_index_t;
 
@@ -924,6 +925,8 @@ static product_skimg_error_t verify_fd_streaming(
             if (rule_has_scope && rule_has_scope[ridx])
                 this_bind_has_scope = 1;
         }
+        if (b.subject_kind == SKIMG2_SUBJECT_DEVICE || b.subject_kind == SKIMG2_SUBJECT_SUBNET)
+            aux_out->has_forward_subjects = 1;
         if (this_bind_has_scope) {
             if (aux_out->bind_has_scope) aux_out->bind_has_scope[i] = 1;
             if (b.subject_kind == SKIMG2_SUBJECT_ANY)
@@ -1429,6 +1432,9 @@ uint64_t product_skimg2_mapped_bytes(const product_skimg2_handle_t *h) {
 }
 uint32_t product_skimg2_rule_count(const product_skimg2_handle_t *h) {
     return h ? h->secs[SKIMG2_SEC_RULE].count : 0;
+}
+int product_skimg2_has_forward_subjects(const product_skimg2_handle_t *h) {
+    return h ? (int)h->aux.has_forward_subjects : 0;
 }
 uint32_t product_skimg2_bind_count(const product_skimg2_handle_t *h) {
     return h ? h->secs[SKIMG2_SEC_BIND].count : 0;
@@ -2613,9 +2619,6 @@ int product_skimg2_packet_may_touch_scope(const product_skimg2_handle_t *h,
                                           int uid_known, uint32_t uid,
                                           int net_ctx_known, uint32_t net_ctx,
                                           int ifindex_known, uint32_t ifindex) {
-    /* Current SKIMG2_SUPPORTED_SUBJECT_MASK only allows SUBJECT_ANY and SUBJECT_UID;
-     * net_ctx / ifindex bindings are rejected at image load time, and any future
-     * non-ANY/non-UID subject kind sets any_other_subject_has_scope to fail closed. */
     (void)net_ctx_known;
     (void)net_ctx;
     (void)ifindex_known;
@@ -2627,8 +2630,30 @@ int product_skimg2_packet_may_touch_scope(const product_skimg2_handle_t *h,
     if (h->aux.any_uid_bind_has_scope) {
         if (!uid_known) return 1;
         uint32_t bidx = 0;
-        if (find_bind_index(h, SKIMG2_SUBJECT_UID, (uint64_t)uid, &bidx) &&
+        if (find_bind_index(h, SKIMG2_SUBJECT_APP, (uint64_t)uid, &bidx) &&
             h->aux.bind_has_scope && h->aux.bind_has_scope[bidx])
+            return 1;
+    }
+    return 0;
+}
+
+int product_skimg2_subjects_may_touch_scope(const product_skimg2_handle_t *h,
+                                            const uint32_t *kinds,
+                                            const uint64_t *ids,
+                                            uint32_t count,
+                                            int local_uid_unknown) {
+    if (!h || h->secs[SKIMG2_SEC_SCOPE].count == 0) return 0;
+    if (h->aux.default_has_scope || h->aux.any_subject_has_scope)
+        return 1;
+    if (h->aux.any_uid_bind_has_scope && local_uid_unknown)
+        return 1;
+    if (h->aux.any_other_subject_has_scope && count == 0)
+        return 1;
+    if (!kinds || !ids || !h->aux.bind_has_scope)
+        return (h->aux.any_uid_bind_has_scope || h->aux.any_other_subject_has_scope) ? 1 : 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t bidx = 0;
+        if (find_bind_index(h, kinds[i], ids[i], &bidx) && h->aux.bind_has_scope[bidx])
             return 1;
     }
     return 0;

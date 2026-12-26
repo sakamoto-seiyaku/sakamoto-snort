@@ -96,6 +96,14 @@ sakamoto_product_control_server_t *sakamoto_product_control_start(
     sakamoto_product_bytes_t observation_store,
     void *owner, sakamoto_control_call_fn call);
 void sakamoto_product_control_shutdown(sakamoto_product_control_server_t *);
+/* Prepare a newly connected ProductCore session BEFORE packet capture starts:
+ * synchronizes canonical SKIMG002 + DNS config, seeds the initial installed
+ * application subject directory into the session, and publishes the initial
+ * VPP subject_map so the very first packet evaluates with full subject_id. */
+uint32_t sakamoto_product_control_server_prepare_session(
+    sakamoto_product_control_server_t *server,
+    sakamoto_product_core_handle_t *handle,
+    uint64_t generation);
 /* Attach an active ProductCore session to the control server's lock-protected
  * session slot so UDS management and live status enrichment run directly in Rust.
  * Atomically replaces any previous session after draining in-flight calls. */

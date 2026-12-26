@@ -179,7 +179,7 @@ impl ObservationStore {
                         || (a.segment == b.segment
                             && (a.start_packets != b.start_packets
                                 || a.start_bytes != b.start_bytes
-                                || RuleReference::from(a) != RuleReference::from(b)
+                                || !RuleReference::from(a).same_core(&RuleReference::from(b))
                                 || a.protocol_set != b.protocol_set
                                 || a.protocols_available != b.protocols_available))
                         || (a.segment > b.segment
@@ -265,9 +265,9 @@ impl ObservationStore {
                     flush_error = Some(error);
                 }
             }
-            // One record may touch every stable L7 label in both directions,
-            // plus its L4, application, rule and baseline rows.
-            if self.dirty.len() + 64 > MAX_DIRTY {
+            // One record may touch every active L7 label (up to 46) in both
+            // directions, plus its L4, application, rule and baseline rows.
+            if self.dirty.len() + 128 > MAX_DIRTY {
                 self.mark_gap();
                 self.save_error = Some("observation_dirty_capacity".into());
                 return Err("observation_dirty_capacity".into());
@@ -381,6 +381,8 @@ impl ObservationStore {
         let mut unattributed = Counts::default();
         let mut minutes = BTreeMap::<u64, Counts>::new();
         let mut activity_times = [0; 3];
+        let (record_subject, record_subject_id, _record_raw_uid) =
+            self.resolve_record_subject(record, None);
         for side in 0..2 {
             let a = &record.attribution[side];
             if a.valid && a.winner >> 16 != 0 && a.winner & 65535 != 0 && !a.name.is_empty() {
@@ -420,7 +422,17 @@ impl ObservationStore {
                 .entry(minute)
                 .or_insert_with(|| self.state.minutes.get(&minute).copied().unwrap_or_default())
                 .add(&contribution)?;
-            let app_key = format!("{minute:020}:{}:{}", a.uid, a.actual_action);
+            let (side_subject, side_subject_id, side_raw_uid) =
+                if a.uid == record.uid || record.subject_kind == SUBJECT_KIND_DEVICE || record.origin_device_direction == 2 {
+                    (
+                        record_subject.clone(),
+                        record_subject_id,
+                        (a.uid != u32::MAX && record.subject_kind != SUBJECT_KIND_DEVICE).then_some(a.uid),
+                    )
+                } else {
+                    self.resolve_record_subject(record, Some(a.uid))
+                };
+            let app_key = app_window_key(minute, &side_subject, side_subject_id, a.actual_action);
             let window = applications.entry(app_key.clone()).or_insert_with(|| {
                 self.state
                     .applications
@@ -429,40 +441,84 @@ impl ObservationStore {
                     .unwrap_or(ApplicationWindow {
                         minute,
                         uid: a.uid,
+                        subject: side_subject.clone(),
+                        subject_id: side_subject_id,
+                        raw_uid: side_raw_uid,
                         actual_action: a.actual_action,
                         counts: Counts::default(),
                     })
             });
             window.counts.add(&contribution)?;
             if let Some(key) = l4_key(record.protocol as u32) {
-                stage_protocol_window(&self.state.protocols, &mut protocols, minute, a,
-                    ProtocolLayer::L4, record.protocol as u32, key, &contribution)?;
+                stage_protocol_window(
+                    &self.state.protocols,
+                    &mut protocols,
+                    minute,
+                    a,
+                    &side_subject,
+                    side_subject_id,
+                    ProtocolLayer::L4,
+                    record.protocol as u32,
+                    key,
+                    &contribution,
+                )?;
             } else {
                 l4_unknown.add(&contribution)?;
             }
             if a.protocols_available {
                 if a.protocol_set == 0 {
-                    stage_protocol_window(&self.state.protocols, &mut protocols, minute, a,
-                        ProtocolLayer::L7None, 0, "", &contribution)?;
+                    stage_protocol_window(
+                        &self.state.protocols,
+                        &mut protocols,
+                        minute,
+                        a,
+                        &side_subject,
+                        side_subject_id,
+                        ProtocolLayer::L7None,
+                        0,
+                        "",
+                        &contribution,
+                    )?;
                 } else {
                     let mut remaining = a.protocol_set;
                     while remaining != 0 {
                         let bit = remaining.trailing_zeros();
                         let (id, key) = protocol_label(bit).ok_or("observation_invalid_protocol")?;
-                        stage_protocol_window(&self.state.protocols, &mut protocols, minute, a,
-                            ProtocolLayer::L7, id, key, &contribution)?;
+                        stage_protocol_window(
+                            &self.state.protocols,
+                            &mut protocols,
+                            minute,
+                            a,
+                            &side_subject,
+                            side_subject_id,
+                            ProtocolLayer::L7,
+                            id,
+                            key,
+                            &contribution,
+                        )?;
                         remaining &= remaining - 1;
                     }
                 }
             } else {
                 l7_unknown.add(&contribution)?;
-                stage_protocol_window(&self.state.protocols, &mut protocols, minute, a,
-                    ProtocolLayer::L7Unavailable, 0, "", &contribution)?;
+                stage_protocol_window(
+                    &self.state.protocols,
+                    &mut protocols,
+                    minute,
+                    a,
+                    &side_subject,
+                    side_subject_id,
+                    ProtocolLayer::L7Unavailable,
+                    0,
+                    "",
+                    &contribution,
+                )?;
             }
             if a.winner != 0 {
-                let rule_key = format!(
-                    "{minute:020}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-                    a.uid,
+                let rule_key = rule_window_key(
+                    minute,
+                    &side_subject,
+                    side_subject_id,
                     a.network,
                     a.policy_generation,
                     a.policy_revision,
@@ -470,7 +526,7 @@ impl ObservationStore {
                     a.winner,
                     a.mode,
                     a.declared_action,
-                    a.actual_action
+                    a.actual_action,
                 );
                 let window = rules.entry(rule_key.clone()).or_insert_with(|| {
                     self.state
@@ -479,17 +535,20 @@ impl ObservationStore {
                         .cloned()
                         .unwrap_or(RuleWindow {
                             minute,
-                            attribution: a.into(),
+                            attribution: RuleReference::with_subject(
+                                a,
+                                side_subject.clone(),
+                                side_subject_id,
+                            ),
                             counts: Counts::default(),
                         })
                 });
-                let mut incoming = RuleReference::from(a);
-                let mut existing = window.attribution.clone();
-                existing.name.clear();
-                incoming.name.clear();
-                if existing != incoming {
+                let incoming =
+                    RuleReference::with_subject(a, side_subject.clone(), side_subject_id);
+                if !window.attribution.same_core(&incoming) {
                     return Err("observation_rule_reference_conflict".into());
                 }
+                window.attribution.harmonize_uid(incoming.uid);
                 if !window.attribution.name.is_empty() && !a.name.is_empty()
                     && window.attribution.name != a.name {
                     return Err("observation_rule_reference_conflict".into());
@@ -634,6 +693,7 @@ impl ObservationStore {
         }
         let baseline = Baseline {
             record: stored_record,
+            subject: Some(record_subject),
             first_end_us: record.ended.then_some(received_us),
             first_end_clock: record.ended.then(|| self.receipt_now.clone()).flatten(),
         };

@@ -248,7 +248,10 @@ impl ControlBackend for MockBackend {
         let items = vec![
             AppCatalogItem {
                 uid: 10080,
-                subject: "uid:10080".into(),
+                subject: "android.app:com.example.browser".into(),
+                subject_id: sakamoto_control_ipc::subject::subject_id(
+                    "android.app:com.example.browser",
+                ),
                 package: Some("com.example.browser".into()),
                 label: "测试浏览器".into(),
                 kind: AppCatalogKind::App,
@@ -258,7 +261,10 @@ impl ControlBackend for MockBackend {
             },
             AppCatalogItem {
                 uid: 10123,
-                subject: "uid:10123".into(),
+                subject: "android.app:com.example.mail".into(),
+                subject_id: sakamoto_control_ipc::subject::subject_id(
+                    "android.app:com.example.mail",
+                ),
                 package: Some("com.example.mail".into()),
                 label: "示例邮件".into(),
                 kind: AppCatalogKind::App,
@@ -776,13 +782,13 @@ fn slice3_activity_pagination_quick_rule_and_settings_dns_json() {
 
     // JSON export & invalid import validation (error_index)
     app.press("导出 JSON")
-        .expect("export sakamoto-config-v1 JSON");
+        .expect("export sakamoto-config-v2 JSON");
     app.wait_for_within("text:/导出|saved_revision/", Duration::from_secs(5))
         .expect("JSON exported");
 
-    app.clear("text:/sakamoto-config-v1/").ok();
+    app.clear("text:/sakamoto-config-v2/").ok();
     app.type_text(
-        "在此查看导出的 JSON，或粘贴待导入的 sakamoto-config-v1 JSON",
+        "在此查看导出的 JSON，或粘贴待导入的 sakamoto-config-v2 JSON",
         r#"{"format":"sakamoto-config-v1","rules":[{"name":"bad","source":"test","definition":"not valid rule"}],"groups":[],"edges":[],"bindings":[],"lists":[]}"#,
     )
     .expect("type invalid JSON rule");

@@ -46,6 +46,7 @@ enum {
 enum {
     SKIMG2_SUBJECT_ANY = 0,
     SKIMG2_SUBJECT_UID = 1,
+    SKIMG2_SUBJECT_APP = 1,
     SKIMG2_SUBJECT_GROUP = 2,
     SKIMG2_SUBJECT_DEVICE = 3,
     SKIMG2_SUBJECT_SUBNET = 4
@@ -213,7 +214,8 @@ void product_skimg2_release(product_skimg2_handle_t *h);
 
 #define PRODUCT_SKIMG2_DEFAULT_MAX_BYTES (20ULL * 1024ULL * 1024ULL)
 #define PRODUCT_SKIMG2_SUPPORTED_SUBJECT_MASK \
-    ((1U << SKIMG2_SUBJECT_ANY) | (1U << SKIMG2_SUBJECT_UID))
+    ((1U << SKIMG2_SUBJECT_ANY) | (1U << SKIMG2_SUBJECT_APP) | \
+     (1U << SKIMG2_SUBJECT_DEVICE) | (1U << SKIMG2_SUBJECT_SUBNET))
 
 uint64_t product_skimg2_generation(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_revision(const product_skimg2_handle_t *h);
@@ -223,6 +225,7 @@ uint64_t product_skimg2_snapshot_hash(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_subject_kind_mask(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_mapped_bytes(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_rule_count(const product_skimg2_handle_t *h);
+int product_skimg2_has_forward_subjects(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_bind_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_domain_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_ip4_count(const product_skimg2_handle_t *h);
@@ -240,6 +243,12 @@ int product_skimg2_packet_may_touch_scope(const product_skimg2_handle_t *h,
                                           int uid_known, uint32_t uid,
                                           int net_ctx_known, uint32_t net_ctx,
                                           int ifindex_known, uint32_t ifindex);
+/* Generalized 64-bit subject-list fastpath gate (APP / DEVICE / SUBNET). */
+int product_skimg2_subjects_may_touch_scope(const product_skimg2_handle_t *h,
+                                            const uint32_t *kinds,
+                                            const uint64_t *ids,
+                                            uint32_t count,
+                                            int local_uid_unknown);
 
 /* Window-pinned epoch reclamation slot: at most 2 resident images (active +
  * at most 1 retired).

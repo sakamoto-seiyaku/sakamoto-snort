@@ -43,6 +43,25 @@ fn unavailable_activity_facts() -> serde_json::Value {
 }
 
 impl ProductCore {
+    /// Register known `subject_id -> subject` and `uid -> subject` entries on
+    /// the live observation consumer's SQLite store for human-readable attribution.
+    pub fn register_observation_subjects(
+        &self,
+        subjects: Vec<(u64, String)>,
+        uid_subjects: Vec<(u32, String)>,
+    ) {
+        if let Some(obs) = self.observation.as_ref() {
+            obs.register_subjects(subjects, uid_subjects);
+        } else {
+            if let Ok(mut pending) = self.pending_observation_subjects.lock() {
+                pending.extend(subjects);
+            }
+            if let Ok(mut pending) = self.pending_observation_uids.lock() {
+                pending.extend(uid_subjects);
+            }
+        }
+    }
+
     pub fn query_live_flows(&mut self, cursor: u32) -> Result<LiveFlowPage, ProductError> {
         let session = self.session.ok_or(ProductError::Native {
             code: ErrorCode::Disconnected,
@@ -201,13 +220,32 @@ impl ProductCore {
         if self.observation.is_none() {
             let owners = self.query().map_err(|error| format!("{error:?}"))?
                 .product_graph_worker_count;
-            self.observation = Some(crate::observation_service::ObservationService::start_for_owners_with_boot_count(
+            let pending_subjects = self
+                .pending_observation_subjects
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            let pending_uids = self
+                .pending_observation_uids
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            let obs = crate::observation_service::ObservationService::start_for_owners_with_boot_count_and_subjects(
                 &self.api_path,
                 self.generation,
                 path,
                 owners,
                 boot_count,
-            )?);
+                pending_subjects,
+                pending_uids,
+            )?;
+            if let Ok(mut guard) = self.pending_observation_subjects.lock() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = self.pending_observation_uids.lock() {
+                guard.clear();
+            }
+            self.observation = Some(obs);
         }
         Ok(())
     }
@@ -588,8 +626,8 @@ mod live_flow_query_tests {
     #[test]
     fn native_page_layout_and_published_facts_keep_their_identity() {
         assert_eq!(std::mem::size_of::<LiveFlowAttribution>(), 160);
-        assert_eq!(std::mem::size_of::<LiveFlowEntry>(), 1704);
-        assert_eq!(std::mem::size_of::<LiveFlowPage>(), 29032);
+        assert_eq!(std::mem::size_of::<LiveFlowEntry>(), 1720);
+        assert_eq!(std::mem::size_of::<LiveFlowPage>(), 29288);
         let mut page = LiveFlowPage { generation: 19, owner_count: 2,
             count: 1, scanned: 2, next_cursor: 2,
             ..LiveFlowPage::default() };
@@ -715,5 +753,26 @@ mod live_flow_query_tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r1_pending_observation_subjects_flush_on_start_and_digest_tracks_changes() {
+        let mut core = crate::ProductCore::disconnected_for_test(11);
+        let subj = "android.app:com.example.early";
+        let sid = sakamoto_control_ipc::subject::subject_id(subj);
+
+        // Registering before observation starts must buffer subjects/UIDs instead of dropping them!
+        core.register_observation_subjects(
+            vec![(sid, subj.to_string())],
+            vec![(10150, subj.to_string())],
+        );
+        assert_eq!(core.pending_observation_subjects.lock().unwrap().len(), 1);
+        assert_eq!(core.pending_observation_uids.lock().unwrap().len(), 1);
+
+        // Subject map digest tracks changes cleanly.
+        assert!(core.subject_map_digest_changed(0x1111));
+        core.last_subject_map_digest = Some(0x1111);
+        assert!(!core.subject_map_digest_changed(0x1111));
+        assert!(core.subject_map_digest_changed(0x2222));
     }
 }

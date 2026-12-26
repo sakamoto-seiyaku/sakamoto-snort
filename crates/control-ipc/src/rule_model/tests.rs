@@ -137,14 +137,18 @@ fn direct_rule_16_field_expressions_ipv6_mapped_and_u64_version() {
     bad_domain_rule.expression_hex = Some("11+a".into());
     assert_eq!(bad_domain_rule.domain_list_index(), None);
 
+    // Forward direction (2) and Reject action (3) are valid in V3 / ADR-0014.
+    assert!(DirectRuleFields::parse("0 0 1 0 0 0 0 6 2 2 * * 0 65535 0 65535").is_ok());
+    assert!(DirectRuleFields::parse("0 0 1 0 0 0 0 6 0 3 * * 0 65535 0 65535").is_ok());
+
     // Invalid field counts, mismatched CIDR families, invalid protocol/direction/action/ports
     for bad in [
         "0 0 1",
         "0 0 1 0 0 0 0 6 0 2 127.0.0.1/32 ::1/128 0 65535 0 65535",
         "0 0 1 0 0 0 0 6 0 2 * 127.0.0.1/32 0 65535 0 65535",
         "0 0 1 0 0 0 0 256 0 2 * * 0 65535 0 65535",
-        "0 0 1 0 0 0 0 6 2 2 * * 0 65535 0 65535",
-        "0 0 1 0 0 0 0 6 0 3 * * 0 65535 0 65535",
+        "0 0 1 0 0 0 0 6 4 2 * * 0 65535 0 65535",
+        "0 0 1 0 0 0 0 6 0 4 * * 0 65535 0 65535",
         "0 0 1 0 0 0 0 6 0 2 * * 100 50 0 65535",
         "0 0 1 0 0 0 0 6 0 2 * * 0 65535 0 65536",
     ] {
@@ -491,14 +495,16 @@ fn typed_ipc_replies_preserve_u64_revisions_and_classify_conflict_save_compile()
             port: 5353,
         }),
         dns_spec: None,
+        dns_assoc_enforcement_enabled: false,
         dns_spec_applied: false,
         dns_spec_digest: None,
+        forward_protection_enabled: false,
         active_dns: Some(DnsEndpointState {
             enabled: false,
             address: None,
             port: 0,
         }),
-        configuration: Some(RuleDocument::empty()),
+        configuration: Some(RuleDocumentV2::empty()),
         export_error: None,
     });
     let encoded = serde_json::to_string(&reply).unwrap();
@@ -646,8 +652,10 @@ fn typed_ipc_replies_preserve_u64_revisions_and_classify_conflict_save_compile()
             port: 443,
         }),
         dns_spec: Some(wire_spec.clone()),
+        dns_assoc_enforcement_enabled: false,
         dns_spec_applied: true,
         dns_spec_digest: Some("0123456789abcdef".into()),
+        forward_protection_enabled: false,
         configuration: None,
         export_error: None,
     });
@@ -670,8 +678,10 @@ fn typed_ipc_replies_preserve_u64_revisions_and_classify_conflict_save_compile()
         dns: None,
         active_dns: None,
         dns_spec: None,
+        dns_assoc_enforcement_enabled: false,
         dns_spec_applied: false,
         dns_spec_digest: None,
+        forward_protection_enabled: false,
         configuration: None,
         export_error: None,
     });

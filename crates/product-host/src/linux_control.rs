@@ -367,6 +367,29 @@ impl LinuxBackend {
                     self.policy
                         .sync_to_live(&mut core)
                         .map_err(|error| ControlError::new("policy_sync_failed", error))?;
+                    let catalog_items = self.app_catalog.all_items();
+                    let policy_known = self.policy.known_subject_map();
+                    let prioritized: std::collections::HashSet<u64> =
+                        policy_known.keys().copied().collect();
+                    if let Err(err) = core.publish_subject_map_from_catalog_with_priority(
+                        &catalog_items,
+                        &prioritized,
+                    ) {
+                        eprintln!(
+                            "linux control: initial subject_map publish failed: {err:?}"
+                        );
+                    }
+                    let mut known_subjects: Vec<(u64, String)> =
+                        policy_known.into_iter().collect();
+                    let mut known_uids = Vec::new();
+                    for item in &catalog_items {
+                        if item.subject_id != 0 && !item.subject.is_empty() {
+                            known_subjects.push((item.subject_id, item.subject.clone()));
+                        }
+                        if !item.subject.is_empty() {
+                            known_uids.push((item.uid, item.subject.clone()));
+                        }
+                    }
                     let mut ct_fastpath = fs::read_to_string(&self.ct_fastpath_state_path)
                         .ok()
                         .map(|text| CtFastpathCoordinator::from_state_text(&text));
@@ -390,6 +413,9 @@ impl LinuxBackend {
                     let live_status = core
                         .query()
                         .map_err(|error| ControlError::new("vpp_status_failed", format!("{error:?}")))?;
+                    // Seed the observation subject directory BEFORE opening the
+                    // consumer thread so early flows resolve synchronously.
+                    core.register_observation_subjects(known_subjects, known_uids);
                     // A control-only Host VPP instance has no adapter graph
                     // and deliberately does not publish an observation socket.
                     if live_status.product_graph_enabled != 0 {
@@ -559,6 +585,33 @@ impl ControlBackend for LinuxBackend {
     fn management(&mut self, request: ControlRequest) -> ControlResult {
         if let ControlRequest::AppsCatalog(params) = request {
             let reply = self.app_catalog(&params)?;
+            let all_items = self.app_catalog.all_items();
+            let prioritized: std::collections::HashSet<u64> =
+                self.policy.known_subject_map().into_keys().collect();
+            let (entries, subjects, uid_subjects, digest) =
+                sakamoto_product_core_lib::vapi::build_subject_map_entries(&all_items, &prioritized);
+            if let Some(core) = self.core.as_mut() {
+                core.register_observation_subjects(subjects, uid_subjects);
+                if core.subject_map_digest_changed(digest) {
+                    let res = if let Some(coord) = self.ct_fastpath.as_mut() {
+                        let hooks_bin = self.nfqueue_hooks_bin.clone();
+                        let state_path = self.ct_fastpath_state_path.clone();
+                        let pending_hooks = &mut self.pending_hooks;
+                        let mut apply_epoch = |epoch: u32| {
+                            hooks_set_epoch(&hooks_bin, &state_path, epoch, pending_hooks)
+                        };
+                        coord.with_policy_swap(core, &mut apply_epoch, |vpp| {
+                            vpp.publish_subject_map_entries(&entries, digest)
+                        })
+                    } else {
+                        core.publish_subject_map_entries(&entries, digest)
+                    };
+                    self.state.ct_fastpath = self.ct_fastpath.as_ref().map(|c| c.status());
+                    if let Err(err) = res {
+                        eprintln!("linux control: AppsCatalog subject_map publish failed: {err:?}");
+                    }
+                }
+            }
             return serde_json::to_value(reply)
                 .map_err(|error| ControlError::new("internal_error", error.to_string()));
         }
@@ -566,6 +619,10 @@ impl ControlBackend for LinuxBackend {
             return dispatch_management(request, self.core.as_mut(), &mut self.policy, &self.store);
         }
         let observation = matches!(request, ControlRequest::Observations(_));
+        let policy_mutating = matches!(
+            request,
+            ControlRequest::RulesImport { .. } | ControlRequest::RulesSetNetworkGate { .. }
+        );
         let hooks_bin = self.nfqueue_hooks_bin.clone();
         let state_path = self.ct_fastpath_state_path.clone();
         let pending_hooks = &mut self.pending_hooks;
@@ -583,6 +640,35 @@ impl ControlBackend for LinuxBackend {
                 )
             }),
         );
+        if policy_mutating && result.is_ok() {
+            if let Some(core) = self.core.as_mut() {
+                let policy_known = self.policy.known_subject_map();
+                let prioritized: std::collections::HashSet<u64> =
+                    policy_known.keys().copied().collect();
+                let all_items = self.app_catalog.all_items();
+                let (entries, mut subjects, uid_subjects, digest) =
+                    sakamoto_product_core_lib::vapi::build_subject_map_entries(
+                        &all_items,
+                        &prioritized,
+                    );
+                subjects.extend(policy_known);
+                core.register_observation_subjects(subjects, uid_subjects);
+                if core.subject_map_digest_changed(digest) {
+                    let res = if let Some(coord) = self.ct_fastpath.as_mut() {
+                        coord.with_policy_swap(core, &mut apply_epoch, |vpp| {
+                            vpp.publish_subject_map_entries(&entries, digest)
+                        })
+                    } else {
+                        core.publish_subject_map_entries(&entries, digest)
+                    };
+                    if let Err(err) = res {
+                        eprintln!(
+                            "linux control: policy-mutation subject_map republish failed: {err:?}"
+                        );
+                    }
+                }
+            }
+        }
         self.state.ct_fastpath = self.ct_fastpath.as_ref().map(|c| c.status());
         let probe = match &result {
             Ok(value) if observation => value["vpp"].get("error").is_some()

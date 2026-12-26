@@ -41,6 +41,80 @@ pub fn historical_protocol_label(id: u32) -> Option<&'static str> {
     }
 }
 
+pub const SUBJECT_ID_UNRESOLVED: u64 = 0;
+pub const SUBJECT_KIND_ANY: u8 = 0;
+pub const SUBJECT_KIND_APP: u8 = 1;
+pub const SUBJECT_KIND_GROUP: u8 = 2;
+pub const SUBJECT_KIND_DEVICE: u8 = 3;
+pub const SUBJECT_KIND_SUBNET: u8 = 4;
+
+const FNV1A64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Cross-language deterministic 64-bit FNV-1a `subject_id` (`0` folded to `1`).
+pub fn fnv1a64_subject_id(canonical: &str) -> u64 {
+    if canonical.is_empty() {
+        return SUBJECT_ID_UNRESOLVED;
+    }
+    let mut hash = FNV1A64_OFFSET_BASIS;
+    for &b in canonical.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A64_PRIME);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+/// Platform fallback subject string for a raw numeric UID (`u32::MAX` -> `"unknown"`).
+pub fn default_uid_subject(uid: u32) -> String {
+    if uid == u32::MAX {
+        return "unknown".to_string();
+    }
+    if cfg!(target_os = "android") {
+        format!("android.uid:{uid}")
+    } else {
+        format!("linux.uid:{uid}")
+    }
+}
+
+/// Decode a 46-bit SVI protocol + handshake feature bitmap into
+/// `(l7_protocols, ech_seen, quic_v2_seen, grpc_seen)`.
+pub fn decode_protocol_bitmap_labels(bitmap: u64) -> (Vec<String>, bool, bool, bool) {
+    let mut l7_protocols = Vec::new();
+    let ech_seen = (bitmap & (1u64 << protocol_catalog::APPLICATION_PROTOCOL_BIT_ECH_SEEN)) != 0;
+    let quic_v2_seen =
+        (bitmap & (1u64 << protocol_catalog::APPLICATION_PROTOCOL_BIT_QUIC_V2_SEEN)) != 0;
+    let grpc_seen = (bitmap & (1u64 << protocol_catalog::APPLICATION_PROTOCOL_BIT_GRPC_SEEN)) != 0;
+    let mut rem = bitmap
+        & !((1u64 << protocol_catalog::APPLICATION_PROTOCOL_BIT_ECH_SEEN)
+            | (1u64 << protocol_catalog::APPLICATION_PROTOCOL_BIT_QUIC_V2_SEEN)
+            | (1u64 << protocol_catalog::APPLICATION_PROTOCOL_BIT_GRPC_SEEN));
+    while rem != 0 {
+        let bit = rem.trailing_zeros();
+        if let Some((_, key)) = protocol_label(bit) {
+            l7_protocols.push(key.to_string());
+        }
+        rem &= rem - 1;
+    }
+    (l7_protocols, ech_seen, quic_v2_seen, grpc_seen)
+}
+
+/// Human-readable label for a `product_scope_drop_reason_t` code.
+pub fn scope_drop_reason_label(code: u8) -> Option<&'static str> {
+    match code {
+        0 => None,
+        1 => Some("rate_limited"),
+        2 => Some("quota_exceeded"),
+        3 => Some("max_conns"),
+        4 => Some("retired"),
+        5 => Some("invalid"),
+        _ => Some("scope_limit"),
+    }
+}
+
 pub fn protocol_mask() -> u64 {
     let count = protocol_catalog::APPLICATION_PROTOCOL_CATALOG
         .iter()
@@ -164,6 +238,9 @@ pub struct LiveFlowEntry {
     pub attribution: [LiveFlowAttribution; 2],
     pub target_names: NativeFlowNames,
     pub recognition: NativeRecognition,
+    pub subject_id: u64,
+    pub subject_kind: u8,
+    pub subject_reserved: [u8; 7],
 }
 
 #[repr(C)]
@@ -188,7 +265,8 @@ pub struct LiveFlowAttribution {
     pub protocol_set: u64,
     pub protocols_available: u8,
     pub scope_drop_reason: u8,
-    pub protocol_padding: [u8; 6],
+    pub subject_kind: u8,
+    pub protocol_padding: [u8; 5],
 }
 
 impl Default for LiveFlowAttribution {
@@ -197,7 +275,7 @@ impl Default for LiveFlowAttribution {
         policy_generation:0,policy_revision:0,policy_hash:0,winner:0,
         uid:0,network:0,declared_action:0,actual_action:0,mode:0,valid:0,
         name:[0;64],scope_id:0,protocol_set:0,protocols_available:0,
-        scope_drop_reason:0,protocol_padding:[0;6],
+        scope_drop_reason:0,subject_kind:0,protocol_padding:[0;5],
     }}
 }
 
@@ -227,6 +305,7 @@ impl LiveFlowAttribution {
             "protocol_labels":published_labels(self.protocol_set),
             "scope_id":self.scope_id,
             "scope_drop_reason":self.scope_drop_reason,
+            "subject_kind":self.subject_kind,
         })
     }
 }
@@ -277,6 +356,7 @@ impl LiveFlowEntry {
             "origin_is_a":self.origin_is_a != 0,"family":self.family,
             "protocol":self.protocol,"kind":self.kind,"query_class":self.query_class,
             "uid":self.uid,"network":self.network,
+            "subject_id":self.subject_id.to_string(),"subject_kind":self.subject_kind,
             "first_seen_monotonic_us":self.first_seen,
             "last_seen_monotonic_us":self.last_seen,
             "packets":self.packets,"bytes":self.bytes,
@@ -341,6 +421,8 @@ pub struct Attribution {
     pub scope_id: u32,
     #[serde(default)]
     pub scope_drop_reason: u8,
+    #[serde(default)]
+    pub subject_kind: u8,
 }
 
 /// A retained latest fact, not a complete request history or delivery assertion.
@@ -456,11 +538,13 @@ fn decode_attribution(data: &[u8], offset: usize) -> Option<Attribution> {
     let end = name.iter().position(|b| *b == 0)?;
     let scope_id = u32_at(offset + 140);
     let scope_drop_reason = data[offset + 153];
+    let subject_kind = data[offset + 154];
     if name[end..].iter().any(|b| *b != 0)
         || scope_drop_reason > 5
         || (scope_drop_reason == 0 && scope_id != 0)
         || data[offset + 152] > 1
-        || data[offset + 154..offset + 160] != [0; 6]
+        || subject_kind > 4
+        || data[offset + 155..offset + 160] != [0; 5]
         || data[offset + 75] > 1 { return None; }
     Some(Attribution {
         segment: u64_at(offset), start_packets: u64_at(offset + 8),
@@ -472,7 +556,7 @@ fn decode_attribution(data: &[u8], offset: usize) -> Option<Attribution> {
         mode: data[offset + 74], valid: data[offset + 75] != 0,
         name: std::str::from_utf8(&name[..end]).ok()?.into(),
         protocol_set: u64_at(offset + 144), protocols_available: data[offset + 152] != 0,
-        scope_id, scope_drop_reason,
+        scope_id, scope_drop_reason, subject_kind,
     })
 }
 impl TargetNames {
@@ -535,6 +619,10 @@ pub struct FlowRecord {
     pub target_names: Option<TargetNames>,
     #[serde(default)]
     pub recognition: Option<Recognition>,
+    #[serde(default)]
+    pub subject_id: u64,
+    #[serde(default)]
+    pub subject_kind: u8,
 }
 
 impl FlowRecord {
@@ -560,15 +648,36 @@ impl FlowRecord {
             6 => 32,
             _ => return None,
         };
-        if length != (match data[2] { 13 => 1688, 12 => 1512, _ => 448 + address_bytes })
+        let version = data[2];
+        let expected_length = match version {
+            14 => 1704,
+            13 => 1688,
+            12 => 1512,
+            15 => 448 + address_bytes + 8,
+            _ => 448 + address_bytes,
+        };
+        let header_subject_kind = data[118];
+        if length != expected_length
             || data.len() < length
-            || !matches!(data[2], 5 | 6 | 7 | 8 | 12 | 13)
+            || !matches!(version, 5 | 6 | 7 | 8 | 12 | 13 | 14 | 15)
             || data[3] & !(15 | 32) != 0
             || data[6..8] != [0, 0]
-            || data[118..120] != [0, 0]
+            || data[119] != 0
+            || (matches!(version, 14 | 15) && header_subject_kind > 4)
+            || (!matches!(version, 14 | 15) && header_subject_kind != 0)
         {
             return None;
         }
+        let (subject_id, subject_kind) = match version {
+            14 => {
+                if data[1696] > 4 || data[1697..1704] != [0; 7] {
+                    return None;
+                }
+                (u64_at(1688), data[1696])
+            }
+            15 => (u64_at(448 + address_bytes), header_subject_kind),
+            _ => (0, 0),
+        };
         let record = Self {
             blocked: data[3] & 8 != 0,
             ct_fastpath: data[3] & 32 != 0,
@@ -597,8 +706,10 @@ impl FlowRecord {
             policy_revision: u64_at(88),
             winner: u64_at(96),
             attribution: [decode_attribution(data, 128)?, decode_attribution(data, 288)?],
-            target_names: if matches!(data[2], 12 | 13) { Some(TargetNames::decode(&data[480..1512])?) } else { None },
-            recognition: if data[2] == 13 { Some(Recognition::decode(&data[1512..1688])?) } else { None },
+            target_names: if matches!(version, 12 | 13 | 14) { Some(TargetNames::decode(&data[480..1512])?) } else { None },
+            recognition: if matches!(version, 13 | 14) { Some(Recognition::decode(&data[1512..1688])?) } else { None },
+            subject_id,
+            subject_kind,
         };
         (record.kind_attribution_valid()
             && record.attribution.iter().all(|a| {

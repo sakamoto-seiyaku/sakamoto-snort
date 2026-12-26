@@ -1041,11 +1041,15 @@ def check_native_sys_rules_parity(
     effective_c_layouts = c_struct_layouts
     if effective_c_layouts is None and C_DNS_CONFIG_HEADER.is_file() and C_PRODUCT_ABI_HEADER.is_file():
         try:
+            c_abi_header_text = read_regular_text(C_PRODUCT_ABI_HEADER)
             skimg2_res_c = _extract_c_typedef_struct(
-                read_regular_text(C_PRODUCT_ABI_HEADER), "sakamoto_product_skimg2_publish_result_t"
+                c_abi_header_text, "sakamoto_product_skimg2_publish_result_t"
+            )
+            subject_map_c = _extract_c_typedef_struct(
+                c_abi_header_text, "sakamoto_product_subject_map_entry_t"
             )
             effective_c_layouts = parse_c_struct_layouts(
-                read_regular_text(C_DNS_CONFIG_HEADER) + "\n" + skimg2_res_c, c_dns_macros
+                read_regular_text(C_DNS_CONFIG_HEADER) + "\n" + skimg2_res_c + "\n" + subject_map_c, c_dns_macros
             )
         except ValueError as exc:
             violations.append(f"invalid C ABI struct layout: {exc}")
@@ -1236,6 +1240,7 @@ ABI_STRUCT_PAIRS: tuple[tuple[str, str], ...] = (
     ("sakamoto_product_dns_config_request_t", "DnsConfigRequest"),
     ("sakamoto_product_dns_config_status_t", "DnsConfigStatus"),
     ("sakamoto_product_skimg2_publish_result_t", "Skimg2PublishResult"),
+    ("sakamoto_product_subject_map_entry_t", "SubjectMapEntry"),
 )
 _ABI_C_FIELD_ALIASES: dict[tuple[str, str], str] = {
     ("sakamoto_product_dns_exception_t", "match"): "match_kind",
@@ -1276,6 +1281,12 @@ ABI_STRUCT_ARRAY_FIELDS: dict[tuple[str, str, str], tuple[str, str, str, str | i
     ),
     ("sakamoto_product_dns_config_t", "DnsConfig", "exceptions"): (
         "sakamoto_product_dns_exception_t", "DnsException", "DNS_MAX_EXCEPTIONS", "DNS_MAX_EXCEPTIONS"
+    ),
+    ("sakamoto_product_subject_map_entry_t", "SubjectMapEntry", "reserved"): (
+        "uint8_t", "u8", "3", 3
+    ),
+    ("sakamoto_product_subject_map_entry_t", "SubjectMapEntry", "subject_ids"): (
+        "uint64_t", "u64", "SUBJECT_MAP_MAX_IDS_PER_UID", 6
     ),
 }
 
@@ -1657,8 +1668,12 @@ class CapacityParityGuardTest(unittest.TestCase):
                 f"mismatch for {c_name} ({c_dns_macros[c_name]}) vs {rust_name} ({rust_consts[rust_name]})",
             )
 
-        c_combined_text = c_dns_text + "\n" + _extract_c_typedef_struct(
-            c_abi_text, "sakamoto_product_skimg2_publish_result_t"
+        c_combined_text = (
+            c_dns_text
+            + "\n"
+            + _extract_c_typedef_struct(c_abi_text, "sakamoto_product_skimg2_publish_result_t")
+            + "\n"
+            + _extract_c_typedef_struct(c_abi_text, "sakamoto_product_subject_map_entry_t")
         )
         expected_c_fields = {(c_st, fld) for (c_st, _r_st, fld) in ABI_STRUCT_ARRAY_FIELDS}
         c_arrays = parse_c_struct_arrays(
@@ -1684,8 +1699,12 @@ class CapacityParityGuardTest(unittest.TestCase):
         c_dns_text = read_regular_text(C_DNS_CONFIG_HEADER)
         c_abi_text = read_regular_text(C_PRODUCT_ABI_HEADER)
         c_dns_macros = parse_c_macros(c_dns_text)
-        c_combined_text = c_dns_text + "\n" + _extract_c_typedef_struct(
-            c_abi_text, "sakamoto_product_skimg2_publish_result_t"
+        c_combined_text = (
+            c_dns_text
+            + "\n"
+            + _extract_c_typedef_struct(c_abi_text, "sakamoto_product_skimg2_publish_result_t")
+            + "\n"
+            + _extract_c_typedef_struct(c_abi_text, "sakamoto_product_subject_map_entry_t")
         )
         expected_c_fields = {(c_st, fld) for (c_st, _r_st, fld) in ABI_STRUCT_ARRAY_FIELDS}
         c_layouts = parse_c_struct_layouts(c_combined_text, c_dns_macros)
@@ -2040,8 +2059,12 @@ class CapacityParityGuardTest(unittest.TestCase):
         # and assert every C packing/alignment modifier spelling fails specifically with unsupported modifier error.
         c_dns_text = read_regular_text(C_DNS_CONFIG_HEADER)
         c_abi_text = read_regular_text(C_PRODUCT_ABI_HEADER)
-        c_combined_text = c_dns_text + "\n" + _extract_c_typedef_struct(
-            c_abi_text, "sakamoto_product_skimg2_publish_result_t"
+        c_combined_text = (
+            c_dns_text
+            + "\n"
+            + _extract_c_typedef_struct(c_abi_text, "sakamoto_product_skimg2_publish_result_t")
+            + "\n"
+            + _extract_c_typedef_struct(c_abi_text, "sakamoto_product_subject_map_entry_t")
         )
         c_dns_macros = parse_c_macros(c_dns_text)
         baseline_layouts = parse_c_struct_layouts(c_combined_text, c_dns_macros)

@@ -105,6 +105,27 @@ sakamoto_product_session_ct_fastpath_config (
   return code;
 }
 
+uint32_t
+sakamoto_product_session_publish_subject_map (
+  sakamoto_product_session_t *session, uint64_t expected_generation,
+  uint64_t revision, uint8_t platform,
+  const sakamoto_product_subject_map_entry_t *entries, uint32_t count,
+  uint64_t *out_active_revision, uint32_t *out_entry_count)
+{
+  (void) revision; (void) platform; (void) entries; (void) count;
+  if (out_active_revision) *out_active_revision = 0U;
+  if (out_entry_count) *out_entry_count = 0U;
+  if (!session || (count > 0 && !entries))
+    return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  if (pthread_mutex_lock (&session->mutex) != 0)
+    return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  uint32_t code = session->connected
+    && (expected_generation == 0 || expected_generation == session->generation)
+    ? SAKAMOTO_PRODUCT_API_UNAVAILABLE : SAKAMOTO_PRODUCT_STALE_HANDLE;
+  (void) pthread_mutex_unlock (&session->mutex);
+  return code;
+}
+
 _Static_assert (offsetof (sakamoto_product_status_t, generation) == 16U,
                 "product status generation offset is part of the ABI");
 _Static_assert (offsetof (sakamoto_product_status_t, artifact_id) == 52U,

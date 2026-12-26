@@ -6,7 +6,8 @@ use crate::UiContext;
 use nsh_core::prelude::blocking;
 use sakamoto_control_ipc::{
     ActivityPageParams, ActivityPageResponse, AppsCatalogParams, AppsCatalogReply,
-    ControlRuntimeStatus, DnsConfigSpec, NetworkContext, RuleDocument, RuntimeProfile,
+    ControlRuntimeStatus, DnsConfigSpec, NetworkContext, RuleDocument, RuleDocumentV2,
+    RuntimeProfile, TargetPlatform,
 };
 
 impl UiContext {
@@ -63,10 +64,24 @@ impl UiContext {
         snapshot_from_document_reply(reply)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn import_rules(
         &self,
         expected_saved_revision: u64,
         document: RuleDocument,
+    ) -> Result<RulesSnapshot, IpcError> {
+        let client = self.client.clone();
+        let reply = blocking(move || client.rules_import_reply(expected_saved_revision, &document))
+            .await
+            .map_err(join_err)?
+            .map_err(IpcError::from)?;
+        snapshot_from_document_reply(reply)
+    }
+
+    pub(crate) async fn import_rules_v2(
+        &self,
+        expected_saved_revision: u64,
+        document: RuleDocumentV2,
     ) -> Result<RulesSnapshot, IpcError> {
         let client = self.client.clone();
         let reply = blocking(move || client.rules_import_reply(expected_saved_revision, &document))
@@ -96,10 +111,11 @@ impl UiContext {
         blocked: bool,
     ) -> Result<RuleMutationOutcome, IpcError> {
         let client = self.client.clone();
+        let subject = TargetPlatform::current().uid_subject(uid);
         let reply = blocking(move || {
             client.rules_set_network_gate_reply(
                 expected_saved_revision,
-                uid,
+                subject,
                 network_context,
                 blocked,
             )

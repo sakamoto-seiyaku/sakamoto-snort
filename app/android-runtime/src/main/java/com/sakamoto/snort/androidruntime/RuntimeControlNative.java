@@ -162,6 +162,7 @@ public final class RuntimeControlNative {
 
     private static native long nativeControlStart(String path, String observationStore,
             ControlDispatcher dispatcher);
+    private static native int nativeControlPrepareSession(long server, long handle, long generation);
     private static native int nativeControlAttachSession(long server, long handle, long generation,
             String observationStore);
     private static native void nativeControlDetachSession(long server);
@@ -201,6 +202,11 @@ public final class RuntimeControlNative {
     }
 
     public static final class Session implements AutoCloseable {
+        synchronized int prepareForCapture(long server) {
+            if (!LOADED || server == 0L || nativeHandle == 0L) return -1;
+            return nativeControlPrepareSession(server, nativeHandle, generation);
+        }
+
         synchronized int attachToControlServer(long server, String observationStore) {
             if (!LOADED || server == 0L || nativeHandle == 0L) return -1;
             return nativeControlAttachSession(server, nativeHandle, generation, observationStore);

@@ -81,6 +81,7 @@ publisher = "".join(function(GRAPH, name, result) for name, result in (
 projection = (
     function(GRAPH, "product_skimg2_access_to_policy_action", "static inline u8")
     + "".join(function(GRAPH, name, result) for name, result in (
+        ("product_packet_graph_resolve_lease_subjects", "static inline void"),
         ("product_packet_graph_sub_skimg2_shadows", "static inline void"),
         ("product_packet_graph_skimg2_evaluate_raw", "static product_l4_policy_status_t"),
         ("product_packet_graph_skimg2_evaluate", "static product_l4_policy_status_t"),
@@ -178,6 +179,7 @@ prefix = r'''
 #include <sys/un.h>
 #include "vpp/product_packet_graph.h"
 #include "vpp/product_skimg2.h"
+#include "vpp/product_subject_map.h"
 #include "core/graph/product_packet_projection.h"
 #include "core/graph/product_flow_identity.h"
 #include "core/graph/product_proxy_select.h"
@@ -754,6 +756,9 @@ static const char *product_packet_graph_flow_failure(product_packet_lease_t *lea
   (void)lease;(void)worker;(void)status;assert(0);return "runtime_drop";
 }
 static u8 last_obs_declared, last_obs_actual;
+static u32 obs_blocked_calls;
+static u64 last_blocked_subject_id;
+static u8 last_blocked_subject_kind;
 void product_observation_observed(vlib_main_t *vm,const product_flow_entry_t *entry,u32 slot,
   const product_observation_attribution_t *context) {
   (void)vm;
@@ -768,8 +773,16 @@ void product_observation_observed(vlib_main_t *vm,const product_flow_entry_t *en
 void product_observation_blocked(vlib_main_t *vm,const product_owner_assignment_t *assignment,u32 uid,
   u32 network,u8 direction,u32 bytes,const product_observation_attribution_t *context) {
   (void)vm; (void)assignment; (void)uid; (void)network; (void)direction; (void)bytes; assert(context->valid);
+  ++obs_blocked_calls;
   last_obs_declared = context->declared_action;
   last_obs_actual = context->actual_action;
+}
+void product_observation_blocked_subject(vlib_main_t *vm,const product_owner_assignment_t *assignment,u32 uid,
+  u64 subject_id,u8 subject_kind,u32 network,u8 direction,u32 bytes,
+  const product_observation_attribution_t *context) {
+  last_blocked_subject_id = subject_id;
+  last_blocked_subject_kind = subject_kind;
+  product_observation_blocked(vm, assignment, uid, network, direction, bytes, context);
 }
 static u32 *vlib_frame_vector_args(vlib_frame_t *f) { return f->vectors; }
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm,u32 index) { (void)vm; return &buffers[index]; }
@@ -942,8 +955,8 @@ static product_skimg2_handle_t *pb_build_rule_img(
 
   if (has_rules) {
     skimg2_bind_t bind = {
-      uid == UINT32_MAX ? SKIMG2_SUBJECT_ANY : SKIMG2_SUBJECT_UID,
-      0, uid == UINT32_MAX ? 0 : uid, 0, 1
+      uid == UINT32_MAX ? SKIMG2_SUBJECT_ANY : SKIMG2_SUBJECT_APP,
+      0, uid == UINT32_MAX ? 0 : sakamoto_subject_id_uid(SAKAMOTO_SUBJECT_PLATFORM_DEFAULT, uid), 0, 1
     };
     memcpy(b + off_bind, &bind, sizeof(bind));
     uint32_t rref = 0;
@@ -3572,6 +3585,48 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
 #endif
   }
   puts("PASS Case 19: SKIMG2 POST rule runs both PRE and POST");
+  /* Case 20: POST-deferred FORWARD flow-less DROP must still emit blocked observation with device subject. */
+  {
+    reset_graph();
+    product_packet_graph_main_t *g20 = &product_packet_graph_main;
+    g20->generation = 7;
+    flow_interface_mode = 0; /* flow-less: observation.entry == NULL */
+    obs_active_flag = 1;
+    product_packet_lease_t l20 = scoped_lease(443, 200, 17, PRODUCT_PACKET_DIRECTION_FORWARD);
+    l20.platform.uid = UINT32_MAX;
+    l20.assignment.source_is_a = 1;
+    l20.facts.ip_family = 4;
+    l20.facts.source_address[12] = 192;
+    l20.facts.source_address[13] = 168;
+    l20.facts.source_address[14] = 1;
+    l20.facts.source_address[15] = 42;
+    (void)l20;
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+    product_policy_snapshot_t snap20;
+    product_policy_snapshot_acquire_dns_only(g20, &snap20);
+    vlib_main_t owner_vm20 = {.thread_index = 1};
+    product_packet_graph_policy_evaluation_t ev20;
+    product_skimg2_handle_t *sk20 = build_pre_kind_img(407, 2);
+    assert(sk20 != NULL);
+    product_skimg2_slot_init(&g20->skimg2_slot, 1);
+    assert(product_skimg2_slot_publish(&g20->skimg2_slot, sk20) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p20 = product_skimg2_window_pin(&g20->skimg2_slot, 0);
+    assert(p20 != NULL);
+    u32 blocked_before = obs_blocked_calls;
+    last_blocked_subject_id = 0;
+    last_blocked_subject_kind = 0;
+    assert(product_packet_graph_policy_on_owner(&owner_vm20, 0, &l20, &ev20, 0, p20, &snap20)
+           == PRODUCT_PACKET_OK);
+    assert(ev20.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+    assert(obs_blocked_calls == blocked_before + 1U);
+    assert(last_blocked_subject_kind == SKIMG2_SUBJECT_DEVICE);
+    assert(last_blocked_subject_id == sakamoto_subject_id_str("device.ip:192.168.1.42"));
+    product_skimg2_window_unpin(&g20->skimg2_slot, 0);
+    product_policy_snapshot_release(g20, &snap20);
+    product_skimg2_slot_destroy(&g20->skimg2_slot);
+#endif
+  }
+  puts("PASS Case 20: POST-deferred FORWARD flow-less DROP emits device-subject blocked observation");
 }
 
 int main(void) {

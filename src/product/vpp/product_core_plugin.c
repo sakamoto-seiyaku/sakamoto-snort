@@ -24,6 +24,7 @@
 
 #include "product_core.api_enum.h"
 #include "product_skimg2.h"
+#include "product_subject_map.h"
 #include "product_core.api_types.h"
 #include "sakamoto_product_abi.h"
 #include "sakamoto_product_dns_config.h"
@@ -766,6 +767,9 @@ vl_api_product_core_flow_query_t_handler (vl_api_product_core_flow_query_t *mp)
             memcpy (out->addresses, in->addresses, sizeof out->addresses);
             memcpy (&out->target_names, &in->target_names, sizeof out->target_names);
             memcpy (&out->recognition, &in->recognition, sizeof out->recognition);
+            out->subject_id = clib_host_to_net_u64 (in->subject_id);
+            out->subject_kind = in->subject_kind;
+            memset (out->subject_reserved, 0, sizeof out->subject_reserved);
             for (unsigned side = 0; side < 2; side++)
               {
                 const product_observation_attribution_t *a = &in->attribution[side];
@@ -797,7 +801,8 @@ vl_api_product_core_flow_query_t_handler (vl_api_product_core_flow_query_t *mp)
                 raw[142] = (u8) ((a->scope_id >> 16) & 0xFFU);
                 raw[143] = (u8) ((a->scope_id >> 24) & 0xFFU);
                 raw[153] = a->scope_drop_reason;
-                memset (raw + 154, 0, 6);
+                raw[154] = a->subject_kind;
+                memset (raw + 155, 0, 5);
               }
           }
       }
@@ -1062,6 +1067,48 @@ vl_api_product_core_ct_fastpath_config_t_handler (
        rmp->active_enabled = active_enabled; }));
 }
 
+static void
+vl_api_product_core_subject_map_publish_t_handler (
+  vl_api_product_core_subject_map_publish_t *mp)
+{
+  product_core_main_t *pcm = &product_core_main;
+  vl_api_product_core_subject_map_publish_reply_t *rmp;
+  u64 expected_generation = clib_net_to_host_u64 (mp->expected_generation);
+  u64 revision = clib_net_to_host_u64 (mp->revision);
+  u16 count = ntohs (mp->entry_count);
+  uint64_t active_revision = 0U;
+  uint64_t active_version = 0U;
+  uint32_t entry_count = 0U;
+  int rv = 0;
+  if (expected_generation != 0 && expected_generation != pcm->generation)
+    rv = -ESTALE;
+  else if (count > 64U)
+    rv = -EINVAL;
+  else
+    {
+      product_subject_map_entry_t inputs[64];
+      for (u16 i = 0; i < count; ++i)
+        {
+          inputs[i].uid = ntohl (mp->entries[i].uid);
+          inputs[i].count = mp->entries[i].subject_count;
+          inputs[i].reserved[0] = 0;
+          inputs[i].reserved[1] = 0;
+          inputs[i].reserved[2] = 0;
+          for (u32 j = 0; j < PRODUCT_SUBJECT_MAP_MAX_ALIASES; ++j)
+            inputs[i].subject_ids[j] =
+              clib_net_to_host_u64 (mp->entries[i].subject_ids[j]);
+        }
+      rv = product_packet_graph_subject_map_publish (
+        0U, revision, mp->platform, mp->flags, inputs, count,
+        &active_revision, &active_version, &entry_count);
+    }
+  REPLY_MACRO2 (VL_API_PRODUCT_CORE_SUBJECT_MAP_PUBLISH_REPLY,
+    ({ rmp->retval = htonl (rv);
+       rmp->active_revision = clib_host_to_net_u64 (active_revision);
+       rmp->active_version = clib_host_to_net_u64 (active_version);
+       rmp->entry_count = htonl (entry_count); }));
+}
+
 #include "product_core.api.c"
 
 static clib_error_t *
@@ -1092,6 +1139,8 @@ product_core_init (vlib_main_t *vm)
     pcm->msg_id_base + VL_API_PRODUCT_CORE_DNS_CONFIG, 1);
   vl_api_set_msg_thread_safe (vlibapi_get_main (),
     pcm->msg_id_base + VL_API_PRODUCT_CORE_CT_FASTPATH_CONFIG, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+    pcm->msg_id_base + VL_API_PRODUCT_CORE_SUBJECT_MAP_PUBLISH, 1);
   if (product_packet_graph_skimg2_boot_load (vm) == 0)
     {
       product_packet_graph_skimg2_info_t boot_info;

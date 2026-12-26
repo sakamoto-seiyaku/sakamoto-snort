@@ -1,6 +1,6 @@
 use sakamoto_control_ipc::{
     connect_socket, decode_request, read_frame, write_frame, ClientError, ControlClient,
-    ControlRequest, FrameError, ResponseFrame, Timeouts, MAX_FRAME_BYTES,
+    ControlRequest, FrameError, ResponseFrame, RuleDocumentV2, Timeouts, MAX_FRAME_BYTES,
 };
 use serde_json::json;
 use std::io::{BufReader, Cursor, Write};
@@ -297,14 +297,16 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
                     port: 53,
                 }),
                 dns_spec: None,
+                dns_assoc_enforcement_enabled: false,
                 dns_spec_applied: false,
                 dns_spec_digest: None,
+                forward_protection_enabled: false,
                 active_dns: Some(DnsEndpointState {
                     enabled: false,
                     address: None,
                     port: 0,
                 }),
-                configuration: Some(RuleDocument::empty()),
+                configuration: Some(RuleDocumentV2::empty()),
                 export_error: None,
             });
             write_frame(
@@ -334,10 +336,12 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
                 active_versions: vec![],
                 dns: None,
                 dns_spec: None,
+                dns_assoc_enforcement_enabled: false,
                 dns_spec_applied: false,
                 dns_spec_digest: None,
+                forward_protection_enabled: false,
                 active_dns: None,
-                configuration: Some(RuleDocument::empty()),
+                configuration: Some(RuleDocumentV2::empty()),
                 export_error: None,
             });
             write_frame(
@@ -420,11 +424,11 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
             assert!(matches!(
                 decode_request(&req).unwrap(),
                 ControlRequest::RulesSetNetworkGate {
-                    uid: 10042,
+                    subject: Some(ref s),
                     network_context: NetworkContext::Wifi,
                     blocked: true,
                     ..
-                }
+                } if s == "linux.uid:10042"
             ));
             let reply = RulesMutationReply {
                 generation: 9,
@@ -478,7 +482,7 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
     assert_eq!(dns_set.active_dns.as_ref().unwrap().port, 5353);
 
     let gate = client
-        .rules_set_network_gate_reply(high_rev + 3, 10042, NetworkContext::Wifi, true)
+        .rules_set_network_gate_reply(high_rev + 3, "linux.uid:10042", NetworkContext::Wifi, true)
         .unwrap();
     assert!(gate.check_ok().is_ok());
     assert_eq!(gate.saved_rule_count, 1);

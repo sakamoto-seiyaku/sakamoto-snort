@@ -342,4 +342,11 @@ int product_packet_graph_ct_fastpath_config (vlib_main_t *vm, uint8_t enable,
                                              uint8_t *active_enabled_out,
                                              uint32_t *flushed_entries_out);
 
+/* Publish active UID -> 64-bit Application Subject ID mapping chunk (main thread). */
+int product_packet_graph_subject_map_publish (
+  uint64_t expected_generation, uint64_t revision, uint8_t platform,
+  uint8_t flags, const void *entries, uint32_t count,
+  uint64_t *active_revision_out, uint64_t *active_version_out,
+  uint32_t *entry_count_out);
+
 #endif

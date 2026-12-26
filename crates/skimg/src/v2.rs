@@ -81,6 +81,7 @@ pub const STRIDES_V2: [usize; MAX_SEC_V2 + 1] = [
 
 pub const SUBJECT_ANY: u32 = 0;
 pub const SUBJECT_UID: u32 = 1;
+pub const SUBJECT_APP: u32 = SUBJECT_UID;
 pub const SUBJECT_GROUP: u32 = 2;
 pub const SUBJECT_DEVICE: u32 = 3;
 pub const SUBJECT_SUBNET: u32 = 4;

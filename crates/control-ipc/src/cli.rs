@@ -173,9 +173,14 @@ fn run_command(args: Vec<String>) -> Result<(Value, bool), CliError> {
                 "allow" => false,
                 _ => return Err(CliError::Arguments),
             };
+            let subject = if let Ok(uid_num) = uid.parse::<u32>() {
+                crate::TargetPlatform::current().uid_subject(uid_num)
+            } else {
+                (*uid).to_string()
+            };
             let reply = client.rules_set_network_gate_reply(
                 number(revision)?,
-                number(uid)?,
+                subject,
                 context,
                 blocked,
             )?;

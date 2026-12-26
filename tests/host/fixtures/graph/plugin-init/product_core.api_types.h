@@ -194,4 +194,24 @@ typedef struct {
   u8 reserved[3];
   u32 flushed_conntrack_entries;
 } vl_api_product_core_ct_fastpath_config_reply_t;
+typedef struct {
+  u32 uid;
+  u8 subject_count;
+  u8 reserved[3];
+  u64 subject_ids[6];
+} vl_api_product_subject_map_entry_t;
+typedef struct {
+  u64 expected_generation;
+  u64 revision;
+  u8 platform;
+  u8 flags;
+  u16 entry_count;
+  vl_api_product_subject_map_entry_t entries[64];
+} vl_api_product_core_subject_map_publish_t;
+typedef struct {
+  int32_t retval;
+  u64 active_revision;
+  u64 active_version;
+  u32 entry_count;
+} vl_api_product_core_subject_map_publish_reply_t;
 #endif

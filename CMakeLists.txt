@@ -709,6 +709,19 @@ target_include_directories(sakamoto-product-protocol-catalog-46bit-test PRIVATE
 target_link_libraries(sakamoto-product-protocol-catalog-46bit-test PRIVATE
   sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types sakamoto_product_skimg2)
 add_test(NAME sakamoto-product-protocol-catalog-46bit-test COMMAND sakamoto-product-protocol-catalog-46bit-test)
+add_executable(sakamoto-product-subject-datapath-test
+  tests/host/product_subject_datapath_test.c
+  src/product/vpp/product_subject_map.c
+  ${PRODUCT_OBSERVATION_RUNTIME_SOURCES}
+  ${PRODUCT_FLOW_VMEM_SOURCE})
+target_compile_features(sakamoto-product-subject-datapath-test PRIVATE c_std_11)
+target_compile_options(sakamoto-product-subject-datapath-test PRIVATE -Wall -Wextra -Werror)
+target_include_directories(sakamoto-product-subject-datapath-test PRIVATE
+  ${PRODUCT_INCLUDE_DIRS}
+  src/product/vpp)
+target_link_libraries(sakamoto-product-subject-datapath-test PRIVATE
+  sakamoto_product_packet sakamoto_product_flow_entry sakamoto_product_policy_types sakamoto_product_skimg2 pthread)
+add_test(NAME sakamoto-product-subject-datapath-test COMMAND sakamoto-product-subject-datapath-test)
 add_test(NAME sakamoto-product-protocol-catalog-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/catalog/application_protocol_catalog_contract_test.py")
 

@@ -6,8 +6,8 @@ use crate::{app::Coordinator, ProfileSelector};
 use nsh_base::{switch, theme};
 use nsh_core::prelude::*;
 use sakamoto_control_ipc::{
-    inspect_standard_mode, summarize_dns_config_spec, DnsConfigSpec, RuleDocument, RuntimeState,
-    StandardRuleAction, STANDARD_PACK_VERSION,
+    inspect_standard_mode_v2, summarize_dns_config_spec, DnsConfigSpec, RuleDocumentV2,
+    RuntimeState, StandardRuleAction, STANDARD_PACK_VERSION,
 };
 
 pub fn status_tab(store: Store, app: Coordinator) -> impl IntoElement {
@@ -239,8 +239,8 @@ fn runtime_health_card(store: Store, app: Coordinator) -> impl IntoElement {
 
 fn standard_mode_quick_card(app: Coordinator) -> impl IntoElement {
     let summary = computed(move || match app.rules_snapshot() {
-        Some(snap) => inspect_standard_mode(&snap.document),
-        None => inspect_standard_mode(&RuleDocument::empty()),
+        Some(snap) => inspect_standard_mode_v2(&snap.document_v2),
+        None => inspect_standard_mode_v2(&RuleDocumentV2::empty()),
     });
 
     card()

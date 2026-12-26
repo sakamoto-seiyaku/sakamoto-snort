@@ -1,9 +1,13 @@
 //! Transactional observation windows and bounded recent DNS decisions.
-use sakamoto_product_observation::{historical_protocol_label, protocol_label, protocol_mask, Attribution, FlowRecord};
+use sakamoto_product_observation::{
+    decode_protocol_bitmap_labels, default_uid_subject, fnv1a64_subject_id,
+    historical_protocol_label, protocol_label, protocol_mask, scope_drop_reason_label,
+    Attribution, FlowRecord, SUBJECT_KIND_DEVICE,
+};
 use sakamoto_product_observation::dns_observation::DnsRecord;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -24,6 +28,8 @@ mod activity;
 #[cfg(test)]
 mod tests;
 
+pub const OBSERVATION_STORE_SCHEMA: u32 = 2;
+const OBSERVATION_STORE_SCHEMA_V1: u32 = 1;
 const MAX_SNAPSHOT: u64 = 64 * 1024 * 1024;
 const MAX_BASELINES: usize = 131072;
 const MAX_END_MARKERS: usize = 262144;
@@ -139,10 +145,79 @@ impl Counts {
         Ok(result)
     }
 }
+/// Bounded subject segment for SQLite window keys (`<= 64` bytes).
+/// Guarantees `app_window_key`, `protocol_window_key`, and `rule_window_key`
+/// stay strictly `<= 192` bytes even with `MAX_SUBJECT_LEN = 160` and all
+/// numeric fields at `u64::MAX` / `u32::MAX` (`122 + 64 = 186 <= 192`).
+pub(crate) fn subject_key_part(subject: &str, subject_id: u64) -> String {
+    if subject.len() <= 64 {
+        return subject.to_string();
+    }
+    let mut end = 47.min(subject.len());
+    while end > 0 && !subject.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}#{subject_id:016x}", &subject[..end])
+}
+
+pub(crate) fn app_window_key(minute: u64, subject: &str, subject_id: u64, actual_action: u8) -> String {
+    format!("{minute:020}:{}:{actual_action}", subject_key_part(subject, subject_id))
+}
+
+pub(crate) fn protocol_window_key(
+    minute: u64,
+    subject: &str,
+    subject_id: u64,
+    actual_action: u8,
+    layer: ProtocolLayer,
+    protocol_id: u32,
+) -> String {
+    format!(
+        "{minute:020}:{}:{actual_action}:{}:{protocol_id}",
+        subject_key_part(subject, subject_id),
+        layer.key()
+    )
+}
+
+pub(crate) fn flow_src_ip_string(family: u8, addresses: &[u8]) -> Option<String> {
+    match family {
+        4 if addresses.len() >= 4 => Some(
+            std::net::Ipv4Addr::new(addresses[0], addresses[1], addresses[2], addresses[3])
+                .to_string(),
+        ),
+        6 if addresses.len() >= 16 => {
+            let src: [u8; 16] = addresses[0..16].try_into().ok()?;
+            Some(std::net::Ipv6Addr::from(src).to_string())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn flow_dst_ip_string(family: u8, addresses: &[u8]) -> Option<String> {
+    match family {
+        4 if addresses.len() >= 8 => Some(
+            std::net::Ipv4Addr::new(addresses[4], addresses[5], addresses[6], addresses[7])
+                .to_string(),
+        ),
+        6 if addresses.len() >= 32 => {
+            let dst: [u8; 16] = addresses[16..32].try_into().ok()?;
+            Some(std::net::Ipv6Addr::from(dst).to_string())
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct ApplicationWindow {
     minute: u64,
+    #[serde(default)]
     uid: u32,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    subject_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_uid: Option<u32>,
     actual_action: u8,
     counts: Counts,
 }
@@ -153,6 +228,10 @@ struct RuleReference {
     policy_hash: u64,
     winner: u64,
     uid: u32,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    subject_id: u64,
     network: u32,
     declared_action: u8,
     actual_action: u8,
@@ -167,11 +246,37 @@ impl From<&Attribution> for RuleReference {
             policy_hash: a.policy_hash,
             winner: a.winner,
             uid: a.uid,
+            subject: String::new(),
+            subject_id: 0,
             network: a.network,
             declared_action: a.declared_action,
             actual_action: a.actual_action,
             mode: a.mode,
             name: a.name.clone(),
+        }
+    }
+}
+impl RuleReference {
+    fn with_subject(a: &Attribution, subject: String, subject_id: u64) -> Self {
+        let mut out = Self::from(a);
+        out.subject = subject;
+        out.subject_id = subject_id;
+        out
+    }
+    fn same_core(&self, other: &Self) -> bool {
+        self.policy_generation == other.policy_generation
+            && self.policy_revision == other.policy_revision
+            && self.policy_hash == other.policy_hash
+            && self.winner == other.winner
+            && self.subject == other.subject
+            && self.network == other.network
+            && self.declared_action == other.declared_action
+            && self.actual_action == other.actual_action
+            && self.mode == other.mode
+    }
+    fn harmonize_uid(&mut self, incoming_uid: u32) {
+        if self.uid != incoming_uid {
+            self.uid = u32::MAX;
         }
     }
 }
@@ -182,7 +287,7 @@ struct RuleWindow {
     counts: Counts,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum ProtocolLayer {
+pub(crate) enum ProtocolLayer {
     #[serde(rename = "l4")]
     L4,
     #[serde(rename = "l7")]
@@ -205,7 +310,12 @@ impl ProtocolLayer {
 #[derive(Clone, Serialize, Deserialize)]
 struct ProtocolWindow {
     minute: u64,
+    #[serde(default)]
     uid: u32,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    subject_id: u64,
     actual_action: u8,
     layer: ProtocolLayer,
     protocol_id: u32,
@@ -216,6 +326,8 @@ struct ProtocolWindow {
 #[derive(Clone, Serialize, Deserialize)]
 struct Baseline {
     record: FlowRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
     first_end_us: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_end_clock: Option<ReceiptClock>,
@@ -280,8 +392,47 @@ fn overlapping_rows<T, U>(source: &BTreeMap<String, T>, target: &BTreeMap<String
         .count()
 }
 
+fn has_valid_window_key_prefix(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    bytes.len() >= 21
+        && key.is_char_boundary(20)
+        && bytes[..20].iter().all(|b| b.is_ascii_digit())
+        && bytes[20] == b':'
+}
+
+pub(crate) fn rule_window_key(
+    minute: u64,
+    subject: &str,
+    subject_id: u64,
+    network: u32,
+    policy_generation: u64,
+    policy_revision: u64,
+    policy_hash: u64,
+    winner: u64,
+    mode: u8,
+    declared_action: u8,
+    actual_action: u8,
+) -> String {
+    format!(
+        "{minute:020}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        subject_key_part(subject, subject_id),
+        network,
+        policy_generation,
+        policy_revision,
+        policy_hash,
+        winner,
+        mode,
+        declared_action,
+        actual_action
+    )
+}
+
 fn rekey(start: u64, key: &str) -> String {
-    format!("{start:020}{}", &key[20..])
+    if key.len() >= 20 && key.is_char_boundary(20) {
+        format!("{start:020}{}", &key[20..])
+    } else {
+        format!("{start:020}:{key}")
+    }
 }
 
 fn merged_application(old: Option<&ApplicationWindow>, source: &ApplicationWindow,
@@ -289,7 +440,7 @@ fn merged_application(old: Option<&ApplicationWindow>, source: &ApplicationWindo
     let mut row = old.cloned().unwrap_or_else(|| {
         let mut row = source.clone(); row.minute = start; row.counts = Counts::default(); row
     });
-    if row.minute != start || row.uid != source.uid || row.actual_action != source.actual_action {
+    if row.minute != start || row.subject != source.subject || row.actual_action != source.actual_action {
         return Err("observation_rollup_application_conflict".into());
     }
     row.counts.add(&source.counts)?;
@@ -301,10 +452,11 @@ fn merged_rule(old: Option<&RuleWindow>, source: &RuleWindow,
     let mut row = old.cloned().unwrap_or_else(|| {
         let mut row = source.clone(); row.minute = start; row.counts = Counts::default(); row
     });
-    let mut existing = row.attribution.clone(); existing.name.clear();
-    let mut incoming = source.attribution.clone(); incoming.name.clear();
-    if row.minute != start || existing != incoming {
+    if row.minute != start || !row.attribution.same_core(&source.attribution) {
         return Err("observation_rollup_rule_conflict".into());
+    }
+    if old.is_some() {
+        row.attribution.harmonize_uid(source.attribution.uid);
     }
     if !row.attribution.name.is_empty() && !source.attribution.name.is_empty()
         && row.attribution.name != source.attribution.name {
@@ -324,7 +476,7 @@ fn merged_protocol(old: Option<&ProtocolWindow>, source: &ProtocolWindow,
         let mut row = source.clone(); row.minute = start; row.counts = Counts::default(); row
     });
     if row.minute != start || row.layer != source.layer || row.protocol_id != source.protocol_id
-        || row.key != source.key || row.uid != source.uid
+        || row.key != source.key || row.subject != source.subject
         || row.actual_action != source.actual_action {
         return Err("observation_rollup_protocol_conflict".into());
     }
@@ -354,12 +506,17 @@ impl WindowSet {
         }
         for (key, row) in &incoming.rules {
             let mut next = row.clone(); next.minute = start;
-            let target = self.rules.entry(rekey(start, key)).or_insert_with(|| {
+            let rekeyed = rekey(start, key);
+            let existed = self.rules.contains_key(&rekeyed);
+            let target = self.rules.entry(rekeyed).or_insert_with(|| {
                 next.counts = Counts::default(); next.clone()
             });
-            let mut left = target.attribution.clone(); left.name.clear();
-            let mut right = row.attribution.clone(); right.name.clear();
-            if left != right { return Err("observation_rollup_rule_conflict".into()); }
+            if !target.attribution.same_core(&row.attribution) {
+                return Err("observation_rollup_rule_conflict".into());
+            }
+            if existed {
+                target.attribution.harmonize_uid(row.attribution.uid);
+            }
             if !target.attribution.name.is_empty() && !row.attribution.name.is_empty()
                 && target.attribution.name != row.attribution.name {
                 target.attribution.name.clear();
@@ -376,7 +533,7 @@ impl WindowSet {
                 next.counts = Counts::default(); next.clone()
             });
             if target.layer != row.layer || target.protocol_id != row.protocol_id
-                || target.key != row.key || target.uid != row.uid
+                || target.key != row.key || target.subject != row.subject
                 || target.actual_action != row.actual_action {
                 return Err("observation_rollup_protocol_conflict".into());
             }
@@ -399,10 +556,11 @@ impl WindowSet {
         }).collect();
         let protocols: BTreeMap<_, _> = self.protocols.iter().rev()
             .filter(|(key, _)| visible(key)).take(limit).map(|(key, window)| {
-            let app_key = format!("{:020}:{}:{}", window.minute, window.uid, window.actual_action);
+            let app_key = app_window_key(window.minute, &window.subject, window.subject_id, window.actual_action);
             let denominator = &self.applications[&app_key].counts;
             (key, serde_json::json!({
                 "minute": window.minute, "uid": window.uid,
+                "subject": window.subject, "subject_id": window.subject_id,
                 "actual_action": window.actual_action, "layer": window.layer,
                 "protocol_id": window.protocol_id, "key": window.key,
                 "counts": window.counts, "denominator": denominator,
@@ -525,7 +683,7 @@ impl Default for Metadata {
         Self {
             dns_accepted: 0, dns_rejected: 0, dns_evicted: 0,
             dns_unknown_caller: 0, dns_incomplete: 0,
-            schema: 1,
+            schema: OBSERVATION_STORE_SCHEMA,
             attribution_schema: 1,
             attribution_unknown: Counts::default(),
             legacy_unattributed: Counts::default(),
@@ -685,21 +843,36 @@ fn stage_protocol_window(
     staged: &mut BTreeMap<String, ProtocolWindow>,
     minute: u64,
     attribution: &Attribution,
+    subject: &str,
+    subject_id: u64,
     layer: ProtocolLayer,
     protocol_id: u32,
     key: &str,
     contribution: &Counts,
 ) -> Result<(), String> {
-    let window_key = format!("{minute:020}:{}:{}:{}:{protocol_id}",
-        attribution.uid, attribution.actual_action, layer.key());
+    let window_key = protocol_window_key(
+        minute,
+        subject,
+        subject_id,
+        attribution.actual_action,
+        layer,
+        protocol_id,
+    );
     let window = staged.entry(window_key.clone()).or_insert_with(|| {
         existing.get(&window_key).cloned().unwrap_or(ProtocolWindow {
-            minute, uid: attribution.uid, actual_action: attribution.actual_action,
-            layer, protocol_id, key: key.into(), counts: Counts::default(),
+            minute,
+            uid: attribution.uid,
+            subject: subject.to_string(),
+            subject_id,
+            actual_action: attribution.actual_action,
+            layer,
+            protocol_id,
+            key: key.into(),
+            counts: Counts::default(),
         })
     });
     if window.layer != layer || window.protocol_id != protocol_id || window.key != key
-        || window.minute != minute || window.uid != attribution.uid
+        || window.minute != minute || window.subject != subject
         || window.actual_action != attribution.actual_action {
         return Err("observation_protocol_reference_conflict".into());
     }
@@ -821,11 +994,97 @@ pub struct ObservationStore {
     clock_reconcile: Duration,
     stale_generations_pending: bool,
     receipt_now: Option<ReceiptClock>,
+    subject_directory: HashMap<u64, String>,
+    uid_directory: HashMap<u32, String>,
 }
 
 impl ObservationStore {
+    /// Register `subject_id -> canonical subject` reverse-lookup entries from
+    /// active app catalogs and policy documents.
+    pub fn register_subjects<I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (u64, String)>,
+    {
+        for (id, subject) in entries {
+            if id != 0 && !subject.is_empty() {
+                self.subject_directory.insert(id, subject);
+            }
+        }
+    }
+
+    /// Register `uid -> canonical subject` mappings (also registers their FNV-1a `subject_id`).
+    pub fn register_uid_subjects<I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (u32, String)>,
+    {
+        for (uid, subject) in entries {
+            if !subject.is_empty() {
+                let id = fnv1a64_subject_id(&subject);
+                self.subject_directory.insert(id, subject.clone());
+                self.uid_directory.insert(uid, subject);
+            }
+        }
+    }
+
+    pub(crate) fn resolve_record_subject(
+        &self,
+        record: &FlowRecord,
+        uid_override: Option<u32>,
+    ) -> (String, u64, Option<u32>) {
+        let uid = uid_override.unwrap_or(record.uid);
+        let raw_uid = (uid != u32::MAX).then_some(uid);
+        let override_differs = uid_override.is_some_and(|u| u != record.uid);
+        if !override_differs && record.subject_id != 0 {
+            if let Some(known) = self.subject_directory.get(&record.subject_id) {
+                return (known.clone(), record.subject_id, raw_uid);
+            }
+        }
+        if !override_differs
+            && (record.subject_kind == SUBJECT_KIND_DEVICE || record.origin_device_direction == 2)
+        {
+            let src_cand = flow_src_ip_string(record.family, &record.addresses).map(|ip| {
+                let s = format!("device.ip:{ip}");
+                let id = fnv1a64_subject_id(&s);
+                (s, id)
+            });
+            let dst_cand = flow_dst_ip_string(record.family, &record.addresses).map(|ip| {
+                let s = format!("device.ip:{ip}");
+                let id = fnv1a64_subject_id(&s);
+                (s, id)
+            });
+            if record.subject_id != 0 {
+                if let Some((s, id)) = src_cand.as_ref().filter(|(_, id)| *id == record.subject_id) {
+                    return (s.clone(), *id, None);
+                }
+                if let Some((s, id)) = dst_cand.as_ref().filter(|(_, id)| *id == record.subject_id) {
+                    return (s.clone(), *id, None);
+                }
+            }
+            if let Some((s, id)) = src_cand.or(dst_cand) {
+                return (s, id, None);
+            }
+        }
+        if let Some(u) = raw_uid {
+            if let Some(known) = self.uid_directory.get(&u) {
+                let sid = fnv1a64_subject_id(known);
+                return (known.clone(), sid, Some(u));
+            }
+            let fallback = default_uid_subject(u);
+            let sid = fnv1a64_subject_id(&fallback);
+            return (fallback, sid, Some(u));
+        }
+        if !override_differs && record.subject_id != 0 {
+            return (
+                format!("subject:{:016x}", record.subject_id),
+                record.subject_id,
+                None,
+            );
+        }
+        ("unknown".to_string(), 0, None)
+    }
+
     fn validate_bounds(state: &State) -> Result<(), String> {
-        if state.meta.schema != 1 {
+        if state.meta.schema != OBSERVATION_STORE_SCHEMA {
             return Err("observation_store_schema".into());
         }
         if state.baselines.len() > MAX_BASELINES
@@ -897,15 +1156,37 @@ impl ObservationStore {
         }
         if state.meta.attribution_schema == 1 {
             let mut attributed = state.meta.attribution_unknown;
-            for window in state.applications.values() {
-                if window.minute % 60 != 0 || !(1..=3).contains(&window.actual_action) {
+            for (key, window) in &state.applications {
+                if !has_valid_window_key_prefix(key)
+                    || window.subject.is_empty()
+                    || window.minute % 60 != 0
+                    || !(1..=3).contains(&window.actual_action)
+                    || key
+                        != &app_window_key(
+                            window.minute,
+                            &window.subject,
+                            window.subject_id,
+                            window.actual_action,
+                        )
+                {
                     return Err("observation_invalid_application_window".into());
                 }
                 attributed.add(&window.counts)?;
             }
             for (set, width) in [(&state.hours, 3600), (&state.days, 86400)] {
-                for window in set.applications.values() {
-                    if window.minute % width != 0 || !(1..=3).contains(&window.actual_action) {
+                for (key, window) in &set.applications {
+                    if !has_valid_window_key_prefix(key)
+                        || window.subject.is_empty()
+                        || window.minute % width != 0
+                        || !(1..=3).contains(&window.actual_action)
+                        || key
+                            != &app_window_key(
+                                window.minute,
+                                &window.subject,
+                                window.subject_id,
+                                window.actual_action,
+                            )
+                    {
                         return Err("observation_invalid_application_window".into());
                     }
                     if width != 86400 || hidden_day != Some(window.minute) {
@@ -935,18 +1216,58 @@ impl ObservationStore {
             {
                 return Err("observation_inconsistent_unknown".into());
             }
-            for window in state.rules.values() {
-                if window.minute % 60 != 0
+            for (key, window) in &state.rules {
+                if !has_valid_window_key_prefix(key)
+                    || window.attribution.subject.is_empty()
+                    || window.minute % 60 != 0
                     || window.attribution.winner == 0
+                    || window.attribution.mode > 1
+                    || !(1..=3).contains(&window.attribution.declared_action)
+                    || !(1..=3).contains(&window.attribution.actual_action)
                     || window.attribution.name.len() > 63
+                    || key
+                        != &rule_window_key(
+                            window.minute,
+                            &window.attribution.subject,
+                            window.attribution.subject_id,
+                            window.attribution.network,
+                            window.attribution.policy_generation,
+                            window.attribution.policy_revision,
+                            window.attribution.policy_hash,
+                            window.attribution.winner,
+                            window.attribution.mode,
+                            window.attribution.declared_action,
+                            window.attribution.actual_action,
+                        )
                 {
                     return Err("observation_invalid_rule_window".into());
                 }
             }
             for (set, width) in [(&state.hours, 3600), (&state.days, 86400)] {
-                for window in set.rules.values() {
-                    if window.minute % width != 0 || window.attribution.winner == 0
-                        || window.attribution.name.len() > 63 {
+                for (key, window) in &set.rules {
+                    if !has_valid_window_key_prefix(key)
+                        || window.attribution.subject.is_empty()
+                        || window.minute % width != 0
+                        || window.attribution.winner == 0
+                        || window.attribution.mode > 1
+                        || !(1..=3).contains(&window.attribution.declared_action)
+                        || !(1..=3).contains(&window.attribution.actual_action)
+                        || window.attribution.name.len() > 63
+                        || key
+                            != &rule_window_key(
+                                window.minute,
+                                &window.attribution.subject,
+                                window.attribution.subject_id,
+                                window.attribution.network,
+                                window.attribution.policy_generation,
+                                window.attribution.policy_revision,
+                                window.attribution.policy_hash,
+                                window.attribution.winner,
+                                window.attribution.mode,
+                                window.attribution.declared_action,
+                                window.attribution.actual_action,
+                            )
+                    {
                         return Err("observation_invalid_rule_window".into());
                     }
                 }
@@ -970,11 +1291,22 @@ impl ObservationStore {
                 if window.minute % 60 != 0 || !(1..=3).contains(&window.actual_action) {
                     return Err("observation_invalid_protocol_window".into());
                 }
-                if row_key != &format!("{:020}:{}:{}:{}:{}", window.minute, window.uid,
-                    window.actual_action, window.layer.key(), window.protocol_id) {
+                if row_key != &protocol_window_key(
+                    window.minute,
+                    &window.subject,
+                    window.subject_id,
+                    window.actual_action,
+                    window.layer,
+                    window.protocol_id,
+                ) {
                     return Err("observation_invalid_protocol_window".into());
                 }
-                let app_key = format!("{:020}:{}:{}", window.minute, window.uid, window.actual_action);
+                let app_key = app_window_key(
+                    window.minute,
+                    &window.subject,
+                    window.subject_id,
+                    window.actual_action,
+                );
                 let Some(app) = state.applications.get(&app_key) else {
                     return Err("observation_protocol_without_application".into());
                 };
@@ -996,11 +1328,22 @@ impl ObservationStore {
             for (set, width) in [(&state.hours, 3600), (&state.days, 86400)] {
                 for (row_key, window) in &set.protocols {
                     if window.minute % width != 0 || !(1..=3).contains(&window.actual_action)
-                        || row_key != &format!("{:020}:{}:{}:{}:{}", window.minute,
-                            window.uid, window.actual_action, window.layer.key(), window.protocol_id) {
+                        || row_key != &protocol_window_key(
+                            window.minute,
+                            &window.subject,
+                            window.subject_id,
+                            window.actual_action,
+                            window.layer,
+                            window.protocol_id,
+                        ) {
                         return Err("observation_invalid_protocol_window".into());
                     }
-                    let app_key = format!("{:020}:{}:{}", window.minute, window.uid, window.actual_action);
+                    let app_key = app_window_key(
+                        window.minute,
+                        &window.subject,
+                        window.subject_id,
+                        window.actual_action,
+                    );
                     let Some(app) = set.applications.get(&app_key) else {
                         return Err("observation_protocol_without_application".into());
                     };

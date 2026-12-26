@@ -83,6 +83,8 @@ vapi_ctx_alloc (vapi_ctx_t *context)
   vapi_msg_id_product_core_dns_config_reply = 119U;
   vapi_msg_id_product_core_ct_fastpath_config = 120U;
   vapi_msg_id_product_core_ct_fastpath_config_reply = 121U;
+  vapi_msg_id_product_core_subject_map_publish = 122U;
+  vapi_msg_id_product_core_subject_map_publish_reply = 123U;
   return VAPI_OK;
 }
 
@@ -103,6 +105,7 @@ vapi_is_msg_available (vapi_ctx_t context, vapi_msg_id_t type)
   if (type == vapi_msg_id_product_core_skimg2_clear || type == vapi_msg_id_product_core_skimg2_clear_reply) return true;
   if (type == vapi_msg_id_product_core_dns_config || type == vapi_msg_id_product_core_dns_config_reply) return true;
   if (type == vapi_msg_id_product_core_ct_fastpath_config || type == vapi_msg_id_product_core_ct_fastpath_config_reply) return true;
+  if (type == vapi_msg_id_product_core_subject_map_publish || type == vapi_msg_id_product_core_subject_map_publish_reply) return true;
   if (type == vapi_msg_id_product_core_root_stop
       || type == vapi_msg_id_product_core_root_stop_reply)
     return sakamoto_test_root_stop_mode != 8;
@@ -228,6 +231,24 @@ vapi_error_e vapi_product_core_ct_fastpath_config(vapi_ctx_t context, vapi_msg_p
     .retval = 0,
     .active_enabled = message->payload.enable ? 1U : 0U,
     .flushed_conntrack_entries = 0U,
+  };
+  vapi_msg_free(context, message);
+  return callback(context, opaque, VAPI_OK, true, &reply);
+}
+
+vapi_msg_product_core_subject_map_publish *vapi_alloc_product_core_subject_map_publish(vapi_ctx_t context)
+{
+  (void) context;
+  return test_message_alloc(sizeof(vapi_msg_product_core_subject_map_publish));
+}
+vapi_error_e vapi_product_core_subject_map_publish(vapi_ctx_t context, vapi_msg_product_core_subject_map_publish *message,
+  vapi_product_core_subject_map_publish_callback_t callback, void *opaque)
+{
+  vapi_payload_product_core_subject_map_publish_reply reply = {
+    .retval = 0,
+    .active_revision = message->payload.revision,
+    .active_version = 1U,
+    .entry_count = message->payload.entry_count,
   };
   vapi_msg_free(context, message);
   return callback(context, opaque, VAPI_OK, true, &reply);

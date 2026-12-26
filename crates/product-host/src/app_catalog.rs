@@ -43,6 +43,16 @@ impl LinuxAppCatalog {
         }
     }
 
+    pub fn all_items(&mut self) -> Vec<AppCatalogItem> {
+        let params = AppsCatalogParams {
+            keyword: None,
+            offset: 0,
+            limit: u32::try_from(MAX_CATALOG_ITEMS).unwrap_or(u32::MAX),
+            refresh: false,
+        };
+        self.query(&params).map(|r| r.items).unwrap_or_default()
+    }
+
     pub fn query(&mut self, params: &AppsCatalogParams) -> Result<AppsCatalogReply, ControlError> {
         if let Some(kw) = params.keyword.as_deref() {
             if kw.trim().len() > sakamoto_control_ipc::MAX_APPS_CATALOG_KEYWORD_BYTES {
@@ -250,9 +260,12 @@ fn parse_passwd_file(
             truncated = true;
             break;
         }
+        let subject = format!("linux.uid:{uid}");
+        let subject_id = sakamoto_control_ipc::subject::subject_id(&subject);
         items.push(AppCatalogItem {
             uid,
-            subject: format!("linux.uid:{uid}"),
+            subject,
+            subject_id,
             package: Some(username.to_string()),
             label,
             kind,

@@ -34,11 +34,11 @@ impl ObservationStore {
         // row combines its source bucket with the target bucket exactly once;
         // every older visible row keeps its own target-window denominator.
         let denominator_keys: BTreeSet<_> = projected.protocols.values().map(|row|
-            (row.minute, row.uid, row.actual_action)).collect();
-        for (minute, uid, action) in denominator_keys {
-            let app_key = format!("{minute:020}:{uid}:{action}");
+            (row.minute, row.subject.clone(), row.subject_id, row.actual_action)).collect();
+        for (minute, subject, subject_id, action) in denominator_keys {
+            let app_key = app_window_key(minute, &subject, subject_id, action);
             let complete = if minute == target_start {
-                let source_key = format!("{start:020}:{uid}:{action}");
+                let source_key = app_window_key(start, &subject, subject_id, action);
                 match source_apps.get(&source_key) {
                     Some(source_app) => merged_application(
                         target.applications.get(&app_key), source_app, target_start)
@@ -124,10 +124,11 @@ impl ObservationStore {
             .filter(|(key, _)| hidden_prefix.as_ref().is_none_or(|prefix| !key.starts_with(prefix)))
             .take(MAX_QUERY_MINUTES)
             .map(|(key, window)| {
-                let app_key = format!("{:020}:{}:{}", window.minute, window.uid, window.actual_action);
+                let app_key = app_window_key(window.minute, &window.subject, window.subject_id, window.actual_action);
                 let denominator = &self.state.applications[&app_key].counts;
                 (key, serde_json::json!({
                     "minute": window.minute, "uid": window.uid,
+                    "subject": window.subject, "subject_id": window.subject_id,
                     "actual_action": window.actual_action, "layer": window.layer,
                     "protocol_id": window.protocol_id, "key": window.key,
                     "counts": window.counts, "denominator": denominator,
@@ -159,7 +160,7 @@ impl ObservationStore {
                 }
                 (key, row)
             }).collect();
-        let mut response = serde_json::json!({ "schema": 1, "storage": "sqlite", "visibility": "live_including_pending",
+        let mut response = serde_json::json!({ "schema": self.state.meta.schema, "storage": "sqlite", "visibility": "live_including_pending",
             "persistence": { "packets": self.committed.totals.packets, "bytes": self.committed.totals.bytes,
                 "accepted": self.committed.accepted, "pending_rows": self.dirty.len(), "pending": self.dirty.meta || self.dirty.len() != 0,
                 "maintenance_pending": self.maintenance_pending,

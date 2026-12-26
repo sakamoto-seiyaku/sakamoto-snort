@@ -4,10 +4,9 @@
 
 use super::Store;
 use super::{
-    extract_network_gates, inspect_standard_mode, DirectRuleFields, StandardRuleAction,
-    ACTION_ALLOW, ACTION_DROP, DIRECTION_ANY, DIRECTION_INPUT, DIRECTION_OUTPUT,
-    MAX_DOMAIN_ENTRIES, MAX_RULES, NETWORK_ANY, PROTOCOL_ANY, PROTOCOL_TCP, PROTOCOL_UDP,
-    STANDARD_PACK_VERSION, UID_ANY,
+    extract_network_gates, StandardRuleAction, ACTION_ALLOW, ACTION_DROP, DIRECTION_ANY,
+    DIRECTION_INPUT, DIRECTION_OUTPUT, MAX_DOMAIN_ENTRIES, MAX_RULES, NETWORK_ANY, PROTOCOL_ANY,
+    PROTOCOL_TCP, PROTOCOL_UDP, STANDARD_PACK_VERSION,
 };
 use crate::app::Coordinator;
 use crate::client::IpcErrorKind;
@@ -16,7 +15,10 @@ use crate::shared::widgets::{
 };
 use nsh_base::{alert_dialog, theme};
 use nsh_core::prelude::*;
-use sakamoto_control_ipc::{rule_observe_uid, NetworkContext};
+use sakamoto_control_ipc::{
+    inspect_standard_mode_v2, NetworkContext, RuleActionV2, RuleDirectionV2, RuleDocumentV2,
+    TransportProtocolV2,
+};
 
 pub fn rules_tab(store: Store, app: Coordinator) -> impl IntoElement {
     scroll().flex_1().child(
@@ -53,8 +55,8 @@ fn revision_and_actions_card(store: Store, app: Coordinator) -> impl IntoElement
                         store.rules.with(|r| match r {
                             Some(snap) => format!(
                                 "{}/{MAX_RULES} 条 · 域名 {}/{MAX_DOMAIN_ENTRIES}",
-                                snap.document.rules.len(),
-                                snap.document.total_domain_entries()
+                                snap.document_v2.rules.len(),
+                                snap.document_v2.total_domain_entries()
                             ),
                             None => "未加载".to_string(),
                         })
@@ -126,8 +128,8 @@ fn revision_and_actions_card(store: Store, app: Coordinator) -> impl IntoElement
 fn standard_mode_card(store: Store, app: Coordinator) -> impl IntoElement {
     let summary = computed(move || {
         store.rules.with(|r| match r {
-            Some(snap) => inspect_standard_mode(&snap.document),
-            None => inspect_standard_mode(&super::RuleDocument::empty()),
+            Some(snap) => inspect_standard_mode_v2(&snap.document_v2),
+            None => inspect_standard_mode_v2(&RuleDocumentV2::empty()),
         })
     });
 
@@ -533,52 +535,112 @@ fn rule_list_card(store: Store, app: Coordinator) -> impl IntoElement {
     let rows = computed(move || {
         store.rules.with(|r| match r {
             Some(snap) => snap
-                .document
+                .document_v2
                 .rules
                 .iter()
                 .enumerate()
-                .map(|(idx, entry)| {
-                    let observe_uid = rule_observe_uid(&snap.document, idx);
-                    let summary = DirectRuleFields::parse(&entry.definition)
-                        .map(|f| {
-                            let base = f.summary_with_reject(entry.reject_action == Some(true));
-                            let target_uid = observe_uid.unwrap_or(f.uid);
-                            let app_tag = if target_uid == UID_ANY {
-                                String::new()
-                            } else {
-                                format!(" · {}", app.uid_display_label(target_uid))
+                .map(|(idx, rule)| {
+                    let action_str = if rule.observe {
+                        "SHADOW"
+                    } else {
+                        match rule.action {
+                            RuleActionV2::Allow => "ALLOW",
+                            RuleActionV2::Block => "DROP",
+                            RuleActionV2::Reject => "REJECT",
+                        }
+                    };
+                    let current_platform = sakamoto_control_ipc::TargetPlatform::current();
+                    let subject_str = match rule.subject.as_deref() {
+                        None => "全部主体".to_string(),
+                        Some(s) => {
+                            let label = match (
+                                current_platform,
+                                sakamoto_control_ipc::subject::parse_subject(s),
+                            ) {
+                                (
+                                    sakamoto_control_ipc::TargetPlatform::Android,
+                                    Ok(sakamoto_control_ipc::subject::ParsedSubject::AndroidUid(u)),
+                                )
+                                | (
+                                    sakamoto_control_ipc::TargetPlatform::Linux,
+                                    Ok(sakamoto_control_ipc::subject::ParsedSubject::LinuxUid(u)),
+                                ) => app.uid_display_label(u),
+                                _ => s.to_string(),
                             };
-                            if let Some(obs) = observe_uid {
-                                let scope = if obs == UID_ANY {
-                                    "全部应用".to_string()
-                                } else {
-                                    app.uid_display_label(obs)
-                                };
-                                // Strip underlying `DROP | 全部UID | ` prefix so SHADOW rules never display as DROP.
-                                let tail = base
-                                    .split_once(" | ")
-                                    .and_then(|(_, rest)| rest.split_once(" | "))
-                                    .map(|(_, rest)| rest)
-                                    .unwrap_or(base.as_str());
-                                format!("SHADOW | {scope} | {tail}")
+                            if rule.foreign_platform_inactive {
+                                format!("{label} [异构未激活]")
                             } else {
-                                format!("{base}{app_tag}")
+                                label
+                            }
+                        }
+                    };
+                    let proto_str = match rule.transport.unwrap_or(TransportProtocolV2::Any) {
+                        TransportProtocolV2::Any => "ANY",
+                        TransportProtocolV2::Tcp => "TCP",
+                        TransportProtocolV2::Udp => "UDP",
+                        TransportProtocolV2::Icmp => "ICMP",
+                        TransportProtocolV2::Icmpv6 => "ICMPv6",
+                        TransportProtocolV2::Raw(_) => "RAW",
+                    };
+                    let dir_str = match rule.direction {
+                        RuleDirectionV2::Any => "双向",
+                        RuleDirectionV2::Inbound => "入站",
+                        RuleDirectionV2::Outbound => "出站",
+                        RuleDirectionV2::Forward => "转发",
+                    };
+                    let dst_str = rule
+                        .dst_ip_selector
+                        .as_ref()
+                        .and_then(|s| s.cidrs.first().or_else(|| s.list_names.first()))
+                        .map(String::as_str)
+                        .unwrap_or("*");
+                    let port_str = rule
+                        .dst_ports
+                        .first()
+                        .map(|p| {
+                            if p.start == p.end {
+                                format!(":{}", p.start)
+                            } else {
+                                format!(":{}-{}", p.start, p.end)
                             }
                         })
-                        .unwrap_or_else(|_| entry.definition.clone());
+                        .unwrap_or_default();
+                    let mut extras = Vec::new();
+                    if !rule.l7_protocols.is_empty() {
+                        extras.push(format!("L7={}", rule.l7_protocols.join("|")));
+                    }
+                    if let Some(ds) = &rule.domain_selector {
+                        if !ds.list_names.is_empty() {
+                            extras.push(format!("域名表={}", ds.list_names.join(",")));
+                        }
+                        if !ds.domains.is_empty() {
+                            extras.push(format!("域名={}条", ds.domains.len()));
+                        }
+                        if ds.sni_absent {
+                            extras.push("无SNI".to_string());
+                        }
+                    }
+                    let extra_suffix = if extras.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", extras.join(" · "))
+                    };
+                    let summary = format!(
+                        "{action_str} | {subject_str} | {proto_str} {dir_str} {dst_str}{port_str} | prio={}{extra_suffix}",
+                        rule.priority
+                    );
                     (
                         format!(
-                            "{idx}:{}:{}:{}:{:?}:{:?}:{}",
-                            entry.name,
-                            entry.source,
-                            entry.definition,
-                            entry.reject_action,
-                            observe_uid,
+                            "{idx}:{}:{}:{:?}:{}:{}",
+                            rule.name,
+                            rule.source,
+                            rule.subject,
+                            rule.observe,
                             summary
                         ),
                         idx,
-                        entry.name.clone(),
-                        entry.source.clone(),
+                        rule.name.clone(),
+                        rule.source.clone(),
                         summary,
                     )
                 })
@@ -659,7 +721,46 @@ fn rule_list_card(store: Store, app: Coordinator) -> impl IntoElement {
 fn network_gate_card(store: Store, app: Coordinator) -> impl IntoElement {
     let gates = computed(move || {
         store.rules.with(|r| match r {
-            Some(snap) => extract_network_gates(&snap.document),
+            Some(snap) => {
+                if !snap.document_v2.network_gates.is_empty() {
+                    let mut by_uid: std::collections::BTreeMap<u32, crate::features::rules::NetworkGateSummary> =
+                        std::collections::BTreeMap::new();
+                    let current_platform = sakamoto_control_ipc::TargetPlatform::current();
+                    for g in &snap.document_v2.network_gates {
+                        if !g.blocked || g.foreign_platform_inactive {
+                            continue;
+                        }
+                        let uid = match (
+                            current_platform,
+                            sakamoto_control_ipc::subject::parse_subject(&g.subject),
+                        ) {
+                            (
+                                sakamoto_control_ipc::TargetPlatform::Android,
+                                Ok(sakamoto_control_ipc::subject::ParsedSubject::AndroidUid(u)),
+                            )
+                            | (
+                                sakamoto_control_ipc::TargetPlatform::Linux,
+                                Ok(sakamoto_control_ipc::subject::ParsedSubject::LinuxUid(u)),
+                            ) => u,
+                            _ => continue,
+                        };
+                        let entry = by_uid.entry(uid).or_insert_with(|| crate::features::rules::NetworkGateSummary {
+                            uid,
+                            wifi_blocked: false,
+                            mobile_blocked: false,
+                            vpn_blocked: false,
+                        });
+                        match g.network_context {
+                            sakamoto_control_ipc::NetworkContext::Wifi => entry.wifi_blocked = true,
+                            sakamoto_control_ipc::NetworkContext::Mobile => entry.mobile_blocked = true,
+                            sakamoto_control_ipc::NetworkContext::Vpn => entry.vpn_blocked = true,
+                        }
+                    }
+                    by_uid.into_values().collect()
+                } else {
+                    extract_network_gates(&snap.document)
+                }
+            }
             None => Vec::new(),
         })
     });

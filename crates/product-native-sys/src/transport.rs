@@ -22,4 +22,4 @@ unsafe extern "C" {
     pub fn product_observation_close_fd(fd: c_int);
 }
 #[repr(C, align(8))]
-pub struct RawRecord(pub [u8; 1688]);
+pub struct RawRecord(pub [u8; 1704]);

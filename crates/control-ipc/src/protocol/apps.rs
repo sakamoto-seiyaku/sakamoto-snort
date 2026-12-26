@@ -54,6 +54,8 @@ pub enum AppCatalogSource {
 pub struct AppCatalogItem {
     pub uid: u32,
     pub subject: String,
+    #[serde(default)]
+    pub subject_id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     pub label: String,

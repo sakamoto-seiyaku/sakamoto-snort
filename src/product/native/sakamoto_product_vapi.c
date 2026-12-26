@@ -67,6 +67,8 @@ sakamoto_product_vapi_reply_size (vapi_msg_id_t id)
     return sizeof (vapi_msg_product_core_root_stop_reply);
   if (id == vapi_msg_id_product_core_ct_fastpath_config_reply)
     return sizeof (vapi_msg_product_core_ct_fastpath_config_reply);
+  if (id == vapi_msg_id_product_core_subject_map_publish_reply)
+    return sizeof (vapi_msg_product_core_subject_map_publish_reply);
   return 0;
 }
 
@@ -277,6 +279,9 @@ static vapi_error_e flow_reply (vapi_ctx_t context, void *opaque, vapi_error_e r
     memcpy(entry->addresses, in->addresses, sizeof entry->addresses);
     memcpy(&entry->target_names, &in->target_names, sizeof entry->target_names);
     memcpy(&entry->recognition, &in->recognition, sizeof entry->recognition);
+    entry->subject_id = in->subject_id;
+    entry->subject_kind = in->subject_kind;
+    memset (entry->subject_reserved, 0, sizeof entry->subject_reserved);
     for (unsigned side = 0; side < 2; side++) {
       const vapi_type_product_flow_query_attribution *a = &in->attribution[side];
       product_observation_attribution_t *b = &entry->attribution[side];
@@ -292,11 +297,13 @@ static vapi_error_e flow_reply (vapi_ctx_t context, void *opaque, vapi_error_e r
         | ((uint32_t) raw[142] << 16)
         | ((uint32_t) raw[143] << 24);
       uint8_t scope_drop_reason = raw[153];
+      uint8_t subject_kind = raw[154];
       uint8_t tail_nz = 0;
-      for (unsigned p = 154; p < 160; p++)
+      for (unsigned p = 155; p < 160; p++)
         tail_nz |= raw[p];
       if (a->valid > 1 || a->protocols_available > 1 || tail_nz
           || scope_drop_reason > PRODUCT_SCOPE_DROP_INVALID
+          || subject_kind > 4 || in->subject_kind > 4
           || (!scope_drop_reason && scope_id)
           || (!a->protocols_available && a->protocol_set)
           || !memchr (a->name, 0, sizeof a->name)) {
@@ -316,6 +323,8 @@ static vapi_error_e flow_reply (vapi_ctx_t context, void *opaque, vapi_error_e r
       b->protocol_set = a->protocol_set;
       b->protocols_available = a->protocols_available;
       b->scope_drop_reason = scope_drop_reason;
+      b->subject_kind = subject_kind;
+      memset (b->protocol_padding, 0, sizeof b->protocol_padding);
     }
   }
   call->code = SAKAMOTO_PRODUCT_OK;
@@ -838,6 +847,125 @@ sakamoto_product_session_ct_fastpath_config (
   code = rv == VAPI_OK && call.called ? call.code : SAKAMOTO_PRODUCT_INTERNAL_ERROR;
   if (out_active_enabled) *out_active_enabled = call.active_enabled;
   if (out_flushed_entries) *out_flushed_entries = call.flushed_entries;
+done:
+  (void) session_unlock (session);
+  return code;
+}
+
+typedef struct {
+  bool called;
+  uint64_t active_revision;
+  uint64_t active_version;
+  uint32_t entry_count;
+  uint32_t code;
+} subject_map_publish_call_t;
+
+static vapi_error_e
+subject_map_publish_reply (
+  vapi_ctx_t context, void *opaque, vapi_error_e rv, bool is_last,
+  vapi_payload_product_core_subject_map_publish_reply *reply)
+{
+  (void) context;
+  (void) is_last;
+  subject_map_publish_call_t *call = opaque;
+  call->called = true;
+  if (rv != VAPI_OK || !reply)
+    call->code = SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  else if (reply->retval != 0)
+    {
+      call->active_revision = reply->active_revision;
+      call->active_version = reply->active_version;
+      call->entry_count = reply->entry_count;
+      call->code = reply->retval == -ESTALE
+        ? SAKAMOTO_PRODUCT_STALE_HANDLE
+        : SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+    }
+  else
+    {
+      call->active_revision = reply->active_revision;
+      call->active_version = reply->active_version;
+      call->entry_count = reply->entry_count;
+      call->code = SAKAMOTO_PRODUCT_OK;
+    }
+  return VAPI_OK;
+}
+
+uint32_t
+sakamoto_product_session_publish_subject_map (
+  sakamoto_product_session_t *session, uint64_t expected_generation,
+  uint64_t revision, uint8_t platform,
+  const sakamoto_product_subject_map_entry_t *entries, uint32_t count,
+  uint64_t *out_active_revision, uint32_t *out_entry_count)
+{
+  if (out_active_revision) *out_active_revision = 0U;
+  if (out_entry_count) *out_entry_count = 0U;
+  if (!session || (count > 0 && !entries))
+    return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  if (session_lock (session) != 0)
+    return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  uint32_t code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+  if (!session->connected
+      || (expected_generation != 0 && expected_generation != session->generation))
+    goto done;
+  code = SAKAMOTO_PRODUCT_API_UNAVAILABLE;
+  if (!vapi_is_msg_available (session->context,
+                              vapi_msg_id_product_core_subject_map_publish)
+      || !vapi_is_msg_available (
+           session->context,
+           vapi_msg_id_product_core_subject_map_publish_reply))
+    goto done;
+
+  uint32_t offset = 0U;
+  subject_map_publish_call_t last_call = { .code = SAKAMOTO_PRODUCT_OK };
+  do {
+    uint32_t chunk = count - offset;
+    if (chunk > 64U) chunk = 64U;
+    uint8_t flags = 0U;
+    if (offset == 0U) flags |= SAKAMOTO_PRODUCT_SUBJECT_MAP_FLAG_BEGIN;
+    if (offset + chunk >= count) flags |= SAKAMOTO_PRODUCT_SUBJECT_MAP_FLAG_COMMIT;
+
+    vapi_msg_product_core_subject_map_publish *message =
+      vapi_alloc_product_core_subject_map_publish (session->context);
+    code = SAKAMOTO_PRODUCT_ALLOCATION_FAILED;
+    if (!message) goto done;
+    memset (&message->payload, 0, sizeof (message->payload));
+    message->payload.expected_generation = expected_generation;
+    message->payload.revision = revision;
+    message->payload.platform = platform;
+    message->payload.flags = flags;
+    message->payload.entry_count = (uint16_t) chunk;
+    for (uint32_t i = 0; i < chunk; ++i)
+      {
+        const sakamoto_product_subject_map_entry_t *src = &entries[offset + i];
+        message->payload.entries[i].uid = src->uid;
+        message->payload.entries[i].subject_count = src->subject_count;
+        for (uint32_t j = 0; j < 6U; ++j)
+          message->payload.entries[i].subject_ids[j] = src->subject_ids[j];
+      }
+    subject_map_publish_call_t call = {
+      .code = SAKAMOTO_PRODUCT_INTERNAL_ERROR,
+    };
+    vapi_error_e rv = vapi_product_core_subject_map_publish (
+      session->context, message, subject_map_publish_reply, &call);
+    release_unsent_request (session, rv, call.called, message);
+    if (rv != VAPI_OK || !call.called)
+      {
+        session->connected = 0;
+        code = SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+        goto done;
+      }
+    last_call = call;
+    if (call.code != SAKAMOTO_PRODUCT_OK)
+      {
+        code = call.code;
+        goto done;
+      }
+    offset += chunk;
+  } while (offset < count);
+
+  code = SAKAMOTO_PRODUCT_OK;
+  if (out_active_revision) *out_active_revision = last_call.active_revision;
+  if (out_entry_count) *out_entry_count = last_call.entry_count;
 done:
   (void) session_unlock (session);
   return code;
