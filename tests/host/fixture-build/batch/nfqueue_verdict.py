@@ -59,6 +59,11 @@ prefix = r'''
 #include "sakamoto_product_observation.h"
 #include "adapters/root/product_root_dns_admission.h"
 #include "core/reject/product_reject_packet.h"
+typedef struct {
+  const uint8_t *data;
+  uint32_t length;
+  uint32_t wire_length;
+} product_packet_view_t;
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;
 typedef uint64_t u64; typedef unsigned long uword;
 typedef struct { u32 thread_index; } vlib_main_t;
@@ -72,6 +77,13 @@ typedef struct {
   u8 data[2048], opaque[sizeof(product_buffer_platform_metadata_t)], opaque2[56];
   int16_t current_data; u16 current_length;
 } vlib_buffer_t;
+static inline product_packet_view_t product_packet_view(
+  const vlib_buffer_t *buffer, const product_platform_packet_facts_t *platform) {
+  (void)platform;
+  uint32_t captured = buffer ? buffer->current_length : 0U;
+  product_packet_view_t v = { buffer ? (buffer->data + buffer->current_data) : NULL, captured, captured };
+  return v;
+}
 #include "adapters/root/product_root_receive_pool.h"
 #define PRODUCT_ROOT_NFQUEUE_MAX_LANES PRODUCT_ROOT_COMPLETION_MAX_LANES
 #define PRODUCT_ROOT_NFQUEUE_PENDING_CAPACITY PRODUCT_ROOT_COMPLETION_CAPACITY
@@ -952,6 +964,47 @@ static void verdict_batch_fast_path(void) {
     assert(lane->ct_fastpath_promotions == 1);
     assert(wire_lengths[0] == 40U && wire_lengths[1] == 32U && wire_lengths[2] == 32U);
     assert(batch_verdict_calls == 0); /* Packet 0 had set_mark=1 so packed per-ID used cleanly */
+  }
+  /* 11. C-P1-01: >128B TCP packet emits REJECT via product_packet_view (no silent
+   * degradation to DROP), while PRODUCT_COMPLETION_FRAGMENT_MEMBER suppresses REJECT. */
+  {
+    reset(2);
+    /* Build valid 256-byte IPv4 TCP packet (>128B) in both buffers[0] and buffers[1]. */
+    for (u32 i = 0; i < 2; ++i) {
+      memset(buffers[i].data, 0, 256);
+      buffers[i].current_data = 0;
+      buffers[i].current_length = 256;
+      buffers[i].data[0] = 0x45;
+      buffers[i].data[2] = 0x01; buffers[i].data[3] = 0x00; /* total length = 256 */
+      buffers[i].data[8] = 64; buffers[i].data[9] = 6; /* TCP */
+      buffers[i].data[12] = 10; buffers[i].data[15] = 1;
+      buffers[i].data[16] = 93; buffers[i].data[19] = 184;
+      buffers[i].data[20] = 0xc0; buffers[i].data[21] = 0x01; /* sport */
+      buffers[i].data[22] = 0x01; buffers[i].data[23] = 0xbb; /* dport 443 */
+      buffers[i].data[32] = 0x50; /* data offset 20B */
+      buffers[i].data[33] = 0x18; /* PSH+ACK */
+      completions[i].terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+      completions[i].runtime_drop_reason = PRODUCT_PACKET_DROP_POLICY_L4_REJECT;
+      lane->pending[i].completion.terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+      lane->pending[i].completion.runtime_drop_reason = PRODUCT_PACKET_DROP_POLICY_L4_REJECT;
+      product_root_buffer_platform_metadata_t pm = {0};
+      pm.platform.provenance = PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE;
+      pm.platform.direction = PRODUCT_PACKET_DIRECTION_OUTPUT;
+      memcpy(buffers[i].opaque, &pm, sizeof(pm));
+    }
+    /* Buffer 0: normal >128B TCP packet -> REJECT via NF_REPEAT + reject mark bit */
+    expected_marks[0] = PRODUCT_ROOT_REJECT_MARK_BIT;
+    /* Buffer 1: fragment member -> REJECT MUST be suppressed (stays NF_DROP) */
+    completions[1].flags = PRODUCT_COMPLETION_FRAGMENT_MEMBER;
+    lane->pending[1].completion.flags = PRODUCT_COMPLETION_FRAGMENT_MEMBER;
+    u32 idx[2] = { 0, 1 };
+    u8 ret[2] = { 0, 0 };
+    product_root_nfqueue_complete_batch_from_graph(&vm, idx, completions, 2, ret);
+    assert(ret[0] == 1 && ret[1] == 1);
+    assert(verdicts[0] == NF_REPEAT && verdicts[1] == NF_DROP);
+    assert(lane->reject_repeat_verdicts == 1U);
+    product_packet_view_t v0 = product_packet_view(&buffers[0], NULL);
+    assert(v0.length == 256U && product_reject_should_emit_for_root(v0.data, v0.length) == 1);
   }
 #endif
 }

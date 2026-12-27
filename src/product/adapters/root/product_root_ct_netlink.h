@@ -19,4 +19,11 @@
 int product_root_ct_netlink_clear_slot_mask (uint32_t slot_mask,
                                              uint32_t *flushed_entries_out);
 
+/* Testable fd-based helper for clearing one family's conntrack marks over
+ * caller-provided sockets (e.g. AF_UNIX SOCK_DGRAM socketpairs in host tests). */
+int product_root_ct_netlink_clear_family_on_fds (int dump_fd, int upd_fd,
+                                                 uint8_t family,
+                                                 uint32_t slot_mask,
+                                                 uint32_t *flushed_entries_out);
+
 #endif

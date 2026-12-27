@@ -179,12 +179,33 @@ product_fragment_error_emit (vlib_main_t *vm, vlib_node_runtime_t *node,
     {
       if (e.obligation.kind == PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE)
         {
-          intent = PRODUCT_PACKET_INTENT_PROCESSING_CAPACITY_BYPASS;
-          drop = PRODUCT_PACKET_DROP_NONE;
-          bypass = PRODUCT_PACKET_BYPASS_REASSEMBLY_RESOURCE;
-          product_fragment_counters (vm)->resource_bypasses++;
+          product_packet_graph_main_t *graph = &product_packet_graph_main;
+          int fail_closed =
+            __atomic_load_n (&graph->over_budget_fail_closed, __ATOMIC_ACQUIRE) != 0U
+            && __atomic_load_n (&graph->skimg2_has_l4_evasion_rules, __ATOMIC_ACQUIRE) != 0U;
+          if (fail_closed)
+            {
+              intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+              drop = PRODUCT_PACKET_DROP_REASSEMBLY_NO_RETURN;
+              bypass = PRODUCT_PACKET_BYPASS_NONE;
+              clib_atomic_fetch_add_relax (&graph->reassembly_fail_closed_drops, 1);
+            }
+          else
+            {
+              intent = PRODUCT_PACKET_INTENT_PROCESSING_CAPACITY_BYPASS;
+              drop = PRODUCT_PACKET_DROP_NONE;
+              bypass = PRODUCT_PACKET_BYPASS_REASSEMBLY_RESOURCE;
+              product_fragment_counters (vm)->resource_bypasses++;
+            }
         }
-      else drop = PRODUCT_PACKET_DROP_REASSEMBLY_NO_RETURN;
+      else
+        {
+          /* VPN TUN cannot bypass reassembly to forward raw fragments directly;
+           * resource exhaustion is inherently fail-closed and counted here. */
+          drop = PRODUCT_PACKET_DROP_REASSEMBLY_NO_RETURN;
+          clib_atomic_fetch_add_relax (
+            &product_packet_graph_main.reassembly_fail_closed_drops, 1);
+        }
     }
   product_fragment_emit (vm, node, bi, e, intent, drop, bypass);
 }
@@ -218,7 +239,22 @@ product_fragment_assemble (vlib_main_t *vm, vlib_node_runtime_t *node,
   u32 bi = first->buffer_index;
   vlib_buffer_t *b = vlib_get_buffer(vm, bi);
   product_fragment_envelope_t e = product_fragment_load(vm, bi);
+  if (first->key.family == 6) {
+    if (first->header_length < 48
+        || first->header_length > PRODUCT_FRAGMENT_IPV6_MAX_HEADER_BYTES
+        || first->previous_next_header >= first->header_length - 8) {
+      product_fragment_fail_bundle(vm, node, bundle, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
+      return;
+    }
+  } else if (first->header_length < 20) {
+    product_fragment_fail_bundle(vm, node, bundle, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
+    return;
+  }
   u32 header = first->header_length - (first->key.family == 6 ? 8 : 0);
+  if (bundle->total_length > 65535U - header) {
+    product_fragment_fail_bundle(vm, node, bundle, PRODUCT_REASSEMBLY_ERROR_MALFORMED);
+    return;
+  }
   u32 length = header + bundle->total_length;
   if (length > 65535 || length + b->current_data > vlib_buffer_get_default_data_size(vm)) {
     product_fragment_fail_bundle(vm, node, bundle, PRODUCT_REASSEMBLY_ERROR_RESOURCE);
@@ -328,6 +364,16 @@ product_fragment_expire (vlib_main_t *vm, vlib_node_runtime_t *node, int flush)
       flush ? PRODUCT_REASSEMBLY_ERROR_STOP : PRODUCT_REASSEMBLY_ERROR_TIMEOUT);
 }
 
+static inline u32
+product_fragment_result_to_error (product_fragment_result_t result)
+{
+  if (result == PRODUCT_FRAGMENT_CONTEXT_FULL)
+    return PRODUCT_REASSEMBLY_ERROR_CAPACITY;
+  if (result == PRODUCT_FRAGMENT_BUNDLE_FULL)
+    return PRODUCT_REASSEMBLY_ERROR_BUNDLE_CAPACITY;
+  return PRODUCT_REASSEMBLY_ERROR_FRAGMENT_CONFLICT;
+}
+
 VLIB_NODE_FN(product_fragment_input_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
@@ -366,9 +412,7 @@ VLIB_NODE_FN(product_fragment_input_node)
     if (result == PRODUCT_FRAGMENT_WAIT) continue;
     if (result == PRODUCT_FRAGMENT_COMPLETE) product_fragment_assemble(vm, node, &bundle);
     else product_fragment_fail_bundle(vm, node, &bundle,
-      result == PRODUCT_FRAGMENT_CONTEXT_FULL ? PRODUCT_REASSEMBLY_ERROR_CAPACITY :
-      result == PRODUCT_FRAGMENT_BUNDLE_FULL ? PRODUCT_REASSEMBLY_ERROR_BUNDLE_CAPACITY :
-      PRODUCT_REASSEMBLY_ERROR_FRAGMENT_CONFLICT);
+      product_fragment_result_to_error (result));
   }
   /* Expiry is deadline work, not a reason to keep an idle worker polling.
    * Preserve the existing 50 ms scan cadence while contexts are live. */

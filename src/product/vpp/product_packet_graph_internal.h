@@ -617,8 +617,16 @@ typedef struct
   u32 flow_allocated_capacity;
   u8 root_ct_fastpath_enabled;
   u8 root_ct_fastpath_degraded;
+  u8 over_budget_fail_closed;
+  u8 skimg2_has_domain_or_sni_rules;
+  u8 skimg2_has_l4_evasion_rules;
+  u8 linux_exe_map_refresh_pending;
+  int linux_exe_map_refresh_efd;
+  uword linux_exe_map_refresh_file_index;
   u32 root_ct_fastpath_slot_mask;
   u64 root_ct_fastpath_resets;
+  u64 sni_over_budget_drops;
+  u64 reassembly_fail_closed_drops;
   int (*ct_netlink_clear_override_fn) (uint32_t slot_mask, uint32_t *flushed_entries_out);
   product_policy_frame_telemetry_t *policy_worker_frame[PRODUCT_GRAPH_WORKERS];
   const product_skimg2_handle_t *skimg2_worker_pinned[PRODUCT_GRAPH_WORKERS + 1];
@@ -805,15 +813,19 @@ product_skimg2_identity_fill (const product_skimg2_handle_t *sk,
 static inline u32
 product_skimg2_main_slot (const product_packet_graph_main_t *graph)
 {
-  u32 n = graph->skimg2_slot.worker_count;
+  u32 n = __atomic_load_n (&graph->skimg2_slot.worker_count, __ATOMIC_ACQUIRE);
   return n > 0 ? (n - 1U) : 0U;
 }
 
 static inline const product_skimg2_handle_t *
 product_skimg2_pin_slot (product_packet_graph_main_t *graph, u32 slot)
 {
-  if (slot > PRODUCT_GRAPH_WORKERS)
-    slot = product_skimg2_main_slot (graph);
+  u32 limit = __atomic_load_n (&graph->skimg2_slot.worker_count, __ATOMIC_ACQUIRE);
+  if (limit == 0U || limit > (PRODUCT_GRAPH_WORKERS + 1U))
+    limit = PRODUCT_GRAPH_WORKERS + 1U;
+  ASSERT (slot < limit);
+  if (PREDICT_FALSE (slot >= limit))
+    return NULL;
   if (graph->skimg2_worker_pin_depth[slot] == 0)
     graph->skimg2_worker_pinned[slot] =
       product_skimg2_window_pin (&graph->skimg2_slot, slot);
@@ -824,8 +836,12 @@ product_skimg2_pin_slot (product_packet_graph_main_t *graph, u32 slot)
 static inline void
 product_skimg2_unpin_slot (product_packet_graph_main_t *graph, u32 slot)
 {
-  if (slot > PRODUCT_GRAPH_WORKERS)
-    slot = product_skimg2_main_slot (graph);
+  u32 limit = __atomic_load_n (&graph->skimg2_slot.worker_count, __ATOMIC_ACQUIRE);
+  if (limit == 0U || limit > (PRODUCT_GRAPH_WORKERS + 1U))
+    limit = PRODUCT_GRAPH_WORKERS + 1U;
+  ASSERT (slot < limit);
+  if (PREDICT_FALSE (slot >= limit))
+    return;
   ASSERT (graph->skimg2_worker_pin_depth[slot] != 0);
   if (--graph->skimg2_worker_pin_depth[slot] == 0)
     {

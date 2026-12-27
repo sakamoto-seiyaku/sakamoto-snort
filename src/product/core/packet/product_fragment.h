@@ -7,6 +7,13 @@
 #define PRODUCT_FRAGMENT_DEFAULT_CONTEXTS 64
 #define PRODUCT_FRAGMENT_DEFAULT_ORIGINALS 32
 #define PRODUCT_FRAGMENT_INDEX_NONE UINT32_MAX
+/* Shared IPv6 extension-header bounds aligned with product_packet.c (max 8
+ * extension headers, max 256 extension bytes after the 40-byte base IPv6 header;
+ * +8 bytes accounts for the Fragment Header removed during reassembly). */
+#define PRODUCT_IPV6_MAX_EXT_HEADERS 8U
+#define PRODUCT_IPV6_MAX_EXT_BYTES 256U
+#define PRODUCT_FRAGMENT_IPV6_MAX_EXT_HEADERS PRODUCT_IPV6_MAX_EXT_HEADERS
+#define PRODUCT_FRAGMENT_IPV6_MAX_HEADER_BYTES (40U + PRODUCT_IPV6_MAX_EXT_BYTES + 8U)
 
 /* Temporary datagram identity; never used as a FlowEntry key. */
 typedef struct {

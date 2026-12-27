@@ -1210,6 +1210,137 @@ int main(void) {
     free(hsnap);
     product_flow_runtime_destroy(hpool);
   }
+  /* M-P1-4: Unlocked subject upgrade (0 -> A) AND unlocked subject transition (A -> B)
+   * MUST update subject_id/subject_kind, invalidate cached decision & ct_fastpath_promoted,
+   * and set observation.subject_upgraded = 1. Locked subject MUST NOT be overwritten. */
+  {
+    product_flow_runtime_t *spool = NULL;
+    assert(product_flow_runtime_create(&spool, 0, 1, 88, 8) == 0);
+    product_worker_layout_t slayout = { .worker_count = 1 };
+    product_packet_facts_t sf = facts(4, 17, 443);
+    sf.source_port = 51001;
+    product_owner_assignment_t sa;
+    assert(product_owner_assign(&slayout, &sf, &sa) == PRODUCT_PACKET_OK);
+    product_flow_entry_observation_t so;
+    product_flow_policy_identity_t spol = { 88, 1, 1 };
+    /* 1. Create flow with subject_id = 0 (unlocked), commit cached decision + ct_fastpath_promoted. */
+    product_flow_entry_packet_t sp0 = {
+      .facts = &sf, .policy = spol, .uid = PRODUCT_FLOW_ENTRY_UID_UNKNOWN,
+      .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+      .packet_bytes = sf.packet_length, .timestamp = 1000
+    };
+    assert(product_flow_entry_observe(spool, &sa, &sp0, 0, &so) == 0 && so.created);
+    assert(product_flow_entry_set_decision(
+      spool, so.entry, &spol, PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT, 42, 7) == 0);
+    assert(product_flow_entry_mark_ct_fastpath_promoted(spool, so.slot, so.entry->incarnation) == 1);
+    assert(so.entry->decision == PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT
+           && so.entry->http.ct_fastpath_promoted == 1);
+    /* 2. Upgrade unlocked subject 0 -> A (0xaaa1): MUST invalidate decision & ct_fastpath_promoted. */
+    product_flow_entry_packet_t spA = sp0;
+    spA.subject_id = 0xaaa1ULL;
+    spA.subject_kind = 1U; /* UID */
+    spA.subject_flags = 0U; /* unlocked */
+    spA.timestamp = 1001;
+    assert(product_flow_entry_observe(spool, &sa, &spA, 0, &so) == 0);
+    assert(so.subject_upgraded == 1U);
+    assert(so.entry->subject_id == 0xaaa1ULL && so.entry->subject_kind == 1U);
+    assert(so.entry->decision == PRODUCT_FLOW_ENTRY_DECISION_NONE
+           && so.entry->http.ct_fastpath_promoted == 0);
+    /* 3. Re-commit decision, then switch unlocked subject A -> B (0xbbb2): MUST invalidate again! */
+    assert(product_flow_entry_set_decision(
+      spool, so.entry, &spol, PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT, 42, 7) == 0);
+    assert(product_flow_entry_mark_ct_fastpath_promoted(spool, so.slot, so.entry->incarnation) == 1);
+    product_flow_entry_packet_t spB = spA;
+    spB.subject_id = 0xbbb2ULL;
+    spB.subject_kind = 2U;
+    spB.subject_flags = 0U;
+    spB.timestamp = 1003;
+    assert(product_flow_entry_observe(spool, &sa, &spB, 0, &so) == 0);
+    assert(so.subject_upgraded == 1U);
+    assert(so.entry->subject_id == 0xbbb2ULL && so.entry->subject_kind == 2U);
+    assert(so.entry->decision == PRODUCT_FLOW_ENTRY_DECISION_NONE
+           && so.entry->http.ct_fastpath_promoted == 0);
+    /* 4. Lock subject C (0xccc3), commit decision, then verify D (0xddd4) does NOT overwrite locked subject. */
+    product_flow_entry_packet_t spC = spB;
+    spC.subject_id = 0xccc3ULL;
+    spC.subject_kind = 3U;
+    spC.subject_flags = PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
+    spC.timestamp = 1004;
+    assert(product_flow_entry_observe(spool, &sa, &spC, 0, &so) == 0);
+    assert(so.subject_upgraded == 1U && so.entry->subject_id == 0xccc3ULL);
+    assert(product_flow_entry_set_decision(
+      spool, so.entry, &spol, PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT, 42, 7) == 0);
+    product_flow_entry_packet_t spD = spC;
+    spD.subject_id = 0xddd4ULL;
+    spD.subject_flags = 0U;
+    spD.timestamp = 1005;
+    assert(product_flow_entry_observe(spool, &sa, &spD, 0, &so) == 0);
+    assert(so.subject_upgraded == 0U && so.entry->subject_id == 0xccc3ULL
+           && so.entry->decision == PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT);
+
+    /* 5. Standards R7 P1-2: Same subject_id unlocked S -> LOCKED S (same kind):
+     * MUST latch LOCKED while keeping cached decision, then reject later unlocked override. */
+    product_packet_facts_t sf_same = facts(4, 17, 443);
+    sf_same.source_port = 51002;
+    product_owner_assignment_t sa_same;
+    assert(product_owner_assign(&slayout, &sf_same, &sa_same) == PRODUCT_PACKET_OK);
+    product_flow_entry_packet_t sp_same = {
+      .facts = &sf_same, .policy = spol, .uid = 1000,
+      .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+      .packet_bytes = sf_same.packet_length, .timestamp = 2000,
+      .subject_id = 0xeee5ULL, .subject_kind = 1U, .subject_flags = 0U,
+    };
+    assert(product_flow_entry_observe(spool, &sa_same, &sp_same, 0, &so) == 0 && so.created);
+    assert((so.entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) == 0U);
+    assert(product_flow_entry_set_decision(
+      spool, so.entry, &spol, PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT, 55, 8) == 0);
+    sp_same.subject_flags = PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
+    sp_same.timestamp = 2001;
+    assert(product_flow_entry_observe(spool, &sa_same, &sp_same, 0, &so) == 0);
+    assert((so.entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U);
+    assert(so.subject_upgraded == 0U && so.entry->subject_id == 0xeee5ULL
+           && so.entry->subject_kind == 1U
+           && so.entry->decision == PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT);
+    /* Subsequent unlocked different subject MUST NOT overwrite locked S. */
+    sp_same.subject_id = 0xfff6ULL;
+    sp_same.subject_flags = 0U;
+    sp_same.timestamp = 2002;
+    assert(product_flow_entry_observe(spool, &sa_same, &sp_same, 0, &so) == 0);
+    assert(so.subject_upgraded == 0U && so.entry->subject_id == 0xeee5ULL);
+
+    /* 6. Standards R7 P1-2: Same subject_id unlocked S (kind=1) -> LOCKED S (kind=2):
+     * MUST latch LOCKED, update subject_kind, invalidate decision/ct_fastpath_promoted,
+     * set subject_upgraded=1, and reject later unlocked override. */
+    product_packet_facts_t sf_kind = facts(4, 17, 443);
+    sf_kind.source_port = 51003;
+    product_owner_assignment_t sa_kind;
+    assert(product_owner_assign(&slayout, &sf_kind, &sa_kind) == PRODUCT_PACKET_OK);
+    product_flow_entry_packet_t sp_kind = {
+      .facts = &sf_kind, .policy = spol, .uid = 1000,
+      .device_direction = PRODUCT_FLOW_ENTRY_DIRECTION_OUTPUT,
+      .packet_bytes = sf_kind.packet_length, .timestamp = 3000,
+      .subject_id = 0xeee7ULL, .subject_kind = 1U, .subject_flags = 0U,
+    };
+    assert(product_flow_entry_observe(spool, &sa_kind, &sp_kind, 0, &so) == 0 && so.created);
+    assert(product_flow_entry_set_decision(
+      spool, so.entry, &spol, PRODUCT_FLOW_ENTRY_DECISION_PASS_NEXT, 56, 9) == 0);
+    assert(product_flow_entry_mark_ct_fastpath_promoted(spool, so.slot, so.entry->incarnation) == 1);
+    sp_kind.subject_kind = 2U;
+    sp_kind.subject_flags = PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
+    sp_kind.timestamp = 3001;
+    assert(product_flow_entry_observe(spool, &sa_kind, &sp_kind, 0, &so) == 0);
+    assert((so.entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U);
+    assert(so.subject_upgraded == 1U && so.entry->subject_id == 0xeee7ULL
+           && so.entry->subject_kind == 2U
+           && so.entry->decision == PRODUCT_FLOW_ENTRY_DECISION_NONE
+           && so.entry->http.ct_fastpath_promoted == 0U);
+    sp_kind.subject_id = 0xfff8ULL;
+    sp_kind.subject_flags = 0U;
+    sp_kind.timestamp = 3002;
+    assert(product_flow_entry_observe(spool, &sa_kind, &sp_kind, 0, &so) == 0);
+    assert(so.subject_upgraded == 0U && so.entry->subject_id == 0xeee7ULL);
+    product_flow_runtime_destroy(spool);
+  }
   puts("S208/S209/S221 owner-local FlowRuntime, typed pool, TCP CT restore and HTTP rollback properties: PASS");
   return 0;
 }

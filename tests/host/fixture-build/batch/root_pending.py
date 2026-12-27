@@ -74,6 +74,18 @@ static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm,u32 index){
  assert(vm && index<4096);return &pending_fixture_buffers[index];
 }
 #define vlib_buffer_get_current(buffer) ((buffer)->data)
+typedef struct {
+  const uint8_t *data;
+  uint32_t length;
+  uint32_t wire_length;
+} product_packet_view_t;
+static inline product_packet_view_t product_packet_view(
+  const vlib_buffer_t *buffer, const product_platform_packet_facts_t *platform) {
+  (void)platform;
+  uint32_t captured = buffer ? buffer->current_length : 0U;
+  product_packet_view_t v = { buffer ? vlib_buffer_get_current(buffer) : NULL, captured, captured };
+  return v;
+}
 static void product_root_dns_adapter_admission_observe(vlib_main_t *vm,u64 token,
  const product_platform_packet_facts_t *platform,
  const product_root_dns_admission_facts_t *facts,u8 coverage,u8 delivery){

@@ -361,6 +361,66 @@ main (void)
   in[40] = 128; /* Echo Request */
   assert (product_reject_should_emit_for_root (in, 48) == 1);
 
-  printf ("product_reject_packet_test: all 13 cases passed\n");
+  /* 14. R2-P1-5: IPv4 and IPv6 first-fragment UDP (more_frags=1, offset=0) MUST NOT synthesize REJECT. */
+  len = build_ipv4_udp (in, v4_src, v4_dst, 40000, 443, 32);
+  write_be16 (in + 6, 0x2000); /* MF=1, offset=0 */
+  assert (product_reject_should_emit_for_root (in, len) == 0);
+  assert (product_reject_synthesize_ip_packet (in, len, out, sizeof (out)) == 0);
+
+  memset (in, 0, 40 + 8 + 8 + 16);
+  in[0] = 0x60;
+  write_be16 (in + 4, 32);
+  in[6] = 44; /* Fragment */
+  in[7] = 64;
+  memcpy (in + 8, v6_src, 16);
+  memcpy (in + 24, v6_dst, 16);
+  in[40] = 17; /* UDP */
+  write_be16 (in + 42, 0x0001); /* M=1, offset=0 */
+  write_be16 (in + 48, 40000);
+  write_be16 (in + 50, 443);
+  write_be16 (in + 52, 24);
+  assert (product_reject_should_emit_for_root (in, 72) == 0);
+  assert (product_reject_synthesize_ip_packet (in, 72, out, sizeof (out)) == 0);
+
+  /* 15. R2-P1-5: IPv6 with 7 and 8 extension headers (including AH=51, <=256B) MUST synthesize REJECT;
+   *     9 extension headers MUST be rejected. */
+  for (unsigned n_ext = 7; n_ext <= 9; ++n_ext)
+    {
+      size_t ext_total = (size_t) n_ext * 8U;
+      size_t pkt_len = 40U + ext_total + 20U;
+      memset (in, 0, pkt_len);
+      in[0] = 0x60;
+      write_be16 (in + 4, (uint16_t) (ext_total + 20U));
+      in[6] = 0; /* HBH */
+      in[7] = 64;
+      memcpy (in + 8, v6_src, 16);
+      memcpy (in + 24, v6_dst, 16);
+      for (unsigned e = 0; e < n_ext; ++e)
+        {
+          size_t off = 40U + (size_t) e * 8U;
+          in[off] = (e + 1U == n_ext) ? 6U : ((e == 3U) ? 51U : 60U); /* AH=51 on 4th hop, DSTOPTS otherwise */
+          in[off + 1] = 0U; /* 8 bytes for both DSTOPTS ((0+1)*8) and AH ((0+2)*4) */
+        }
+      size_t tcp_off = 40U + ext_total;
+      write_be16 (in + tcp_off + 0, 60000);
+      write_be16 (in + tcp_off + 2, 443);
+      write_be32 (in + tcp_off + 4, 12345);
+      in[tcp_off + 12] = 0x50;
+      in[tcp_off + 13] = 0x02; /* SYN */
+      out_len = product_reject_synthesize_ip_packet (in, pkt_len, out, sizeof (out));
+      if (n_ext <= 8)
+        {
+          assert (product_reject_should_emit_for_root (in, pkt_len) == 1);
+          assert (out_len == 60);
+          assert (read_be32 (out + 48) == 12346 && out[53] == 0x14);
+        }
+      else
+        {
+          assert (product_reject_should_emit_for_root (in, pkt_len) == 0);
+          assert (out_len == 0);
+        }
+    }
+
+  printf ("product_reject_packet_test: all 15 cases passed\n");
   return 0;
 }

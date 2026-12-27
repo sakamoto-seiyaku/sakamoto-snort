@@ -59,6 +59,8 @@ typedef struct {
   u8 api_identity[96];
   u8 vpp_revision[48];
   u8 policy_snapshot_identity[96];
+  uint32_t runtime_health_flags;
+  uint64_t queue_overflow_count;
 } vl_api_product_core_status_reply_t;
 typedef struct { int unused; } vl_api_product_core_status_t;
 typedef struct {
@@ -170,6 +172,8 @@ typedef struct {
   u64 policy_l4_typed_match_policy_key;
   u64 policy_l4_typed_match_probe_key;
   u64 policy_l4_last_evaluation_probe_key;
+  uint32_t runtime_health_flags;
+  uint64_t queue_overflow_count;
 } vl_api_product_core_diagnostics_reply_t;
 typedef struct { int unused; } vl_api_product_core_diagnostics_t;
 typedef struct {
@@ -214,4 +218,14 @@ typedef struct {
   u64 active_version;
   u32 entry_count;
 } vl_api_product_core_subject_map_publish_reply_t;
+typedef struct {
+  u64 expected_generation;
+  u8 enable;
+  u8 reserved[7];
+} vl_api_product_core_fail_closed_config_t;
+typedef struct {
+  int32_t retval;
+  u8 active_enabled;
+  u8 reserved[3];
+} vl_api_product_core_fail_closed_config_reply_t;
 #endif

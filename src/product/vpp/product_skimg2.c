@@ -104,6 +104,8 @@ typedef struct {
     uint8_t any_uid_bind_has_scope;
     uint8_t any_other_subject_has_scope;
     uint8_t has_forward_subjects;
+    uint8_t has_domain_or_sni_rules;
+    uint8_t has_l4_evasion_rules;
     uint8_t *bind_has_scope;
 } skimg2_aux_index_t;
 
@@ -710,6 +712,73 @@ static void extract_rule_fast_walk(const uint8_t *b, size_t *pos, int in_top_and
     }
 }
 
+static void scan_pred_safety_walk(const uint8_t *b, size_t *pos,
+                                  uint8_t *has_domain_or_sni,
+                                  uint8_t *has_l4_evasion) {
+    uint8_t op = b[(*pos)++];
+    switch (op) {
+    case SKIMG2_OP_TRUE:
+        return;
+    case SKIMG2_OP_AND:
+    case SKIMG2_OP_OR: {
+        uint8_t n = b[(*pos)++];
+        for (uint8_t i = 0; i < n; ++i)
+            scan_pred_safety_walk(b, pos, has_domain_or_sni, has_l4_evasion);
+        return;
+    }
+    case SKIMG2_OP_NOT:
+        scan_pred_safety_walk(b, pos, has_domain_or_sni, has_l4_evasion);
+        return;
+    case SKIMG2_OP_FAMILY:
+    case SKIMG2_OP_DIRECTION:
+        *pos += 1;
+        return;
+    case SKIMG2_OP_PROTOCOL:
+    case SKIMG2_OP_CT_STATE:
+    case SKIMG2_OP_FLOW_DIRECTION:
+        *has_l4_evasion = 1;
+        *pos += 1;
+        return;
+    case SKIMG2_OP_APP_PROTOCOL:
+        *has_l4_evasion = 1;
+        *pos += 2;
+        return;
+    case SKIMG2_OP_SNI_ABSENT:
+        *has_domain_or_sni = 1;
+        *has_l4_evasion = 1;
+        return;
+    case SKIMG2_OP_DOMAIN_SET:
+        *has_domain_or_sni = 1;
+        *has_l4_evasion = 1;
+        *pos += 4;
+        return;
+    case SKIMG2_OP_SRC_PORT_RANGE:
+    case SKIMG2_OP_DST_PORT_RANGE:
+        *has_l4_evasion = 1;
+        *pos += 4;
+        return;
+    case SKIMG2_OP_NETWORK_CTX:
+    case SKIMG2_OP_IFINDEX:
+    case SKIMG2_OP_SRC_IP_SET:
+    case SKIMG2_OP_DST_IP_SET:
+        *has_l4_evasion = 1;
+        *pos += 4;
+        return;
+    case SKIMG2_OP_SRC_CIDR4:
+    case SKIMG2_OP_DST_CIDR4:
+        *has_l4_evasion = 1;
+        *pos += 5;
+        return;
+    case SKIMG2_OP_SRC_CIDR6:
+    case SKIMG2_OP_DST_CIDR6:
+        *has_l4_evasion = 1;
+        *pos += 17;
+        return;
+    default:
+        return;
+    }
+}
+
 static void build_rule_fast(const skimg2_rule_t *r, const uint8_t *pred_buf,
                             skimg2_rule_fast_t *rf) {
     memset(rf, 0, sizeof(*rf));
@@ -742,7 +811,9 @@ static product_skimg_error_t verify_fd_streaming(
 
     product_skimg_error_t err = PRODUCT_SKIMG_OK;
     uint8_t *action_has_scope = NULL;
+    uint8_t *action_is_deny = NULL;
     uint8_t *rule_has_scope = NULL;
+    uint8_t *rule_is_enforce = NULL;
     skimg2_header_t hdr;
     if (!pread_all(fd, &hdr, sizeof(hdr), 0)) { err = PRODUCT_SKIMG_IO; goto out; }
     if (memcmp(hdr.magic, SKIMG2_MAGIC, 8) != 0) { err = PRODUCT_SKIMG_MAGIC; goto out; }
@@ -820,6 +891,10 @@ static product_skimg_error_t verify_fd_streaming(
         action_has_scope = calloc(action_count, 1);
         if (!action_has_scope) { err = PRODUCT_SKIMG_MEMORY; goto out; }
     }
+    if (action_count > 0) {
+        action_is_deny = calloc(action_count, 1);
+        if (!action_is_deny) { err = PRODUCT_SKIMG_MEMORY; goto out; }
+    }
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_ACTION].offset, dir_out[SKIMG2_SEC_ACTION].length);
     for (uint32_t i = 0; i < action_count; ++i) {
@@ -833,6 +908,11 @@ static product_skimg_error_t verify_fd_streaming(
             if (action_has_scope) action_has_scope[i] = 1;
             if (i == hdr.default_action_idx) aux_out->default_has_scope = 1;
         }
+        if (a.access == SKIMG2_ACCESS_DROP || a.access == SKIMG2_ACCESS_REJECT) {
+            if (action_is_deny) action_is_deny[i] = 1;
+            if (i == hdr.default_action_idx)
+                aux_out->has_l4_evasion_rules = 1;
+        }
     }
 
     /* 2. RULE + monotonic PRED_BYTES + monotonic RULE_NAMES (dual 256 KiB windows) */
@@ -844,6 +924,10 @@ static product_skimg_error_t verify_fd_streaming(
     if (any_action_scope && rule_count > 0) {
         rule_has_scope = calloc(rule_count, 1);
         if (!rule_has_scope) { err = PRODUCT_SKIMG_MEMORY; goto out; }
+    }
+    if (rule_count > 0) {
+        rule_is_enforce = calloc(rule_count, 1);
+        if (!rule_is_enforce) { err = PRODUCT_SKIMG_MEMORY; goto out; }
     }
     seq_win_init(&wa, fd, win_a, SKIMG2_WINDOW_BYTES,
                  dir_out[SKIMG2_SEC_RULE].offset, dir_out[SKIMG2_SEC_RULE].length);
@@ -871,6 +955,18 @@ static product_skimg_error_t verify_fd_streaming(
             if (!seq_win_read(&wb, pred_buf, r.pred_len)) { err = PRODUCT_SKIMG_IO; goto out; }
             err = validate_pred_bytes(pred_buf, r.pred_len);
             if (err) goto out;
+        }
+        if (r.mode == SKIMG2_MODE_ENFORCE) {
+            if (rule_is_enforce) rule_is_enforce[i] = 1;
+            if (r.pred_len) {
+                size_t spos = 0;
+                scan_pred_safety_walk(pred_buf, &spos,
+                                      &aux_out->has_domain_or_sni_rules,
+                                      &aux_out->has_l4_evasion_rules);
+            }
+            if ((action_has_scope && action_has_scope[r.action_idx])
+                || (action_is_deny && action_is_deny[r.action_idx]))
+                aux_out->has_l4_evasion_rules = 1;
         }
         if (aux_out->rule_fast)
             build_rule_fast(&r, pred_buf, &aux_out->rule_fast[i]);
@@ -916,6 +1012,7 @@ static product_skimg_error_t verify_fd_streaming(
         }
         uint32_t prev_ridx = 0;
         uint8_t this_bind_has_scope = 0;
+        uint8_t this_bind_has_enforce = 0;
         for (uint32_t j = 0; j < b.ref_count; ++j) {
             uint32_t ridx;
             if (!seq_win_read(&wb, &ridx, sizeof(ridx))) { err = PRODUCT_SKIMG_IO; goto out; }
@@ -924,7 +1021,15 @@ static product_skimg_error_t verify_fd_streaming(
             prev_ridx = ridx;
             if (rule_has_scope && rule_has_scope[ridx])
                 this_bind_has_scope = 1;
+            if (rule_is_enforce && rule_is_enforce[ridx])
+                this_bind_has_enforce = 1;
         }
+        if (this_bind_has_enforce &&
+            (b.subject_kind == SKIMG2_SUBJECT_APP
+             || b.subject_kind == SKIMG2_SUBJECT_UID
+             || b.subject_kind == SKIMG2_SUBJECT_DEVICE
+             || b.subject_kind == SKIMG2_SUBJECT_SUBNET))
+            aux_out->has_l4_evasion_rules = 1;
         if (b.subject_kind == SKIMG2_SUBJECT_DEVICE || b.subject_kind == SKIMG2_SUBJECT_SUBNET)
             aux_out->has_forward_subjects = 1;
         if (this_bind_has_scope) {
@@ -1116,7 +1221,9 @@ static product_skimg_error_t verify_fd_streaming(
 
 out:
     free(action_has_scope);
+    free(action_is_deny);
     free(rule_has_scope);
+    free(rule_is_enforce);
     free(win_a);
     free(win_b);
     if (err != PRODUCT_SKIMG_OK)
@@ -1436,6 +1543,12 @@ uint32_t product_skimg2_rule_count(const product_skimg2_handle_t *h) {
 int product_skimg2_has_forward_subjects(const product_skimg2_handle_t *h) {
     return h ? (int)h->aux.has_forward_subjects : 0;
 }
+int product_skimg2_has_domain_or_sni_rules(const product_skimg2_handle_t *h) {
+    return h ? (int)h->aux.has_domain_or_sni_rules : 0;
+}
+int product_skimg2_has_l4_evasion_rules(const product_skimg2_handle_t *h) {
+    return h ? (int)h->aux.has_l4_evasion_rules : 0;
+}
 uint32_t product_skimg2_bind_count(const product_skimg2_handle_t *h) {
     return h ? h->secs[SKIMG2_SEC_BIND].count : 0;
 }
@@ -1549,8 +1662,34 @@ void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count
     memset(slot, 0, sizeof(*slot));
     if (worker_count == 0 || worker_count > SKIMG2_MAX_WORKERS)
         worker_count = SKIMG2_MAX_WORKERS;
-    slot->worker_count = worker_count;
+    __atomic_store_n(&slot->worker_count, worker_count, __ATOMIC_RELEASE);
     slot->slot_id = atomic_fetch_add_explicit(&skimg2_next_slot_id, 1ULL, memory_order_relaxed);
+}
+
+static int skimg2_all_workers_quiesced(const product_skimg2_slot_t *slot);
+static int skimg2_slot_reset_scopes_mode(product_skimg2_slot_t *slot, uint8_t target_mode);
+
+int product_skimg2_slot_sync_worker_count(product_skimg2_slot_t *slot,
+                                          uint32_t worker_count) {
+    if (!slot) return PRODUCT_SKIMG_ARGUMENT;
+    if (worker_count == 0 || worker_count > SKIMG2_MAX_WORKERS)
+        worker_count = SKIMG2_MAX_WORKERS;
+    product_skimg2_slot_collect(slot);
+    if (!skimg2_all_workers_quiesced(slot))
+        return PRODUCT_SKIMG2_BUSY;
+    uint32_t prev_wc = __atomic_load_n(&slot->worker_count, __ATOMIC_ACQUIRE);
+    if (prev_wc == worker_count)
+        return PRODUCT_SKIMG_OK;
+    __atomic_store_n(&slot->worker_count, worker_count, __ATOMIC_RELEASE);
+    product_skimg2_handle_t *cur = __atomic_load_n(&slot->current, __ATOMIC_ACQUIRE);
+    if (cur && cur->scope_count > 0 && cur->scope_worker_count != worker_count) {
+        int rc = skimg2_slot_reset_scopes_mode(slot, slot->allow_scope_lease);
+        if (rc != PRODUCT_SKIMG_OK) {
+            __atomic_store_n(&slot->worker_count, prev_wc, __ATOMIC_RELEASE);
+            return rc;
+        }
+    }
+    return PRODUCT_SKIMG_OK;
 }
 
 static int skimg2_alloc_handle_scopes(product_skimg2_handle_t *next,
@@ -1566,7 +1705,8 @@ static int skimg2_init_allocated_scopes(product_skimg2_handle_t *next,
                                         uint64_t new_epoch);
 
 static int skimg2_all_workers_quiesced(const product_skimg2_slot_t *slot) {
-    uint32_t n = slot->worker_count ? slot->worker_count : SKIMG2_MAX_WORKERS;
+    uint32_t wc = __atomic_load_n(&slot->worker_count, __ATOMIC_ACQUIRE);
+    uint32_t n = wc ? wc : SKIMG2_MAX_WORKERS;
     for (uint32_t i = 0; i < n; ++i) {
         if (__atomic_load_n(&slot->pins[i].pinned_epoch, __ATOMIC_SEQ_CST) != 0ULL)
             return 0;
@@ -1590,7 +1730,8 @@ static int skimg2_slot_reset_scopes_mode(product_skimg2_slot_t *slot, uint8_t ta
         slot->allow_scope_lease = target_mode;
         return PRODUCT_SKIMG_OK;
     }
-    uint32_t wc = slot->worker_count ? slot->worker_count : SKIMG2_MAX_WORKERS;
+    uint32_t wc = __atomic_load_n(&slot->worker_count, __ATOMIC_ACQUIRE);
+    if (!wc) wc = SKIMG2_MAX_WORKERS;
 
     /* Fast, allocation-free in-place reset when target_mode == 0 (Root CAS) and
      * cur->scopes is already allocated, OR when target_mode matches and existing
@@ -1718,7 +1859,8 @@ int product_skimg2_slot_is_active(product_skimg2_slot_t *slot) {
 static int retired_reclaimable(const product_skimg2_slot_t *slot) {
     if (!slot->retired) return 1;
     uint64_t ret_ep = slot->retired_epoch;
-    uint32_t n = slot->worker_count ? slot->worker_count : SKIMG2_MAX_WORKERS;
+    uint32_t wc = __atomic_load_n(&slot->worker_count, __ATOMIC_ACQUIRE);
+    uint32_t n = wc ? wc : SKIMG2_MAX_WORKERS;
     for (uint32_t i = 0; i < n; ++i) {
         uint64_t pe = __atomic_load_n(&slot->pins[i].pinned_epoch, __ATOMIC_SEQ_CST);
         if (pe != 0 && pe <= ret_ep) return 0;
@@ -1857,7 +1999,8 @@ static int skimg2_slot_publish_internal(product_skimg2_slot_t *slot,
             return PRODUCT_SKIMG_STALE;
     }
     uint64_t new_epoch = slot->published_epoch + 1;
-    uint32_t wc = slot->worker_count ? slot->worker_count : SKIMG2_MAX_WORKERS;
+    uint32_t wc = __atomic_load_n(&slot->worker_count, __ATOMIC_ACQUIRE);
+    if (!wc) wc = SKIMG2_MAX_WORKERS;
 
     /* Allocate scope/local tables BEFORE capturing start_ns or mutating slot. */
     sk_resource_scope_t *scopes = NULL;
@@ -1977,7 +2120,8 @@ void product_skimg2_slot_destroy(product_skimg2_slot_t *slot) {
 
 const product_skimg2_handle_t *product_skimg2_window_pin(
     product_skimg2_slot_t *slot, uint32_t worker_index) {
-    if (!slot || worker_index >= slot->worker_count || worker_index >= SKIMG2_MAX_WORKERS)
+    uint32_t wc = slot ? __atomic_load_n(&slot->worker_count, __ATOMIC_ACQUIRE) : 0U;
+    if (!slot || worker_index >= wc || worker_index >= SKIMG2_MAX_WORKERS)
         return NULL;
     /* Announce conservative epoch <= current published_epoch before loading current.
      * Using 1 before reading published_epoch guarantees any concurrent retirement
@@ -1994,7 +2138,8 @@ const product_skimg2_handle_t *product_skimg2_window_pin(
 
 void product_skimg2_window_unpin(product_skimg2_slot_t *slot,
                                  uint32_t worker_index) {
-    if (!slot || worker_index >= slot->worker_count || worker_index >= SKIMG2_MAX_WORKERS)
+    uint32_t wc = slot ? __atomic_load_n(&slot->worker_count, __ATOMIC_ACQUIRE) : 0U;
+    if (!slot || worker_index >= wc || worker_index >= SKIMG2_MAX_WORKERS)
         return;
     __atomic_store_n(&slot->pins[worker_index].pinned_epoch, 0ULL, __ATOMIC_RELEASE);
 }
@@ -2442,37 +2587,52 @@ static inline void ensure_dst_ip_sets(eval_ctx_t *ctx) {
     }
 }
 
-static int eval_pred_step(const uint8_t *b, size_t *pos, eval_ctx_t *ctx) {
+static int eval_pred_step(const uint8_t *b, size_t *pos, eval_ctx_t *ctx,
+                          uint8_t *out_dom_unk) {
     const product_skimg2_packet_t *pkt = ctx->pkt;
     uint8_t op = b[(*pos)++];
+    *out_dom_unk = 0;
     switch (op) {
     case SKIMG2_OP_TRUE:
         return TRI_TRUE;
     case SKIMG2_OP_AND: {
         uint8_t n = b[(*pos)++];
         int acc = TRI_TRUE;
+        uint8_t any_dom_unk = 0;
         for (uint8_t i = 0; i < n; ++i) {
-            int v = eval_pred_step(b, pos, ctx);
+            uint8_t sub_dom = 0;
+            int v = eval_pred_step(b, pos, ctx, &sub_dom);
+            if (v == TRI_UNKNOWN && sub_dom) any_dom_unk = 1;
             if (acc == TRI_FALSE || v == TRI_FALSE) acc = TRI_FALSE;
             else if (acc == TRI_TRUE && v == TRI_TRUE) acc = TRI_TRUE;
             else acc = TRI_UNKNOWN;
         }
+        *out_dom_unk = (acc == TRI_UNKNOWN) ? any_dom_unk : 0;
         return acc;
     }
     case SKIMG2_OP_OR: {
         uint8_t n = b[(*pos)++];
         int acc = TRI_FALSE;
+        uint8_t any_dom_unk = 0;
         for (uint8_t i = 0; i < n; ++i) {
-            int v = eval_pred_step(b, pos, ctx);
+            uint8_t sub_dom = 0;
+            int v = eval_pred_step(b, pos, ctx, &sub_dom);
+            if (v == TRI_UNKNOWN && sub_dom) any_dom_unk = 1;
             if (acc == TRI_TRUE || v == TRI_TRUE) acc = TRI_TRUE;
             else if (acc == TRI_FALSE && v == TRI_FALSE) acc = TRI_FALSE;
             else acc = TRI_UNKNOWN;
         }
+        *out_dom_unk = (acc == TRI_UNKNOWN) ? any_dom_unk : 0;
         return acc;
     }
     case SKIMG2_OP_NOT: {
-        int v = eval_pred_step(b, pos, ctx);
-        return v == TRI_TRUE ? TRI_FALSE : (v == TRI_FALSE ? TRI_TRUE : TRI_UNKNOWN);
+        uint8_t sub_dom = 0;
+        int v = eval_pred_step(b, pos, ctx, &sub_dom);
+        if (v == TRI_UNKNOWN) {
+            *out_dom_unk = sub_dom;
+            return TRI_UNKNOWN;
+        }
+        return v == TRI_TRUE ? TRI_FALSE : TRI_TRUE;
     }
     case SKIMG2_OP_FAMILY: {
         uint8_t f = b[(*pos)++];
@@ -2554,11 +2714,17 @@ static int eval_pred_step(const uint8_t *b, size_t *pos, eval_ctx_t *ctx) {
         return (id < 64 && ((pkt->protocol_set >> id) & 1ULL)) ? TRI_TRUE : TRI_FALSE;
     }
     case SKIMG2_OP_SNI_ABSENT:
-        if (pkt->sni_result == 0) return TRI_UNKNOWN;
+        if (pkt->sni_result == 0) {
+            *out_dom_unk = 1;
+            return TRI_UNKNOWN;
+        }
         return pkt->sni_result == 2 ? TRI_TRUE : TRI_FALSE;
     case SKIMG2_OP_DOMAIN_SET: {
         uint32_t id; memcpy(&id, b + *pos, 4); *pos += 4;
-        if (!pkt->domain_available) return TRI_UNKNOWN;
+        if (!pkt->domain_available) {
+            *out_dom_unk = 1;
+            return TRI_UNKNOWN;
+        }
         ensure_dom_sets(ctx);
         if (set_contains(ctx->dom_sets, ctx->dom_count, id)) return TRI_TRUE;
         return ctx->dom_overflow ? TRI_UNKNOWN : TRI_FALSE;
@@ -2739,6 +2905,7 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
     uint32_t rfast_count = rfast ? h->aux.rule_fast_count : 0;
     int saw_higher_defer = 0;
     int saw_shadow_defer = 0;
+    int saw_domain_unknown = 0;
 
     for (;;) {
         uint32_t min_ridx;
@@ -2793,6 +2960,7 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
 
         out->evaluated_rules++;
         int tri;
+        uint8_t rule_domain_unknown = 0;
         if (rf) {
             if (rf->req_family && pkt->family != 0 && pkt->family != rf->req_family)
                 continue;
@@ -2825,11 +2993,13 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
         tri = TRI_TRUE;
         if (r->pred_len) {
             size_t pos = 0;
-            tri = eval_pred_step(preds + r->pred_off, &pos, &ctx);
+            tri = eval_pred_step(preds + r->pred_off, &pos, &ctx, &rule_domain_unknown);
         }
 
     have_tri:
         if (tri == TRI_UNKNOWN) {
+            if (r_mode == SKIMG2_MODE_ENFORCE && rule_domain_unknown)
+                saw_domain_unknown = 1;
             if (pkt->position == SKIMG2_POS_PRE) {
                 if (r_mode == SKIMG2_MODE_ENFORCE) saw_higher_defer = 1;
                 else saw_shadow_defer = 1;
@@ -2856,12 +3026,14 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
         if (pkt->position == SKIMG2_POS_PRE && saw_higher_defer) {
             out->deferred_to_post = 1;
             out->shadow_deferred = (uint8_t)(saw_shadow_defer != 0);
+            out->domain_unknown_before_winner = (uint8_t)(saw_domain_unknown != 0);
             out->action = default_action(h);
             return;
         }
 
         out->matched = 1;
         out->shadow_deferred = (uint8_t)(pkt->position == SKIMG2_POS_PRE && saw_shadow_defer);
+        out->domain_unknown_before_winner = (uint8_t)(saw_domain_unknown != 0);
         out->rule_id = rw->rule_id;
         out->rule_idx = min_ridx;
         out->winner_rank = rw->winner_rank;
@@ -2872,6 +3044,7 @@ static void skimg2_eval_impl(const product_skimg2_handle_t *h,
 
     out->deferred_to_post = (uint8_t)(pkt->position == SKIMG2_POS_PRE && saw_higher_defer);
     out->shadow_deferred = (uint8_t)(pkt->position == SKIMG2_POS_PRE && saw_shadow_defer);
+    out->domain_unknown_before_winner = (uint8_t)(saw_domain_unknown != 0);
     out->action = default_action(h);
 }
 

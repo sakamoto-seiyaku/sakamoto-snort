@@ -923,6 +923,9 @@ product_packet_graph_dns_assoc_qualify_fallback (
 {
   if (!graph || !graph->dns_assoc[0] || !lease || !snapshot || !snapshot->dns_bank || !out)
     return 0;
+  /* Never apply local host DNS-IP associations to FORWARD transit flows. */
+  if (lease->platform.direction == PRODUCT_PACKET_DIRECTION_FORWARD)
+    return 0;
   if (!(snapshot->dns_bank->dns.reserved2 & SAKAMOTO_DNS_CONFIG_FLAG_ASSOC_ENFORCEMENT))
     return 0;
   if (lease->platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_DNS_RETURN

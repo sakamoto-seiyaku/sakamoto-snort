@@ -113,6 +113,13 @@ int product_linux_sock_diag_set_exe_map (
   const product_linux_exe_map_entry_t *entries,
   uint32_t count);
 
+/* Register an optional datapath invalidation callback invoked whenever exe_map
+ * is updated (used by the packet graph to invalidate/swap Root ct-fastpath). */
+typedef void (*product_linux_sock_diag_exe_map_hook_fn) (void *ctx);
+void product_linux_sock_diag_set_exe_map_hook (
+  product_linux_sock_diag_exe_map_hook_fn fn,
+  void *ctx);
+
 /* Reload exe_path -> canonical subject mappings from an atomic TSV file. */
 int product_linux_sock_diag_load_exe_map_file (const char *path);
 
@@ -152,6 +159,7 @@ int product_linux_sock_diag_resolve_sync_for_test (
   uint64_t *out_subject_id,
   char *out_canonical,
   size_t out_canonical_cap);
+uint32_t product_linux_sock_diag_tcp_exact_states_mask_for_test (void);
 
 #ifdef __cplusplus
 }

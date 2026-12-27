@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -65,67 +66,213 @@ static int random_bytes(void *unused,unsigned char *bytes,size_t size)
   }
   return 0;
 }
-static int certificate(product_dns_tls_owner_t *owner,const unsigned char *bytes,size_t size)
+static unsigned count_anchors(const product_dns_tls_owner_t *owner)
 {
-  int result=mbedtls_x509_crt_parse(&owner->anchors,bytes,size);
   unsigned count=0;
   for(const mbedtls_x509_crt *p=&owner->anchors;p&&p->version;p=p->next)
     ++count;
+  return count;
+}
+static int certificate(product_dns_tls_owner_t *owner,const unsigned char *bytes,size_t size)
+{
+  if(owner->certificates>=PRODUCT_DNS_TLS_TRUST_CERTIFICATES)return 0;
+  int result=mbedtls_x509_crt_parse(&owner->anchors,bytes,size);
+  unsigned count=count_anchors(owner);
   /* A partial upstream parse may already have appended valid certificates.
    * Count it before returning failure so a directory cannot retain unreported
    * anchors or evade the certificate bound after a partial bundle error. */
   owner->certificates=count;
   return !result&&count<=PRODUCT_DNS_TLS_TRUST_CERTIFICATES;
 }
-static int trust_file(product_dns_tls_owner_t *owner,int directory,const char *name,size_t *total)
+static int is_controlled_system_ca_path(const char *resolved)
 {
-  int fd=openat(directory,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);if(fd<0)return 0;
+  static const char *const prefixes[]={
+    "/etc/ssl/",
+    "/etc/pki/",
+    "/etc/ca-certificates/",
+    "/usr/share/ca-certificates/",
+    "/usr/share/pki/",
+    "/var/lib/ca-certificates/",
+    "/system/etc/security/cacerts/",
+    "/apex/com.android.conscrypt/cacerts/",
+  };
+  if(!resolved||resolved[0]!='/')return 0;
+  for(size_t i=0;i<sizeof(prefixes)/sizeof(prefixes[0]);++i){
+    size_t n=strlen(prefixes[i]);
+    if(!strncmp(resolved,prefixes[i],n))return 1;
+  }
+  return 0;
+}
+static int open_trust_fd(int directory,const char *name,int allow_system_symlink)
+{
+  if(directory==AT_FDCWD&&allow_system_symlink){
+    char resolved[PATH_MAX];
+    if(!realpath(name,resolved)||!is_controlled_system_ca_path(resolved))return -1;
+    return open(resolved,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  }
+  return openat(directory,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+}
+enum {
+  TRUST_FILE_MISSING = 0,       /* File absent/unreadable/non-regular/empty: safe to try next. */
+  TRUST_FILE_LOADED = 1,        /* Loaded >= 1 valid certificate within all limits. */
+  TRUST_FILE_NO_VALID_CERT = 2, /* Readable file with no supported certs and no limit violation. */
+  TRUST_FILE_FATAL = -1,        /* Capacity/byte/cert/heap limit exceeded or I/O error -> fail closed. */
+};
+
+static int trust_file_ex(product_dns_tls_owner_t *owner,int directory,const char *name,
+                         size_t *total,int allow_system_symlink,int skip_unsupported_pem)
+{
+  int fd=open_trust_fd(directory,name,allow_system_symlink);if(fd<0)return TRUST_FILE_MISSING;
   struct stat st;
-  if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<=0||
-      (uint64_t)st.st_size>PRODUCT_DNS_TLS_TRUST_INPUT_BYTES-*total){close(fd);return 0;}
-  unsigned char bytes[PRODUCT_DNS_TLS_CERTIFICATE_BYTES+1];size_t at=0;
-  /* System roots are individual bounded PEM/DER certificates. Host's ordinary
-   * CA bundle is streamed one PEM at a time under the same total input cap. */
-  int bundle=st.st_size>PRODUCT_DNS_TLS_CERTIFICATE_BYTES,good=1;
-  if(bundle){
-    unsigned char block[4096];ssize_t n;
-    while((n=read(fd,block,sizeof(block)))>0){
-      *total+=n;
+  if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<=0){close(fd);return TRUST_FILE_MISSING;}
+  if(*total>PRODUCT_DNS_TLS_TRUST_INPUT_BYTES||
+      (uint64_t)st.st_size>PRODUCT_DNS_TLS_TRUST_INPUT_BYTES-*total){
+    close(fd);return TRUST_FILE_FATAL;
+  }
+  unsigned char *bytes=malloc(PRODUCT_DNS_TLS_CERTIFICATE_BYTES+1U);
+  if(!bytes){close(fd);return TRUST_FILE_FATAL;}
+  size_t at=0;
+  unsigned before=owner->certificates;
+  /* Stream PEM bundles certificate-by-certificate so a single unsupported
+   * algorithm/curve (e.g. P-521, Brainpool, Ed25519 in distro bundles) is
+   * skipped without aborting the entire system trust store. Global capacity
+   * exhaustion (memory budget, certificate cap, input byte cap) always fails
+   * closed with TRUST_FILE_FATAL. */
+  int fatal=0,saw_pem=0,in_pem=0,skip_oversized=0;
+  if(skip_unsupported_pem||st.st_size>PRODUCT_DNS_TLS_CERTIFICATE_BYTES){
+    unsigned char block[4096];ssize_t n=0;
+    for(;;){
+      size_t remain=PRODUCT_DNS_TLS_TRUST_INPUT_BYTES-*total;
+      if(remain==0){
+        /* Exact 2 MiB boundary: succeed if at EOF, fail closed if more bytes follow. */
+        unsigned char extra=0;
+        do n=read(fd,&extra,1); while(n<0&&errno==EINTR);
+        if(n!=0)fatal=1;
+        break;
+      }
+      size_t want=remain<sizeof(block)?remain:sizeof(block);
+      do n=read(fd,block,want); while(n<0&&errno==EINTR);
+      if(n<0){fatal=1;break;}
+      if(n==0)break;
+      *total+=(size_t)n;
       for(ssize_t i=0;i<n;++i){
-        if(at==PRODUCT_DNS_TLS_CERTIFICATE_BYTES){good=0;break;}
-        bytes[at++]=block[i];bytes[at]=0;
-        if(block[i]=='\n'&&strstr((const char *)bytes,"-----END CERTIFICATE-----")){
-          if(!certificate(owner,bytes,at+1)){good=0;break;}at=0;
+        unsigned char ch=block[i];
+        if(skip_oversized){
+          if(ch=='\n')skip_oversized=0;
+          continue;
+        }
+        if(at==PRODUCT_DNS_TLS_CERTIFICATE_BYTES){
+          if(skip_unsupported_pem){at=0;in_pem=0;skip_oversized=1;continue;}
+          fatal=1;break;
+        }
+        bytes[at++]=ch;bytes[at]=0;
+        if(ch=='\n'){
+          if(!in_pem&&strstr((const char *)bytes,"-----BEGIN CERTIFICATE-----")){
+            const char *begin=strstr((const char *)bytes,"-----BEGIN CERTIFICATE-----");
+            size_t tail=(size_t)((const char *)bytes+at-begin);
+            memmove(bytes,begin,tail);at=tail;bytes[at]=0;
+            in_pem=1;saw_pem=1;
+          }else if(!in_pem){
+            /* Discard OpenSSL comment/metadata lines outside PEM blocks. */
+            at=0;
+          }else if(strstr((const char *)bytes,"-----END CERTIFICATE-----")){
+            if(owner->certificates>=PRODUCT_DNS_TLS_TRUST_CERTIFICATES){
+              fatal=1;at=0;in_pem=0;break;
+            }
+            int parsed=certificate(owner,bytes,at+1);
+            if(!parsed){
+              if(owner->trust.rejected||owner->certificates>=PRODUCT_DNS_TLS_TRUST_CERTIFICATES){
+                fatal=1;at=0;in_pem=0;break;
+              }
+              if(!skip_unsupported_pem){fatal=1;break;}
+            }
+            at=0;in_pem=0;
+          }
         }
       }
-      if(!good)break;
+      if(fatal||owner->trust.rejected)break;
     }
-    if(n<0)good=0;
-    if(at){for(size_t i=0;i<at;++i)if(bytes[i]!='\r'&&bytes[i]!='\n'&&bytes[i]!=' '&&bytes[i]!='\t')good=0;}
+    if(owner->trust.rejected)fatal=1;
+    if(!fatal&&in_pem&&strstr((const char *)bytes,"-----END CERTIFICATE-----")){
+      /* Handle final PEM block without trailing newline. */
+      if(owner->certificates>=PRODUCT_DNS_TLS_TRUST_CERTIFICATES)fatal=1;
+      else{
+        int parsed=certificate(owner,bytes,at+1);
+        if(!parsed&&(owner->trust.rejected||owner->certificates>=PRODUCT_DNS_TLS_TRUST_CERTIFICATES
+                     ||!skip_unsupported_pem))
+          fatal=1;
+      }
+      at=0;in_pem=0;
+    }
+    if(!fatal&&!saw_pem&&at>0&&!skip_unsupported_pem)fatal=1;
+    if(!fatal&&skip_unsupported_pem&&!saw_pem&&st.st_size<=PRODUCT_DNS_TLS_CERTIFICATE_BYTES){
+      /* Small DER file in a directory/fallback path. */
+      if(lseek(fd,0,SEEK_SET)==0){
+        at=0;
+        while(at<(size_t)st.st_size){
+          do n=read(fd,bytes+at,(size_t)st.st_size-at); while(n<0&&errno==EINTR);
+          if(n<=0)break;
+          at+=(size_t)n;
+        }
+        bytes[at]=0;
+        if(at==(size_t)st.st_size){
+          if(owner->certificates>=PRODUCT_DNS_TLS_TRUST_CERTIFICATES)fatal=1;
+          else if(!certificate(owner,bytes,at)
+                  &&(owner->trust.rejected||owner->certificates>=PRODUCT_DNS_TLS_TRUST_CERTIFICATES))
+            fatal=1;
+        }
+      }
+    }
   }else{
-    ssize_t n;
-    while(at<(size_t)st.st_size&&(n=read(fd,bytes+at,(size_t)st.st_size-at))>0)at+=n;
+    ssize_t n=0;
+    while(at<(size_t)st.st_size){
+      do n=read(fd,bytes+at,(size_t)st.st_size-at); while(n<0&&errno==EINTR);
+      if(n<=0)break;
+      at+=(size_t)n;
+    }
     bytes[at]=0;*total+=at;
-    good=at==(size_t)st.st_size&&certificate(owner,bytes,
-      at+(at>=10&&!memcmp(bytes,"-----BEGIN",10)));
+    if(at!=(size_t)st.st_size||!certificate(owner,bytes,
+      at+(at>=10&&!memcmp(bytes,"-----BEGIN",10))))
+      fatal=1;
   }
-  close(fd);return good;
+  free(bytes);
+  close(fd);
+  if(fatal||owner->trust.rejected)return TRUST_FILE_FATAL;
+  return owner->certificates>before?TRUST_FILE_LOADED:TRUST_FILE_NO_VALID_CERT;
 }
-static int trust_directory(product_dns_tls_owner_t *owner,const char *path)
+static int trust_directory_ex(product_dns_tls_owner_t *owner,const char *path,
+                              int allow_system_symlink,int skip_unsupported_pem)
 {
-  int fd=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);if(fd<0)return 0;
-  DIR *dir=fdopendir(fd);if(!dir){close(fd);return 0;}
-  size_t total=0;unsigned examined=0;int good=1;struct dirent *entry;
+  int fd=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|(allow_system_symlink?0:O_NOFOLLOW));
+  if(fd<0)return TRUST_FILE_MISSING;
+  DIR *dir=fdopendir(fd);if(!dir){close(fd);return TRUST_FILE_MISSING;}
+  size_t total=0;unsigned examined=0;int fatal=0;struct dirent *entry;
   while((entry=readdir(dir))){
     if(entry->d_name[0]=='.')continue;
-    if(++examined>512){good=0;break;}
+    if(++examined>PRODUCT_DNS_TLS_TRUST_CERTIFICATES){fatal=1;break;}
     /* Directory inputs must all be CA files, not an arbitrary filesystem tree.
-     * Unsupported/invalid individual system anchors remain unavailable. */
-    unsigned before=owner->certificates;
-    if(!trust_file(owner,fd,entry->d_name,&total)&&owner->certificates!=before){good=0;break;}
-    if(owner->trust.rejected||total>=PRODUCT_DNS_TLS_TRUST_INPUT_BYTES){good=0;break;}
+     * Unsupported/invalid individual system anchors remain unavailable, while
+     * global capacity exhaustion (certificate cap, byte budget, heap budget)
+     * fails closed rather than silently returning a partial store. */
+    int rc=TRUST_FILE_MISSING;
+    if(allow_system_symlink){
+      char full[PATH_MAX];
+      int fn=snprintf(full,sizeof(full),"%s/%s",path,entry->d_name);
+      if(fn>0&&(size_t)fn<sizeof(full))
+        rc=trust_file_ex(owner,AT_FDCWD,full,&total,1,skip_unsupported_pem);
+    }else{
+      rc=trust_file_ex(owner,fd,entry->d_name,&total,0,skip_unsupported_pem);
+    }
+    if(rc==TRUST_FILE_FATAL||owner->trust.rejected||total>PRODUCT_DNS_TLS_TRUST_INPUT_BYTES){
+      fatal=1;break;
+    }
+    if(!skip_unsupported_pem&&rc==TRUST_FILE_NO_VALID_CERT){
+      fatal=1;break;
+    }
   }
-  closedir(dir);return good&&owner->certificates;
+  closedir(dir);
+  if(fatal||owner->trust.rejected)return TRUST_FILE_FATAL;
+  return owner->certificates>0?TRUST_FILE_LOADED:TRUST_FILE_NO_VALID_CERT;
 }
 static int configure_client(product_dns_tls_owner_t *owner,mbedtls_ssl_config *config,int doh)
 {
@@ -155,13 +302,36 @@ product_dns_tls_owner_t *product_dns_tls_owner_open(const char *directory)
   mbedtls_x509_crt_init(&owner->anchors);
   sakamoto_mbedtls_budget_t *previous=sakamoto_mbedtls_scope(&owner->trust);
   int trusted=0;
-  if(directory)trusted=trust_directory(owner,directory);
+  if(directory)trusted=(trust_directory_ex(owner,directory,0,1)==TRUST_FILE_LOADED);
   else {
 #ifdef __ANDROID__
-    trusted=trust_directory(owner,"/apex/com.android.conscrypt/cacerts");
-    if(!trusted&&owner->certificates==0)trusted=trust_directory(owner,"/system/etc/security/cacerts");
+    int apex_rc=trust_directory_ex(owner,"/apex/com.android.conscrypt/cacerts",0,1);
+    trusted=(apex_rc==TRUST_FILE_LOADED);
+    if(!trusted&&apex_rc!=TRUST_FILE_FATAL&&!owner->trust.rejected&&owner->certificates==0)
+      trusted=(trust_directory_ex(owner,"/system/etc/security/cacerts",0,1)==TRUST_FILE_LOADED);
 #else
-    size_t total=0;trusted=trust_file(owner,AT_FDCWD,"/etc/ssl/certs/ca-certificates.crt",&total);
+    static const char *const linux_ca_bundles[]={
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/pki/tls/certs/ca-bundle.crt",
+      "/etc/ssl/ca-bundle.pem",
+      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+      "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+    };
+    int fatal_bundle=0;
+    for(size_t i=0;i<sizeof(linux_ca_bundles)/sizeof(linux_ca_bundles[0]);++i){
+      size_t total=0;
+      int rc=trust_file_ex(owner,AT_FDCWD,linux_ca_bundles[i],&total,1,1);
+      if(rc==TRUST_FILE_LOADED&&owner->certificates>0){
+        trusted=1;
+        break;
+      }
+      if(rc==TRUST_FILE_FATAL||owner->trust.rejected||owner->certificates>0){
+        fatal_bundle=1;
+        break;
+      }
+    }
+    if(!trusted&&!fatal_bundle&&!owner->trust.rejected&&owner->certificates==0)
+      trusted=(trust_directory_ex(owner,"/etc/ssl/certs",1,1)==TRUST_FILE_LOADED);
 #endif
   }
   int configured=trusted&&configure_client(owner,&owner->config,0)&&configure_client(owner,&owner->doh_config,1);
@@ -222,7 +392,13 @@ static product_dns_tls_t *open_connection(product_dns_tls_owner_t *owner,int fd,
   mbedtls_ssl_init(&tls->ssl);
   sakamoto_mbedtls_budget_t *previous=sakamoto_mbedtls_scope(tls->memory);
   int result=mbedtls_ssl_setup(&tls->ssl,doh?&owner->doh_config:&owner->config);
-  if(!result)result=mbedtls_ssl_set_hostname(&tls->ssl,identity);
+  /* RFC 6066 §3 forbids literal IPv4/IPv6 addresses in TLS SNI host_name.
+   * Pass NULL for numeric IP literals while still verifying the certificate
+   * chain via MBEDTLS_SSL_VERIFY_REQUIRED and matching IP SAN in dns_identity(). */
+  uint8_t literal_ip[16];
+  int is_literal_ip=inet_pton(AF_INET,identity,literal_ip)==1||
+                    inet_pton(AF_INET6,identity,literal_ip)==1;
+  if(!result)result=mbedtls_ssl_set_hostname(&tls->ssl,is_literal_ip?NULL:identity);
   sakamoto_mbedtls_scope(previous);
   if(result){mbedtls_ssl_free(&tls->ssl);owner->slot_used[tls->memory-owner->slots]=0;free(tls);return NULL;}
   mbedtls_ssl_set_bio(&tls->ssl,tls,send_bytes,receive_bytes,NULL);

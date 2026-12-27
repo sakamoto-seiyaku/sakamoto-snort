@@ -175,14 +175,51 @@ static unsigned frames(const uint8_t *p,unsigned n,product_flow_entry_t *entry)
   product_hello_span_t span={0,contiguous};
   return product_sni_parse_hello(q->bytes,&span,1,contiguous,state);
 }
+static inline int quic_long_header_version(const uint8_t *p, uint32_t n, uint32_t *ver_out)
+{
+  if(n<5U || (p[0]&0xc0U)!=0xc0U) return 0;
+  uint32_t v=((uint32_t)p[1]<<24)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<8)|p[4];
+  if(v==0x00000001U || v==0x6b3343cfU) {
+    if(ver_out) *ver_out=v;
+    return 1;
+  }
+  return 0;
+}
+/* Skip a non-Initial QUIC v1 long-header packet (0-RTT / Handshake) inside a
+ * coalesced datagram so an early 0-RTT/Handshake packet never permanently
+ * stops SNI inspection with UNSUPPORTED before the Initial arrives. */
+static unsigned quic_skip_non_initial_long(const uint8_t *p, unsigned n, unsigned *consumed)
+{
+  if(n<6U) { *consumed=n; return PRODUCT_SNI_RUNNING; }
+  uint8_t ltype=(uint8_t)((p[0]&0x30U)>>4);
+  /* Retry (0x3) carries no Length field; wait for the follow-up Initial datagram. */
+  if(ltype==3U) { *consumed=n; return PRODUCT_SNI_RUNNING; }
+  unsigned at=5U;
+  unsigned dcid_size=p[at++];
+  if(dcid_size>20U || dcid_size>n-at) { *consumed=n; return PRODUCT_SNI_RUNNING; }
+  at+=dcid_size;
+  if(at>=n) { *consumed=n; return PRODUCT_SNI_RUNNING; }
+  unsigned scid_size=p[at++];
+  if(scid_size>20U || scid_size>n-at) { *consumed=n; return PRODUCT_SNI_RUNNING; }
+  at+=scid_size;
+  uint64_t length=0;
+  if(!varint(p,n,&at,&length) || length>n-at) { *consumed=n; return PRODUCT_SNI_RUNNING; }
+  *consumed=at+(unsigned)length;
+  return PRODUCT_SNI_RUNNING;
+}
 static unsigned initial(const uint8_t *p,unsigned n,product_flow_entry_t *entry,
                         unsigned *consumed)
 {
   product_quic_crypto_t *q=entry->cold ? &entry->cold->quic_crypto : NULL;
   if(n<5) return PRODUCT_SNI_MALFORMED;
   uint32_t version=(uint32_t)p[1]<<24|(uint32_t)p[2]<<16|(uint32_t)p[3]<<8|p[4];
+  if(version==0x6b3343cfU) {
+    product_flow_recog_acquire(entry)->sni.handshake_seen=1;
+    return PRODUCT_SNI_QUIC_VERSION;
+  }
   if(version!=1) return PRODUCT_SNI_QUIC_VERSION;
-  if((p[0]&0x30)!=0) return PRODUCT_SNI_UNSUPPORTED;
+  product_flow_recog_acquire(entry)->sni.handshake_seen=1;
+  if((p[0]&0x30)!=0) return quic_skip_non_initial_long(p,n,consumed);
   if(n<6) return PRODUCT_SNI_MALFORMED;
   unsigned at=5;
   unsigned dcid_size=p[at++];
@@ -253,6 +290,8 @@ void product_flow_quic_observe(product_flow_entry_t *entry,
 {
   product_sni_state_t *s=&product_flow_recog_acquire(entry)->sni;
   if(s->attempts && entry->last_seen-s->started_us>=PRODUCT_SNI_TIMEOUT_US) {
+    if(length && product_sni_udp_is_handshake_magic(payload,length))
+      s->handshake_seen=1;
     product_flow_sni_stop(entry,PRODUCT_SNI_TIMEOUT);return;
   }
   if(!length) return;
@@ -262,6 +301,13 @@ void product_flow_quic_observe(product_flow_entry_t *entry,
       ? UINT64_MAX : entry->last_seen+PRODUCT_SNI_TIMEOUT_US;
   }
   ++s->attempts;
+  /* Detect QUIC v1 / v2 Long Header magic BEFORE byte-budget and <1200B checks
+   * so oversized (>4096B), undersized (<1200B), QUIC v2 (0x6b3343cf), and
+   * early 0-RTT/Handshake packets all mark handshake_seen = 1 while arbitrary
+   * non-QUIC UDP payloads remain handshake_seen = 0 and never false-drop. */
+  uint32_t lh_ver=0;
+  int is_quic_lh=quic_long_header_version(payload,length,&lh_ver);
+  if(is_quic_lh) s->handshake_seen=1;
   if(length>QUIC_PACKET_BYTES || length>QUIC_WORK_LIMIT-s->work) {
     product_flow_sni_stop(entry,PRODUCT_SNI_BYTE_BUDGET);return;
   }
@@ -269,15 +315,23 @@ void product_flow_quic_observe(product_flow_entry_t *entry,
   unsigned stop=PRODUCT_SNI_RUNNING;
   if((payload[0]&0xc0)==0xc0 && (!entry->cold
       || entry->cold->quic_crypto.direction==entry->last_flow_direction)) {
-    /* Minimum Initial size applies to the UDP datagram, not each coalesced
-     * QUIC packet. Bound crypto invocations independently of tiny framing. */
-    if(length<1200) stop=PRODUCT_SNI_MALFORMED;
-    else for(unsigned at=0,packets=0;at<length;) {
+    /* QUIC v2 is not decrypted here: fail closed via QUIC_VERSION regardless
+     * of datagram length. For QUIC v1, early 0-RTT/Handshake packets may be
+     * <1200B and arrive before Initial: keep waiting for Initial instead of
+     * stopping permanently. */
+    if(is_quic_lh && lh_ver==0x6b3343cfU) stop=PRODUCT_SNI_QUIC_VERSION;
+    else if(length<1200) {
+      if(is_quic_lh && lh_ver==1U && (payload[0]&0x30U)!=0U)
+        stop=PRODUCT_SNI_RUNNING;
+      else
+        stop=PRODUCT_SNI_MALFORMED;
+    } else for(unsigned at=0,packets=0;at<length;) {
       if((payload[at]&0xc0)!=0xc0) break;
       if(++packets>QUIC_PACKETS) {stop=PRODUCT_SNI_BYTE_BUDGET;break;}
       unsigned consumed=0;
       stop=initial(payload+at,length-at,entry,&consumed);
       if(stop) break;
+      if(!consumed || consumed>length-at) break;
       at+=consumed;
     }
   }

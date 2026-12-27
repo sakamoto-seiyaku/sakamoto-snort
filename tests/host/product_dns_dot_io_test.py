@@ -51,11 +51,39 @@ def certificates(directory):
              "-subj", "/CN=S322 untrusted offline fixture CA", "-keyout", directory / "other.key", "-out", directory / "other.crt"], stdout=log, stderr=log)
     trust = directory / "trust"; trust.mkdir()
     (trust / "ca.crt").write_bytes((directory / "ca.crt").read_bytes())
+    # C-P0-08: PEM CA bundle containing an unsupported Ed25519 cert before the valid RSA CA
+    # must skip the unsupported cert and still succeed with >= 1 valid trust anchor.
+    with (directory / "openssl.log").open("ab") as log:
+        run(["openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "2",
+             "-subj", "/CN=S322 unsupported Ed25519 CA",
+             "-keyout", directory / "ed25519.key", "-out", directory / "ed25519.crt"],
+            stdout=log, stderr=log)
+        run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+             "-nodes", "-days", "2", "-subj", "/CN=S322 small ECDSA CA",
+             "-keyout", directory / "ecdsa.key", "-out", directory / "ecdsa.crt"],
+            stdout=log, stderr=log)
+    mixed_trust = directory / "mixed-trust"; mixed_trust.mkdir()
+    (mixed_trust / "ca-bundle.crt").write_bytes(
+        (directory / "ed25519.crt").read_bytes() + (directory / "ca.crt").read_bytes()
+    )
+    # M-P1-1: 1537 small ECDSA certs in a single PEM bundle MUST fail-closed on capacity
+    # even when skip_unsupported_pem=1 (never silently swallowed as success).
+    over_ecdsa = directory / "over-capacity-ecdsa"; over_ecdsa.mkdir()
+    (over_ecdsa / "ca-bundle.crt").write_bytes((directory / "ecdsa.crt").read_bytes() * 1537)
+    # R2-P1-3: Trust directory whose combined file sizes exceed 2 MiB (e.g. 1.5 MiB + 1.0 MiB)
+    # MUST fail-closed (never silently skip the second file and succeed with a partial store).
+    over_dir_bytes = directory / "over-dir-bytes"; over_dir_bytes.mkdir()
+    ca_bytes = (directory / "ca.crt").read_bytes()
+    (over_dir_bytes / "01-a.crt").write_bytes(ca_bytes + b"\n" + b"#" * (1500 * 1024 - len(ca_bytes) - 1))
+    (over_dir_bytes / "02-b.crt").write_bytes(ca_bytes + b"\n" + b"#" * (1000 * 1024 - len(ca_bytes) - 1))
+    # R2-P1-3: Single file of EXACTLY 2 MiB (2*1024*1024 bytes) MUST succeed (no off-by-one rejection).
+    exact_2mib = directory / "exact-2mib"; exact_2mib.mkdir()
+    (exact_2mib / "ca-exact.crt").write_bytes(ca_bytes + b"\n" + b"#" * (2 * 1024 * 1024 - len(ca_bytes) - 1))
     for kind in ("empty", "other", "over-capacity"):
         folder = directory / kind; folder.mkdir()
         if kind == "other": (folder / "ca.crt").write_bytes((directory / "other.crt").read_bytes())
         if kind == "over-capacity":
-            for index in range(257): (folder / str(index)).write_bytes((directory / "ca.crt").read_bytes())
+            for index in range(1537): (folder / str(index)).write_bytes((directory / "ca.crt").read_bytes())
     return trust
 
 
@@ -139,17 +167,25 @@ def main():
         (4,"127.0.0.1",1,"numeric-dns","trust"),(4,"dot.test",1,"uri","trust"),
         (4,"dot.test",1,"expired","trust"),(4,"dot.test",1,"leaf","other"),
         (4,"dot.test",3,"leaf","empty"),(4,"dot.test",3,"leaf","over-capacity"),
+        (4,"dot.test",3,"leaf","over-capacity-ecdsa"),
+        (4,"dot.test",3,"leaf","over-dir-bytes"),
+        (4,"dot.test",0,"leaf","exact-2mib"),
         (4,"dot.test",13,"leaf","trust"),(4,"dot.test",14,"leaf","trust"),
         (4,"dot.test",15,"leaf","trust"),(4,"dot.test",16,"leaf","trust"),
-        (4,"dot.test",17,"leaf","trust"),(4,"dot.test",10,"leaf","trust")]
+        (4,"dot.test",17,"leaf","trust"),(4,"dot.test",0,"leaf","mixed-trust"),
+        (4,"dot.test",10,"leaf","trust")]
     if args.case == "addresses": scenarios = [scenarios[-1]]
 
     def run_case(scenario):
         family, identity, mode, certificate, anchors = scenario
         rows, original_rows = [], []
+        sni_observed = []
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(output / (certificate + ".crt"), output / "leaf.key")
         context.maximum_version = ssl.TLSVersion.TLSv1_2
+        def on_sni(sock, server_name, ctx):
+            sni_observed.append(server_name)
+        context.sni_callback = on_sni
         listener = socket.socket(socket.AF_INET if family == 4 else socket.AF_INET6)
         listener.bind(("127.0.0.1" if family == 4 else "::1", 0)); listener.listen(8)
 
@@ -232,7 +268,8 @@ def main():
         result, terminal = run_client(command, 5, listener, rows, peer, original_dns if bootstrap_mode else None)
         accepted = sum(row["kind"] == "connected" for row in rows)
         case = dict(family=family,identity=identity,mode=mode,certificate=certificate,anchors=anchors,
-            exit=result.returncode,stdout=result.stdout,stderr=result.stderr,peer=rows,accepted=accepted,**terminal)
+            exit=result.returncode,stdout=result.stdout,stderr=result.stderr,peer=rows,accepted=accepted,
+            sni=sni_observed,**terminal)
         if bootstrap_mode: case.update(original_dns=original_rows)
         return case
 
@@ -257,6 +294,12 @@ def verify_case(case):
         assert accepted == 0 and not rows, case
     expected_dns = 0 if mode in (1, 3, 8, 11, 12, 14, 15, 16, 17) else 1
     assert sum(row["kind"] == "dns" for row in rows) == expected_dns, case
+    # C-P1-06: RFC 6066 compliance — literal IPv4/IPv6 DoT endpoints must NOT emit SNI.
+    if mode == 0 and case.get("sni"):
+        if case["identity"] in ("127.0.0.1", "::1"):
+            assert all(name is None for name in case["sni"]), case
+        else:
+            assert all(name == case["identity"] for name in case["sni"]), case
     if "original_dns" in case:
         assert case["bootstrap_terminal"] and not any("error" in row for row in case["original_dns"]), case
     if mode in (2, 9):

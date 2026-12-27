@@ -16,9 +16,11 @@ while depth:
 callback = 'static void\n' + source[begin:end]
 code = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 typedef struct { int thread_index; } vlib_main_t;
 typedef struct { unsigned active; } product_dns_owner_t;
 typedef struct { unsigned active; unsigned long long allocated_bytes; } product_dns_tcp_owner_t;
@@ -28,6 +30,9 @@ typedef struct {
   unsigned accepting, enabled, generation;
   uint8_t root_ct_fastpath_enabled, root_ct_fastpath_degraded;
   uint32_t root_ct_fastpath_slot_mask;
+  uint8_t linux_exe_map_refresh_pending;
+  int linux_exe_map_refresh_efd;
+  unsigned long linux_exe_map_refresh_file_index;
   int (*ct_netlink_clear_override_fn) (uint32_t, uint32_t *);
   product_dns_owner_t dns_requests[2];
   product_dns_tcp_owner_t dns_tcp[2];
@@ -43,7 +48,10 @@ static int product_subject_map_replace(void *map, uint64_t gen, uint64_t rev, ui
   ++subject_map_resets;
   return 0;
 }
-static product_packet_graph_main_t product_packet_graph_main;
+static product_packet_graph_main_t product_packet_graph_main = {
+  .linux_exe_map_refresh_efd = -1,
+  .linux_exe_map_refresh_file_index = ~0UL,
+};
 static int workers_ready, calls, debt, dns_stops, tcp_stops, dns_adapter_stops, assoc_clears;
 static unsigned product_packet_graph_worker_count(void) { return 2; }
 static void product_dns_owner_stop(product_dns_owner_t *owner) {

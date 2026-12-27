@@ -303,6 +303,346 @@ static void load(const char *path,unsigned capacity,unsigned cycles)
   product_flow_runtime_destroy(pool);
 }
 
+static void non_quic_udp_never_sets_handshake_seen(void)
+{
+  /* M-P0-1: ordinary non-QUIC/non-DTLS UDP flows (e.g. WireGuard/RTP/STUN)
+   * spanning 25+ packets MUST terminate without setting handshake_seen, so they
+   * NEVER trigger sni_over_budget fail-closed drops. */
+  product_flow_runtime_t *pool = NULL;
+  assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+  product_packet_facts_t f = {
+    .l3_status = 1, .l4_status = 1, .ip_family = 4, .protocol = 17,
+    .source_port = 51820, .destination_port = 51820, .l4_header_length = 8,
+    .transport_length = 40, .packet_length = 60
+  };
+  f.source_address[0] = 10; f.destination_address[0] = 11;
+  product_worker_layout_t layout = { 1, 1 };
+  product_owner_assignment_t owner;
+  assert(!product_owner_assign(&layout, &f, &owner));
+  uint8_t wg_payload[32];
+  memset(wg_payload, 0, sizeof(wg_payload));
+  wg_payload[0] = 0x04; /* WireGuard transport data (bit 7 == 0, not QUIC long header) */
+  product_flow_entry_observation_t o;
+  for (uint64_t pkt = 1; pkt <= 25; ++pkt) {
+    product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = pkt * 1000ULL };
+    assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, wg_payload, sizeof(wg_payload)));
+  }
+  assert(product_flow_sni(o.entry)->stop != 0U);
+  assert(product_flow_sni(o.entry)->result == 0U);
+  assert(product_flow_sni(o.entry)->handshake_seen == 0U);
+  product_flow_runtime_destroy(pool);
+  puts("M-P0-1 non-QUIC UDP 25+ packets keep handshake_seen=0: PASS");
+}
+
+static void r2_p0_2_quic_evasion_adversarial(void)
+{
+  product_worker_layout_t layout = { 1, 1 };
+  product_owner_assignment_t owner;
+  product_packet_facts_t f = {
+    .l3_status = 1, .l4_status = 1, .ip_family = 4, .protocol = 17,
+    .source_port = 43001, .destination_port = 443, .l4_header_length = 8
+  };
+  f.source_address[0] = 10; f.destination_address[0] = 11;
+  assert(!product_owner_assign(&layout, &f, &owner));
+
+  /* 1. Oversized QUIC v1 Initial (>4096B) MUST set handshake_seen=1 and BYTE_BUDGET. */
+  {
+    product_flow_runtime_t *pool = NULL;
+    assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+    uint8_t big[4200];
+    memset(big, 0, sizeof(big));
+    big[0] = 0xc3U; /* QUIC v1 Long Header Initial */
+    big[1] = 0x00U; big[2] = 0x00U; big[3] = 0x00U; big[4] = 0x01U;
+    f.transport_length = (uint16_t)(sizeof(big) + 8U);
+    f.packet_length = sizeof(big) + 28U;
+    product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 1 };
+    product_flow_entry_observation_t o;
+    assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, big, sizeof(big)));
+    assert(product_flow_sni(o.entry)->handshake_seen == 1U);
+    assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_BYTE_BUDGET);
+    assert(product_flow_sni(o.entry)->result == 0U);
+    product_flow_runtime_destroy(pool);
+  }
+
+  /* 2. Undersized (<1200B) QUIC v1 Initial MUST set handshake_seen=1 + MALFORMED. */
+  {
+    product_flow_runtime_t *pool = NULL;
+    assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+    uint8_t small[128];
+    memset(small, 0, sizeof(small));
+    small[0] = 0xc0U;
+    small[1] = 0x00U; small[2] = 0x00U; small[3] = 0x00U; small[4] = 0x01U;
+    f.transport_length = (uint16_t)(sizeof(small) + 8U);
+    f.packet_length = sizeof(small) + 28U;
+    product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 1 };
+    product_flow_entry_observation_t o;
+    assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, small, sizeof(small)));
+    assert(product_flow_sni(o.entry)->handshake_seen == 1U);
+    assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_MALFORMED);
+    assert(product_flow_sni(o.entry)->result == 0U);
+    product_flow_runtime_destroy(pool);
+  }
+
+  /* 3. QUIC v2 (0x6b3343cf) MUST set handshake_seen=1 + QUIC_VERSION. */
+  {
+    product_flow_runtime_t *pool = NULL;
+    assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+    uint8_t v2[1200];
+    memset(v2, 0, sizeof(v2));
+    v2[0] = 0xd0U; /* QUIC v2 Initial long header */
+    v2[1] = 0x6bU; v2[2] = 0x33U; v2[3] = 0x43U; v2[4] = 0xcfU;
+    f.transport_length = (uint16_t)(sizeof(v2) + 8U);
+    f.packet_length = sizeof(v2) + 28U;
+    product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 1 };
+    product_flow_entry_observation_t o;
+    assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, v2, sizeof(v2)));
+    assert(product_flow_sni(o.entry)->handshake_seen == 1U);
+    assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_QUIC_VERSION);
+    assert(product_flow_sni(o.entry)->result == 0U);
+    product_flow_runtime_destroy(pool);
+  }
+
+  /* 4. Early QUIC v1 0-RTT / Handshake long header before Initial MUST set handshake_seen=1,
+   *    MUST NOT stop with UNSUPPORTED, and still parse a subsequent Initial OR fail-closed on budget. */
+  {
+    product_flow_runtime_t *pool = NULL;
+    assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+    uint8_t hs[1200];
+    memset(hs, 0, sizeof(hs));
+    hs[0] = 0xe0U; /* QUIC v1 Handshake long header (type=2) */
+    hs[1] = 0x00U; hs[2] = 0x00U; hs[3] = 0x00U; hs[4] = 0x01U;
+    f.transport_length = (uint16_t)(sizeof(hs) + 8U);
+    f.packet_length = sizeof(hs) + 28U;
+    product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 1 };
+    product_flow_entry_observation_t o;
+    assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, hs, sizeof(hs)));
+    assert(product_flow_sni(o.entry)->handshake_seen == 1U);
+    assert(product_flow_sni(o.entry)->stop == 0U);
+    /* Subsequent genuine RFC Initial still extracts SNI "example.com"! */
+    f.transport_length = (uint16_t)(sizeof(rfc_initial) + 8U);
+    f.packet_length = sizeof(rfc_initial) + 28U;
+    input.timestamp = 2;
+    assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, rfc_initial, sizeof(rfc_initial)));
+    assert(product_flow_sni(o.entry)->result == PRODUCT_SNI_NAME);
+    assert(strcmp(product_flow_sni(o.entry)->name, "example.com") == 0);
+    product_flow_runtime_destroy(pool);
+  }
+
+  /* 5. R3: 1200B QUIC v1 Initial with corrupted GCM tag -> PRODUCT_SNI_QUIC_AUTH
+   *    with handshake_seen=1 and product_sni_is_over_budget_failure()==1. */
+  {
+    product_flow_runtime_t *pool = NULL;
+    assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+    uint8_t bad_gcm[sizeof(rfc_initial)];
+    memcpy(bad_gcm, rfc_initial, sizeof(rfc_initial));
+    bad_gcm[sizeof(bad_gcm) - 1U] ^= 0xffU;
+    f.transport_length = (uint16_t)(sizeof(bad_gcm) + 8U);
+    f.packet_length = sizeof(bad_gcm) + 28U;
+    product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 1 };
+    product_flow_entry_observation_t o;
+    assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, bad_gcm, sizeof(bad_gcm)));
+    assert(product_flow_sni(o.entry)->handshake_seen == 1U);
+    assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_QUIC_AUTH);
+    assert(product_flow_sni(o.entry)->result == 0U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(o.entry)) == 1);
+    product_flow_runtime_destroy(pool);
+  }
+  puts("R2-P0-2 + R3 QUIC >4096B, <1200B, v2, early Handshake, and bad-GCM QUIC_AUTH: PASS");
+}
+
+static void r4_udp_precursor_late_handshake_latch(void)
+{
+  product_worker_layout_t layout = { 1, 1 };
+  product_packet_facts_t f = {
+    .l3_status = 1, .l4_status = 1, .ip_family = 4, .protocol = 17,
+    .source_port = 54321, .destination_port = 443, .l4_header_length = 8
+  };
+  f.source_address[0] = 10; f.destination_address[0] = 11;
+  product_owner_assignment_t owner;
+  assert(!product_owner_assign(&layout, &f, &owner));
+
+  /* (a) 1B {0xc0} stops QUIC with handshake_seen=0 -> real QUIC v1 Initial MUST
+   *     latch handshake_seen=1 and bump names_revision so 2B fail-closed fires. */
+  {
+    product_flow_runtime_t *pool = NULL;
+    assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+    product_flow_entry_observation_t o;
+    const uint8_t b1[1] = { 0xc0 };
+    f.transport_length = 9; f.packet_length = 29;
+    product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 100 };
+    assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, b1, 1));
+    assert(product_flow_sni(o.entry)->stop != PRODUCT_SNI_RUNNING);
+    assert(product_flow_sni(o.entry)->handshake_seen == 0U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(o.entry)) == 0);
+    uint32_t rev_before = o.entry->names_revision;
+
+    f.transport_length = (uint16_t)(8 + sizeof rfc_initial);
+    f.packet_length = 20 + f.transport_length;
+    input.timestamp = 200;
+    assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, rfc_initial, sizeof rfc_initial));
+    assert(product_flow_sni(o.entry)->handshake_seen == 1U);
+    assert(o.entry->names_revision == rev_before + 1U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(o.entry)) == 1);
+    product_flow_runtime_destroy(pool);
+  }
+
+  /* (b) 20x 1B "x" exhausts PACKET_BUDGET (and LPI -> identify_done=1) with
+   *     handshake_seen=0 -> packet 21 QUIC v2 Initial triggers late UDP latch. */
+  {
+    product_flow_runtime_t *pool = NULL;
+    assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+    product_flow_entry_observation_t o;
+    const uint8_t bx[1] = { 'x' };
+    f.transport_length = 9; f.packet_length = 29;
+    for (uint64_t pkt = 1; pkt <= PRODUCT_SNI_MAX_PACKETS; ++pkt) {
+      product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = pkt * 100ULL };
+      assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+      assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, bx, 1));
+    }
+    assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_PACKET_BUDGET);
+    assert(product_flow_sni(o.entry)->handshake_seen == 0U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(o.entry)) == 0);
+    uint32_t rev_before = o.entry->names_revision;
+
+    uint8_t quic_v2[64];
+    memset(quic_v2, 0, sizeof(quic_v2));
+    quic_v2[0] = 0xd0;
+    quic_v2[1] = 0x6b; quic_v2[2] = 0x33; quic_v2[3] = 0x43; quic_v2[4] = 0xcf;
+    assert(product_sni_udp_is_handshake_magic(quic_v2, sizeof(quic_v2)) == 1);
+    assert(product_flow_entry_latch_late_udp_handshake(pool, o.slot, 7, o.entry->incarnation) == 1);
+    assert(product_flow_sni(o.entry)->handshake_seen == 1U);
+    assert(o.entry->names_revision == rev_before + 1U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(o.entry)) == 1);
+    /* Second call is idempotent (no duplicate revision bump); stale incarnation fails. */
+    assert(product_flow_entry_latch_late_udp_handshake(pool, o.slot, 7, o.entry->incarnation) == 0);
+    assert(product_flow_entry_latch_late_udp_handshake(pool, o.slot, 7, o.entry->incarnation + 1U) == 0);
+    assert(o.entry->names_revision == rev_before + 1U);
+    product_flow_runtime_destroy(pool);
+  }
+
+  /* (c) Spec R5 P0-1: inline timeout inside product_flow_quic_observe (NO run_due):
+   *     1B "x" -> timestamp += PRODUCT_SNI_TIMEOUT_US -> real QUIC v1/v2 or DTLS
+   *     MUST mark handshake_seen=1 on the timing-out packet itself! */
+  {
+    const uint8_t dtls_ch[25] = {
+      22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12,
+      1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    uint8_t quic_v2[64];
+    memset(quic_v2, 0, sizeof(quic_v2));
+    quic_v2[0] = 0xd0;
+    quic_v2[1] = 0x6b; quic_v2[2] = 0x33; quic_v2[3] = 0x43; quic_v2[4] = 0xcf;
+
+    const uint8_t *probes[3] = { rfc_initial, quic_v2, dtls_ch };
+    const uint32_t lens[3] = { (uint32_t)sizeof(rfc_initial), (uint32_t)sizeof(quic_v2), (uint32_t)sizeof(dtls_ch) };
+    for (unsigned p = 0; p < 3U; ++p) {
+      product_flow_runtime_t *pool = NULL;
+      assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+      product_flow_entry_observation_t o;
+      const uint8_t bx[1] = { 'x' };
+      f.transport_length = 9; f.packet_length = 29;
+      product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 1000 };
+      assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+      assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, bx, 1));
+      assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_RUNNING);
+      assert(product_flow_sni(o.entry)->handshake_seen == 0U);
+
+      /* Advance timestamp past PRODUCT_SNI_TIMEOUT_US WITHOUT calling run_due. */
+      input.timestamp = 1000ULL + PRODUCT_SNI_TIMEOUT_US + 1ULL;
+      f.transport_length = (uint16_t)(8U + lens[p]);
+      f.packet_length = 20U + f.transport_length;
+      assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+      assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, probes[p], lens[p]));
+      assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_TIMEOUT);
+      assert(product_flow_sni(o.entry)->handshake_seen == 1U);
+      assert(product_sni_is_over_budget_failure(product_flow_sni(o.entry)) == 1);
+      product_flow_runtime_destroy(pool);
+    }
+  }
+
+  /* (d) Spec P2-2 complete UDP precursor matrix:
+   *     {bogus QUIC version, 4097B 'x' byte-budget, run_due timeout} x {QUIC v1, QUIC v2, DTLS CH}
+   *     all start with handshake_seen=0 after precursor, and latch handshake_seen=1 on real handshake. */
+  {
+    const uint8_t dtls_ch[25] = {
+      22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12,
+      1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    uint8_t quic_v2[64];
+    memset(quic_v2, 0, sizeof(quic_v2));
+    quic_v2[0] = 0xd0;
+    quic_v2[1] = 0x6b; quic_v2[2] = 0x33; quic_v2[3] = 0x43; quic_v2[4] = 0xcf;
+    const uint8_t *probes[3] = { rfc_initial, quic_v2, dtls_ch };
+    const uint32_t lens[3] = { (uint32_t)sizeof(rfc_initial), (uint32_t)sizeof(quic_v2), (uint32_t)sizeof(dtls_ch) };
+
+    uint8_t big_x[4097];
+    memset(big_x, 'x', sizeof(big_x));
+    uint8_t bogus_ver[1200];
+    memset(bogus_ver, 0, sizeof(bogus_ver));
+    bogus_ver[0] = 0xc0;
+    bogus_ver[1] = 0xba; bogus_ver[2] = 0xad; bogus_ver[3] = 0xf0; bogus_ver[4] = 0x0d;
+
+    for (unsigned kind = 0; kind < 3U; ++kind) {
+      for (unsigned p = 0; p < 3U; ++p) {
+        product_flow_runtime_t *pool = NULL;
+        assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+        product_flow_entry_observation_t o;
+        product_flow_entry_packet_t input = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 100 };
+        if (kind == 0U) {
+          /* Bogus non-v1/v2 version stops with QUIC_VERSION, handshake_seen=0 */
+          f.transport_length = (uint16_t)(8U + sizeof(bogus_ver));
+          f.packet_length = 20U + f.transport_length;
+          assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+          assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, bogus_ver, sizeof(bogus_ver)));
+          assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_QUIC_VERSION);
+        } else if (kind == 1U) {
+          /* 4097B 'x' stops with BYTE_BUDGET, handshake_seen=0 */
+          f.transport_length = (uint16_t)(8U + sizeof(big_x));
+          f.packet_length = 20U + f.transport_length;
+          assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+          assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, big_x, sizeof(big_x)));
+          assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_BYTE_BUDGET);
+        } else {
+          /* 1B 'x' + run_due timer timeout stops with TIMEOUT, handshake_seen=0 */
+          const uint8_t bx[1] = { 'x' };
+          f.transport_length = 9; f.packet_length = 29;
+          assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+          assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, bx, 1));
+          assert(!product_flow_runtime_set_deadline(pool, o.slot, 7, o.entry->incarnation,
+            60000000ULL, PRODUCT_CT_TIMEOUT_OTHER_FIRST));
+          uint32_t closed = 99;
+          assert(!product_flow_runtime_run_due(pool, 100ULL + PRODUCT_SNI_TIMEOUT_US + 1ULL, 4, &closed));
+          assert(closed == 0U && o.entry->linked);
+          assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_TIMEOUT);
+        }
+        assert(product_flow_sni(o.entry)->handshake_seen == 0U);
+        assert(product_sni_is_over_budget_failure(product_flow_sni(o.entry)) == 0);
+        uint32_t rev_before = o.entry->names_revision;
+
+        input.timestamp = 200ULL + PRODUCT_SNI_TIMEOUT_US + 10ULL;
+        f.transport_length = (uint16_t)(8U + lens[p]);
+        f.packet_length = 20U + f.transport_length;
+        assert(!product_flow_entry_observe(pool, &owner, &input, 0, &o));
+        assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &f, probes[p], lens[p]));
+        assert(product_flow_sni(o.entry)->handshake_seen == 1U);
+        assert(o.entry->names_revision == rev_before + 1U);
+        assert(product_sni_is_over_budget_failure(product_flow_sni(o.entry)) == 1);
+        product_flow_runtime_destroy(pool);
+      }
+    }
+  }
+  puts("R4/R5 UDP precursor matrix (1B 0xc0 / 20x 'x' / bogus ver / 4097B 'x' / inline & run_due timeout x QUIC v1/v2/DTLS): PASS");
+}
+
 int main(int argc,char **argv)
 {
   if(argc==5 && !strcmp(argv[1],"--load")) {
@@ -328,6 +668,9 @@ int main(int argc,char **argv)
     rfc_keys_and_packet_number();
     rfc_work_budget();
     unfinished_budget();
+    non_quic_udp_never_sets_handshake_seen();
+    r2_p0_2_quic_evasion_adversarial();
+    r4_udp_precursor_late_handshake_latch();
   }
   product_flow_runtime_t *pool=NULL;
   assert(!product_flow_runtime_create(&pool,0,1,7,1));

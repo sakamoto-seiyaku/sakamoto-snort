@@ -427,9 +427,19 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(sakamoto-product-linux-network-test tests/host/product_linux_network_test.c)
   target_include_directories(sakamoto-product-linux-network-test PRIVATE "${PRODUCT_PUBLIC_INCLUDE_DIR}")
+  target_compile_definitions(sakamoto-product-linux-network-test PRIVATE SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS=1)
   target_compile_features(sakamoto-product-linux-network-test PRIVATE c_std_11)
   target_compile_options(sakamoto-product-linux-network-test PRIVATE -Wall -Wextra -Werror)
   add_test(NAME sakamoto-product-linux-network-test COMMAND sakamoto-product-linux-network-test)
+
+  add_executable(sakamoto-product-root-ct-netlink-test
+    tests/host/product_root_ct_netlink_test.c
+    src/product/adapters/root/product_root_ct_netlink.c)
+  target_include_directories(sakamoto-product-root-ct-netlink-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/product")
+  target_compile_features(sakamoto-product-root-ct-netlink-test PRIVATE c_std_11)
+  target_compile_options(sakamoto-product-root-ct-netlink-test PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME sakamoto-product-root-ct-netlink-test COMMAND sakamoto-product-root-ct-netlink-test)
 endif()
 add_executable(sakamoto-product-flow-icmp-test tests/host/product_flow_icmp_test.c)
 target_link_libraries(sakamoto-product-flow-icmp-test PRIVATE

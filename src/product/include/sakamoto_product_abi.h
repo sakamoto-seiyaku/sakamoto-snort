@@ -27,6 +27,15 @@ extern "C" {
 #define SAKAMOTO_PRODUCT_ERROR_DETAIL_MAX UINT32_C(128)
 #define SAKAMOTO_PRODUCT_POLICY_IDENTITY_MAX UINT32_C(96)
 
+/* Runtime health status flags carried in sakamoto_product_status_t.reserved_flags
+ * and sakamoto_product_diagnostics_t.reserved (no ABI layout break).
+ * Queue overflow count (accept-by-default NFQUEUE + graph submit overflows,
+ * saturated to UINT32_MAX) is carried in reserved_tail of both structs. */
+#define SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED (UINT32_C(1) << 0)
+#define SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED (UINT32_C(1) << 1)
+#define SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED (UINT32_C(1) << 2)
+#define SAKAMOTO_PRODUCT_STATUS_FLAG_CT_FASTPATH_DEGRADED (UINT32_C(1) << 3)
+
 typedef struct {
   const uint8_t *data;
   uint32_t length;
@@ -320,6 +329,12 @@ uint32_t sakamoto_product_session_ct_fastpath_config(
     sakamoto_product_session_t *session, uint64_t expected_generation,
     uint8_t enable, uint32_t flush_slot_mask,
     uint8_t *out_active_enabled, uint32_t *out_flushed_entries);
+
+/* Configure 2B over-budget fail-closed mode (default enabled = 1) for TLS
+ * ClientHello budget exhaustion and fragment reassembly overflow. */
+uint32_t sakamoto_product_session_fail_closed_config(
+    sakamoto_product_session_t *session, uint64_t expected_generation,
+    uint8_t enable, uint8_t *out_active_enabled);
 
 /* Active UID -> 64-bit Application Subject ID mapping entry published to VPP. */
 typedef struct {

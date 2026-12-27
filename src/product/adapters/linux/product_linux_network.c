@@ -1,16 +1,23 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_linux_network.h"
+#include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <linux/ethtool.h>
 #include <linux/if_arp.h>
+#include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/sockios.h>
 #include <linux/wireless.h>
+#include <netinet/in.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -100,6 +107,353 @@ monotonic_ns (void)
   struct timespec now;
   if (clock_gettime (CLOCK_MONOTONIC, &now)) return 0;
   return (uint64_t) now.tv_sec * 1000000000ULL + now.tv_nsec;
+}
+
+static int
+bootstrap_dns_addr_usable (uint32_t family, const uint8_t addr[16])
+{
+  if (family == 4U)
+    {
+      /* Reject 0.0.0.0/8, 127.0.0.0/8 (loopback stubs like 127.0.0.53),
+       * 169.254.0.0/16 (link-local), 224.0.0.0/4 (multicast), and
+       * 240.0.0.0/4 (reserved/broadcast including 255.255.255.255). */
+      if (addr[0] == 0U || addr[0] == 127U
+          || (addr[0] == 169U && addr[1] == 254U)
+          || addr[0] >= 224U)
+        return 0;
+      return 1;
+    }
+  if (family == 6U)
+    {
+      static const uint8_t zero[16] = { 0 };
+      static const uint8_t v4_mapped[12] = { 0,0,0,0,0,0,0,0,0,0,0xff,0xff };
+      if (!memcmp (addr, zero, 16U) || addr[0] == 0xffU)
+        return 0;
+      /* Reject fe80::/10 link-local IPv6 addresses. */
+      if (addr[0] == 0xfeU && (addr[1] & 0xc0U) == 0x80U)
+        return 0;
+      if (!memcmp (addr, v4_mapped, sizeof (v4_mapped)))
+        return 0;
+      /* Reject ::1 loopback. */
+      uint8_t hi = 0U;
+      for (unsigned i = 0; i < 15U; ++i)
+        hi |= addr[i];
+      if (hi == 0U && addr[15] == 1U)
+        return 0;
+      return 1;
+    }
+  return 0;
+}
+
+static int
+is_controlled_resolv_conf_path (const char *resolved)
+{
+  if (!resolved || resolved[0] != '/')
+    return 0;
+  return strncmp (resolved, "/etc/", 5U) == 0
+         || strncmp (resolved, "/run/", 5U) == 0;
+}
+
+static int
+open_resolv_conf_fd (const char *path, int allow_system_symlink)
+{
+  if (!path || !path[0])
+    return -1;
+  if (allow_system_symlink)
+    {
+      char resolved[PATH_MAX];
+      if (!realpath (path, resolved) || !is_controlled_resolv_conf_path (resolved))
+        return -1;
+      return open (resolved, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    }
+  return open (path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+}
+
+static uint32_t
+parse_resolv_conf_file_ex (const char *path,
+                           sakamoto_product_network_dns_t out[SAKAMOTO_PRODUCT_NETWORK_MAX_DNS],
+                           uint32_t existing_count,
+                           int allow_system_symlink)
+{
+  if (!path || !path[0] || existing_count >= SAKAMOTO_PRODUCT_NETWORK_MAX_DNS)
+    return existing_count;
+  int fd = open_resolv_conf_fd (path, allow_system_symlink);
+  if (fd < 0)
+    return existing_count;
+  struct stat st;
+  if (fstat (fd, &st) != 0 || !S_ISREG (st.st_mode))
+    {
+      close (fd);
+      return existing_count;
+    }
+  FILE *fp = fdopen (fd, "r");
+  if (!fp)
+    {
+      close (fd);
+      return existing_count;
+    }
+  char line[512];
+  uint32_t count = existing_count;
+  while (count < SAKAMOTO_PRODUCT_NETWORK_MAX_DNS && fgets (line, sizeof (line), fp) != NULL)
+    {
+      size_t line_len = strlen (line);
+      if (line_len == sizeof (line) - 1U && line[line_len - 1U] != '\n')
+        {
+          /* Discard overlong line tail to prevent truncated-line injection. */
+          int ch;
+          while ((ch = fgetc (fp)) != EOF && ch != '\n')
+            {}
+          continue;
+        }
+      char *p = line;
+      while (*p && isspace ((unsigned char) *p))
+        ++p;
+      if (*p == '#' || *p == ';' || *p == '\0')
+        continue;
+      if (strncmp (p, "nameserver", 10U) != 0 || !isspace ((unsigned char) p[10]))
+        continue;
+      p += 10;
+      while (*p && isspace ((unsigned char) *p))
+        ++p;
+      char *end = p;
+      while (*end && !isspace ((unsigned char) *end) && *end != '#' && *end != ';')
+        ++end;
+      *end = '\0';
+      /* Strip optional IPv6 scope zone (e.g. fe80::1%eth0). */
+      char *pct = strchr (p, '%');
+      if (pct)
+        *pct = '\0';
+      if (*p == '\0')
+        continue;
+      sakamoto_product_network_dns_t entry = { 0 };
+      if (inet_pton (AF_INET, p, entry.address) == 1)
+        entry.family = 4U;
+      else if (inet_pton (AF_INET6, p, entry.address) == 1)
+        entry.family = 6U;
+      else
+        continue;
+      if (!bootstrap_dns_addr_usable (entry.family, entry.address))
+        continue;
+      int dup = 0;
+      for (uint32_t i = 0; i < count; ++i)
+        {
+          if (out[i].family == entry.family
+              && memcmp (out[i].address, entry.address, entry.family == 4U ? 4U : 16U) == 0)
+            {
+              dup = 1;
+              break;
+            }
+        }
+      if (!dup)
+        out[count++] = entry;
+    }
+  fclose (fp);
+  return count;
+}
+
+static uint32_t
+query_default_route_oif_family (uint8_t af)
+{
+  int fd = socket (AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (fd < 0)
+    return 0U;
+#ifdef NETLINK_GET_STRICT_CHK
+  int strict_chk = 1;
+  (void) setsockopt (fd, SOL_NETLINK, NETLINK_GET_STRICT_CHK,
+                     &strict_chk, sizeof (strict_chk));
+#endif
+  struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+  (void) setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv));
+  (void) setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv));
+  struct {
+    struct nlmsghdr header;
+    struct rtmsg route;
+  } req = { 0 };
+  req.header.nlmsg_len = sizeof (req);
+  req.header.nlmsg_type = RTM_GETROUTE;
+  req.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+  req.header.nlmsg_seq = 1U;
+  req.route.rtm_family = af;
+  req.route.rtm_table = RT_TABLE_MAIN;
+  struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
+  ssize_t sent;
+  do
+    sent = sendto (fd, &req, sizeof (req), 0, (void *) &kernel, sizeof (kernel));
+  while (sent < 0 && errno == EINTR);
+  if (sent != (ssize_t) sizeof (req))
+    {
+      close (fd);
+      return 0U;
+    }
+  union { struct nlmsghdr align; unsigned char bytes[8192]; } buf;
+  uint32_t best_oif = 0U;
+  uint32_t best_metric = UINT32_MAX;
+  for (unsigned iter = 0; iter < 32U; ++iter)
+    {
+      struct sockaddr_nl sender = { 0 };
+      struct iovec iov = { .iov_base = buf.bytes, .iov_len = sizeof (buf.bytes) };
+      struct msghdr msg = {
+        .msg_name = &sender,
+        .msg_namelen = sizeof (sender),
+        .msg_iov = &iov,
+        .msg_iovlen = 1U,
+      };
+      ssize_t n;
+      do
+        n = recvmsg (fd, &msg, 0);
+      while (n < 0 && errno == EINTR);
+      if (n <= 0)
+        break;
+      if (msg.msg_namelen != sizeof (sender)
+          || sender.nl_family != AF_NETLINK
+          || sender.nl_pid != 0U)
+        continue;
+      if ((msg.msg_flags & MSG_TRUNC) != 0)
+        continue;
+      int rem = (int) n;
+      int done = 0;
+      for (struct nlmsghdr *h = (struct nlmsghdr *) buf.bytes;
+           rem >= (int) sizeof (*h) && NLMSG_OK (h, (unsigned int) rem);
+           h = NLMSG_NEXT (h, rem))
+        {
+          if (h->nlmsg_seq != 1U)
+            continue;
+          if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR)
+            {
+              done = 1;
+              break;
+            }
+          if (h->nlmsg_type != RTM_NEWROUTE
+              || h->nlmsg_len < NLMSG_LENGTH (sizeof (struct rtmsg)))
+            continue;
+          const struct rtmsg *rt = NLMSG_DATA (h);
+          if (rt->rtm_dst_len != 0U || rt->rtm_type != RTN_UNICAST)
+            continue;
+          uint32_t oif = 0U;
+          uint32_t metric = 0U;
+          uint32_t table = rt->rtm_table;
+          int rrem = (int) RTM_PAYLOAD (h);
+          for (struct rtattr *a = RTM_RTA (rt); RTA_OK (a, rrem); a = RTA_NEXT (a, rrem))
+            {
+              unsigned t = a->rta_type & NLA_TYPE_MASK;
+              if (t == RTA_OIF && RTA_PAYLOAD (a) >= sizeof (uint32_t))
+                memcpy (&oif, RTA_DATA (a), sizeof (oif));
+              else if (t == RTA_PRIORITY && RTA_PAYLOAD (a) >= sizeof (uint32_t))
+                memcpy (&metric, RTA_DATA (a), sizeof (metric));
+              else if (t == RTA_TABLE && RTA_PAYLOAD (a) >= sizeof (uint32_t))
+                memcpy (&table, RTA_DATA (a), sizeof (table));
+            }
+          if (table != RT_TABLE_MAIN)
+            continue;
+          if (oif != 0U && (best_oif == 0U || metric < best_metric))
+            {
+              best_oif = oif;
+              best_metric = metric;
+            }
+        }
+      if (done)
+        break;
+    }
+  close (fd);
+  return best_oif;
+}
+
+static uint32_t
+select_bootstrap_dns_ifindex (const sakamoto_product_network_snapshot_t *snapshot,
+                              uint32_t preferred_oif)
+{
+  if (!snapshot || snapshot->count == 0U)
+    return 0U;
+  /* Prefer a non-VPN interface matching the kernel default route OIF. */
+  if (preferred_oif != 0U)
+    {
+      for (uint32_t i = 0; i < snapshot->count; ++i)
+        {
+          if (snapshot->entries[i].linux_ifindex == preferred_oif
+              && snapshot->entries[i].context != SAKAMOTO_PRODUCT_NETWORK_VPN)
+            return preferred_oif;
+        }
+    }
+  /* Fall back to the first non-VPN classified interface in the snapshot. */
+  for (uint32_t i = 0; i < snapshot->count; ++i)
+    {
+      if (snapshot->entries[i].context != SAKAMOTO_PRODUCT_NETWORK_VPN)
+        return snapshot->entries[i].linux_ifindex;
+    }
+  /* Never select a VPN interface for bootstrap DNS (product_network_snapshot_validate
+   * forbids VPN dns_ifindex and would reject/panic on publication). */
+  return 0U;
+}
+
+static void
+populate_bootstrap_dns_from_path_list (sakamoto_product_network_snapshot_t *snapshot,
+                                       const char *const *paths,
+                                       size_t path_count,
+                                       int allow_system_symlink,
+                                       uint32_t preferred_oif)
+{
+  if (!snapshot)
+    return;
+  snapshot->dns_count = 0U;
+  snapshot->dns_ifindex = 0U;
+  memset (snapshot->dns, 0, sizeof (snapshot->dns));
+  if (snapshot->count == 0U || !paths || path_count == 0U)
+    return;
+  uint32_t count = 0U;
+  for (size_t i = 0; i < path_count && count == 0U; ++i)
+    {
+      if (paths[i] && paths[i][0])
+        count = parse_resolv_conf_file_ex (paths[i], snapshot->dns, 0U,
+                                           allow_system_symlink);
+    }
+  if (count == 0U)
+    return;
+  uint32_t ifindex = select_bootstrap_dns_ifindex (snapshot, preferred_oif);
+  if (ifindex == 0U)
+    {
+      memset (snapshot->dns, 0, sizeof (snapshot->dns));
+      return;
+    }
+  snapshot->dns_count = count;
+  snapshot->dns_ifindex = ifindex;
+}
+
+static void
+populate_bootstrap_dns_from_paths (sakamoto_product_network_snapshot_t *snapshot,
+                                   const char *primary_resolv_conf,
+                                   const char *fallback_resolv_conf,
+                                   uint32_t preferred_oif)
+{
+  const char *paths[2] = { primary_resolv_conf, fallback_resolv_conf };
+  populate_bootstrap_dns_from_path_list (snapshot, paths, 2U, 0, preferred_oif);
+}
+
+static void
+populate_bootstrap_dns (sakamoto_product_network_snapshot_t *snapshot)
+{
+  if (!snapshot || snapshot->count == 0U)
+    return;
+  uint32_t oif = query_default_route_oif_family (AF_INET);
+  if (oif == 0U)
+    oif = query_default_route_oif_family (AF_INET6);
+#if defined(SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS) && SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+  const char *override = getenv ("SAKAMOTO_LINUX_RESOLV_CONF");
+  if (override && override[0])
+    {
+      populate_bootstrap_dns_from_paths (snapshot, override, NULL, oif);
+      return;
+    }
+#endif
+  static const char *const system_resolv_paths[] = {
+    "/etc/resolv.conf",
+    "/run/systemd/resolve/resolv.conf",
+    "/run/NetworkManager/resolv.conf",
+    "/run/resolvconf/resolv.conf",
+  };
+  populate_bootstrap_dns_from_path_list (
+    snapshot, system_resolv_paths,
+    sizeof (system_resolv_paths) / sizeof (system_resolv_paths[0]),
+    1, oif);
 }
 
 static void
@@ -274,6 +628,8 @@ product_linux_network_read (product_linux_network_t *state)
           /* Only publish after draining all currently queued notifications. */
           if (state->completed && !state->invalid)
             {
+              if (!state->overflow)
+                populate_bootstrap_dns (&state->candidate);
               emit (state, state->overflow ? NULL : &state->candidate,
                     state->overflow ? "map_overflow_unknown" : "kernel_dump");
               state->completed = 0;
@@ -282,7 +638,10 @@ product_linux_network_read (product_linux_network_t *state)
           else if (state->invalid && !state->dumping) request_dump (state);
           return;
         }
-      if (message.msg_namelen != sizeof (sender) || sender.nl_pid != 0) continue;
+      if (message.msg_namelen != sizeof (sender)
+          || sender.nl_family != AF_NETLINK
+          || sender.nl_pid != 0U)
+        continue;
       if (!length || message.msg_flags & (MSG_TRUNC | MSG_CTRUNC))
         { invalidate (state, "truncated_datagram"); timer (state, 1); continue; }
       consume (state, data.bytes, (int) length, sender.nl_groups != 0);

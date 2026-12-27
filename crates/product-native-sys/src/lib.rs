@@ -16,6 +16,13 @@ pub const SUBJECT_PLATFORM_LINUX: u8 = 0;
 pub const SUBJECT_PLATFORM_ANDROID: u8 = 1;
 pub const VAPI_ENABLED: bool = cfg!(product_vapi);
 
+/* 2B runtime health degradation flags carried in ProductStatus.reserved_flags
+ * and ProductDiagnostics.reserved; saturated queue overflow count in reserved_tail. */
+pub const SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED: u32 = 1 << 0;
+pub const SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED: u32 = 1 << 1;
+pub const SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED: u32 = 1 << 2;
+pub const SAKAMOTO_PRODUCT_STATUS_FLAG_CT_FASTPATH_DEGRADED: u32 = 1 << 3;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProductBytes {
@@ -306,6 +313,12 @@ unsafe extern "C" {
         flush_slot_mask: u32,
         out_active_enabled: *mut u8,
         out_flushed_entries: *mut u32,
+    ) -> c_uint;
+    pub fn sakamoto_product_session_fail_closed_config(
+        session: *mut ProductSession,
+        expected_generation: u64,
+        enable: u8,
+        out_active_enabled: *mut u8,
     ) -> c_uint;
     pub fn sakamoto_product_session_publish_subject_map(
         session: *mut ProductSession,

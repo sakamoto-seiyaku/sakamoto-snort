@@ -193,11 +193,22 @@ static void test_mock_proc_and_sock_diag_engine(void) {
     assert(st == 987654321ULL);
   }
 
-  /* 2. Flatpak cgroup -> linux.app:org.mozilla.firefox */
+  /* 2. Flatpak cgroup -> linux.app:org.mozilla.firefox (with genuine mountinfo + root/.flatpak-info) */
   make_mock_proc_entry(proc_dir, 2001U, "firefox", 11111ULL,
                        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
                        "app-flatpak-org.mozilla.firefox-12345.scope\n",
                        "/app/lib/firefox/firefox", 50001ULL);
+  {
+    char p[576];
+    snprintf(p, sizeof(p), "%s/2001/mountinfo", proc_dir);
+    write_text_file(p,
+                    "25 1 0:25 / / ro,nosuid,nodev - tmpfs tmpfs rw\n"
+                    "42 25 0:55 / /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n");
+    snprintf(p, sizeof(p), "%s/2001/root", proc_dir);
+    assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/2001/root/.flatpak-info", proc_dir);
+    write_text_file(p, "[Application]\nname=org.mozilla.firefox\nruntime=org.freedesktop.Platform/x86_64/23.08\n");
+  }
 
   /* 3. Snap cgroup -> linux.app:chromium */
   make_mock_proc_entry(proc_dir, 2002U, "chrome", 22222ULL,
@@ -231,12 +242,15 @@ static void test_mock_proc_and_sock_diag_engine(void) {
                        "0::/system.slice/sakamoto-control.service\n",
                        "/usr/bin/sakamoto-control", 50099ULL);
 
-  product_linux_exe_map_entry_t exe_map[1];
+  product_linux_exe_map_entry_t exe_map[2];
   memset(exe_map, 0, sizeof(exe_map));
   snprintf(exe_map[0].exe_path, sizeof(exe_map[0].exe_path), "/opt/vendor/bin/launcher");
   snprintf(exe_map[0].canonical_subject, sizeof(exe_map[0].canonical_subject), "linux.app:vendor.suite");
   exe_map[0].subject_id = sakamoto_subject_id_str("linux.app:vendor.suite");
-  assert(product_linux_sock_diag_set_exe_map(exe_map, 1U) == 0);
+  snprintf(exe_map[1].exe_path, sizeof(exe_map[1].exe_path), "/usr/bin/gnome-text-editor");
+  snprintf(exe_map[1].canonical_subject, sizeof(exe_map[1].canonical_subject), "linux.app:org.gnome.text-editor");
+  exe_map[1].subject_id = sakamoto_subject_id_str("linux.app:org.gnome.text-editor");
+  assert(product_linux_sock_diag_set_exe_map(exe_map, 2U) == 0);
 
   char sub[192];
   uint64_t sid = 0;
@@ -840,6 +854,17 @@ static void test_r1_env_tsv_cgroup_and_dual_stack_fallbacks(void) {
       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
       "app-flatpak-org.mozilla.firefox-12345.scope/app\n",
       "/app/lib/firefox/firefox", 60001ULL);
+  {
+    char p[576];
+    snprintf(p, sizeof(p), "%s/3001/mountinfo", proc_dir);
+    write_text_file(p,
+                    "25 1 0:25 / / ro,nosuid,nodev - tmpfs tmpfs rw\n"
+                    "42 25 0:55 / /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n");
+    snprintf(p, sizeof(p), "%s/3001/root", proc_dir);
+    assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/3001/root/.flatpak-info", proc_dir);
+    write_text_file(p, "[Application]\nname=org.mozilla.firefox\n");
+  }
   make_mock_proc_entry(
       proc_dir, 3002U, "nginx", 2222ULL,
       "0::/system.slice/nginx.service/worker\n",
@@ -1544,12 +1569,315 @@ static void test_real_kernel_netlink_sock_diag_zero_mock(void) {
   product_linux_sock_diag_reset_for_test();
 }
 
+static unsigned g_skm34_exe_map_hook_calls = 0U;
+static void test_skm34_exe_map_hook(void *ctx) {
+  unsigned *cnt = (unsigned *)ctx;
+  if (cnt) (*cnt)++;
+}
+
+static void test_skm34_hardening_spoof_kernel_threads_and_exe_map_hook(void) {
+  char tmp_dir[] = "/tmp/sakamoto-sock-skm34-XXXXXX";
+  assert(mkdtemp(tmp_dir) != NULL);
+
+  /* 1. C-P0-09 Priority 4: untrusted exe path (/tmp/firefox, /home/user/curl)
+   * MUST NOT mint linux.app:<basename>; trusted /usr/bin/curl MUST succeed. */
+  make_mock_proc_entry(tmp_dir, 4001U, "firefox", 100ULL,
+                       "0::/user.slice/user-1000.slice/session-1.scope\n",
+                       "/tmp/firefox", 81001ULL);
+  make_mock_proc_entry(tmp_dir, 4002U, "curl", 200ULL,
+                       "0::/user.slice/user-1000.slice/session-1.scope\n",
+                       "/home/user/curl", 81002ULL);
+  make_mock_proc_entry(tmp_dir, 4003U, "curl", 300ULL,
+                       "0::/user.slice/user-1000.slice/session-1.scope\n",
+                       "/usr/bin/curl", 81003ULL);
+
+  /* 2. C-P0-09 Priority 1: spoofed /user.slice app-flatpak-* cgroup with
+   * untrusted exe=/tmp/evil and no .flatpak-info MUST be rejected. */
+  make_mock_proc_entry(tmp_dir, 4004U, "evil", 400ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "app-flatpak-org.mozilla.firefox-999.scope\n",
+                       "/tmp/evil", 81004ULL);
+  make_mock_proc_entry(tmp_dir, 4005U, "evil2", 500ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "app-org.gnome.Terminal-42.scope\n",
+                       "/tmp/evil2", 81005ULL);
+
+  /* 2. M-P0-4 Priority 1 spoofing via trusted system binary (/usr/bin/curl):
+   * - /user.slice app-org.mozilla.firefox-1.scope MUST NOT mint firefox (falls back to curl)
+   * - /user.slice snap.firefox.firefox-1.scope with /usr/bin/curl MUST NOT mint firefox (falls back to curl)
+   * - /user.slice app-flatpak-org.mozilla.firefox-1.scope with fake substring mountinfo MUST NOT mint firefox
+   * - Genuine Flatpak with >10 KiB mountinfo (beyond 8192B buffer) + matching root/.flatpak-info MUST succeed
+   * - Flatpak whose root/.flatpak-info names a DIFFERENT app MUST be rejected! */
+  make_mock_proc_entry(tmp_dir, 4006U, "curl", 600ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "app-org.mozilla.firefox-1.scope\n",
+                       "/usr/bin/curl", 81006ULL);
+  make_mock_proc_entry(tmp_dir, 4007U, "curl", 700ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "snap.firefox.firefox-1.scope\n",
+                       "/usr/bin/curl", 81007ULL);
+  make_mock_proc_entry(tmp_dir, 4008U, "curl", 800ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "app-flatpak-org.mozilla.firefox-1.scope\n",
+                       "/usr/bin/curl", 81008ULL);
+  {
+    char p[576];
+    snprintf(p, sizeof(p), "%s/4008/mountinfo", tmp_dir);
+    /* Substring trick: /tmp/evil/.flatpak-info is NOT mountpoint "/.flatpak-info". */
+    write_text_file(p, "42 25 0:55 / /tmp/evil/.flatpak-info ro - tmpfs tmpfs rw\n");
+  }
+  make_mock_proc_entry(tmp_dir, 4009U, "firefox", 900ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "app-flatpak-org.mozilla.firefox-900.scope\n",
+                       "/app/lib/firefox/firefox", 81009ULL);
+  {
+    char p[576];
+    snprintf(p, sizeof(p), "%s/4009/mountinfo", tmp_dir);
+    FILE *fp = fopen(p, "w");
+    assert(fp != NULL);
+    fprintf(fp, "25 1 0:25 / / ro,nosuid,nodev - tmpfs tmpfs rw\n");
+    /* Write >10 KiB of padding mountinfo entries before the real /.flatpak-info mount. */
+    for (unsigned i = 0; i < 180U; ++i) {
+      fprintf(fp, "%u 1 0:%u / /mnt/pad-%03u rw,nosuid,nodev - tmpfs tmpfs rw\n",
+              100U + i, 200U + i, i);
+    }
+    fprintf(fp, "999 25 0:99 / /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n");
+    fclose(fp);
+    snprintf(p, sizeof(p), "%s/4009/root", tmp_dir);
+    assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/4009/root/.flatpak-info", tmp_dir);
+    write_text_file(p, "[Application]\nname=org.mozilla.firefox\n");
+  }
+  make_mock_proc_entry(tmp_dir, 4010U, "evil", 1000ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "app-flatpak-org.mozilla.firefox-1000.scope\n",
+                       "/app/lib/evil/evil", 81010ULL);
+  {
+    char p[576];
+    snprintf(p, sizeof(p), "%s/4010/mountinfo", tmp_dir);
+    write_text_file(p,
+                    "25 1 0:25 / / ro - tmpfs tmpfs rw\n"
+                    "42 25 0:55 / /.flatpak-info ro - tmpfs tmpfs rw\n");
+    snprintf(p, sizeof(p), "%s/4010/root", tmp_dir);
+    assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/4010/root/.flatpak-info", tmp_dir);
+    write_text_file(p, "[Application]\nname=org.evil.other\n");
+  }
+  /* R2-P0-3 (a): tmpfs mounted first at /.flatpak-info then shadowed by fuse.evil overmount -> MUST reject! */
+  make_mock_proc_entry(tmp_dir, 4011U, "firefox", 1001ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "app-flatpak-org.mozilla.firefox-1001.scope\n",
+                       "/app/lib/firefox/firefox", 81011ULL);
+  {
+    char p[576];
+    snprintf(p, sizeof(p), "%s/4011/mountinfo", tmp_dir);
+    write_text_file(p,
+                    "25 1 0:25 / / ro - tmpfs tmpfs rw\n"
+                    "42 25 0:55 / /.flatpak-info ro - tmpfs tmpfs rw\n"
+                    "43 42 0:56 / /.flatpak-info ro - fuse.evil evil rw\n");
+    snprintf(p, sizeof(p), "%s/4011/root", tmp_dir);
+    assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/4011/root/.flatpak-info", tmp_dir);
+    write_text_file(p, "[Application]\nname=org.mozilla.firefox\n");
+  }
+  /* R2-P0-3 (b): top-of-stack '/' mount is fuse.evil -> MUST reject! */
+  make_mock_proc_entry(tmp_dir, 4012U, "firefox", 1002ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "app-flatpak-org.mozilla.firefox-1002.scope\n",
+                       "/app/lib/firefox/firefox", 81012ULL);
+  {
+    char p[576];
+    snprintf(p, sizeof(p), "%s/4012/mountinfo", tmp_dir);
+    write_text_file(p,
+                    "25 1 0:25 / / ro - tmpfs tmpfs rw\n"
+                    "26 25 0:26 / / rw - fuse.evil evil rw\n"
+                    "42 26 0:55 / /.flatpak-info ro - tmpfs tmpfs rw\n");
+    snprintf(p, sizeof(p), "%s/4012/root", tmp_dir);
+    assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/4012/root/.flatpak-info", tmp_dir);
+    write_text_file(p, "[Application]\nname=org.mozilla.firefox\n");
+  }
+  /* R2-P0-3 (c): overlong mountinfo line (>1024B) pushing "- fuse.evil" past line buffer -> MUST fail closed! */
+  make_mock_proc_entry(tmp_dir, 4013U, "firefox", 1003ULL,
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                       "app-flatpak-org.mozilla.firefox-1003.scope\n",
+                       "/app/lib/firefox/firefox", 81013ULL);
+  {
+    char p[576];
+    snprintf(p, sizeof(p), "%s/4013/mountinfo", tmp_dir);
+    FILE *fp = fopen(p, "w");
+    assert(fp != NULL);
+    fprintf(fp, "25 1 0:25 / / ro - tmpfs tmpfs rw\n");
+    fprintf(fp, "42 25 0:55 / /.flatpak-info ro,");
+    for (unsigned i = 0; i < 1100U; ++i) fputc('x', fp);
+    fprintf(fp, " - fuse.evil evil rw\n");
+    fclose(fp);
+    snprintf(p, sizeof(p), "%s/4013/root", tmp_dir);
+    assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/4013/root/.flatpak-info", tmp_dir);
+    write_text_file(p, "[Application]\nname=org.mozilla.firefox\n");
+  }
+
+  /* 3. C-P0-09 Kernel-thread flood (>300 kernel threads without /proc/<pid>/exe)
+   * MUST NOT exhaust the /proc scan budget before finding PID 4003. */
+  for (uint32_t kpid = 10U; kpid < 340U; ++kpid) {
+    char pdir[512];
+    snprintf(pdir, sizeof(pdir), "%s/%u", tmp_dir, kpid);
+    mkdir(pdir, 0755);
+  }
+
+  product_linux_sock_diag_reset_for_test();
+  product_linux_sock_diag_test_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.query_socket = mock_netlink_query;
+  cfg.proc_root = tmp_dir;
+  product_linux_sock_diag_configure_for_test(&cfg);
+
+  uint64_t sid = 0ULL;
+  char canon[128] = {0};
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4001, canon, sizeof(canon), &sid) == 0);
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4002, canon, sizeof(canon), &sid) == 0);
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4004, canon, sizeof(canon), &sid) == 0);
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4005, canon, sizeof(canon), &sid) == 0);
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4003, canon, sizeof(canon), &sid) == 1);
+  assert(strcmp(canon, "linux.app:curl") == 0);
+  /* M-P0-4 assertions: /usr/bin/curl in forged scopes MUST NOT mint firefox! */
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4006, canon, sizeof(canon), &sid) == 1);
+  assert(strcmp(canon, "linux.app:curl") == 0);
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4007, canon, sizeof(canon), &sid) == 1);
+  assert(strcmp(canon, "linux.app:curl") == 0);
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4008, canon, sizeof(canon), &sid) == 1);
+  assert(strcmp(canon, "linux.app:curl") == 0);
+  /* Genuine Flatpak with >10 KiB mountinfo + matching .flatpak-info MUST succeed. */
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4009, canon, sizeof(canon), &sid) == 1);
+  assert(strcmp(canon, "linux.app:org.mozilla.firefox") == 0);
+  /* Flatpak with mismatched .flatpak-info app name MUST be rejected. */
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4010, canon, sizeof(canon), &sid) == 0);
+  /* R2-P0-3: FUSE overmount on /.flatpak-info, FUSE on '/', and overlong mountinfo line MUST all be rejected! */
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4011, canon, sizeof(canon), &sid) == 0);
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4012, canon, sizeof(canon), &sid) == 0);
+  assert(product_linux_sock_diag_attribute_proc_for_test(tmp_dir, 4013, canon, sizeof(canon), &sid) == 0);
+
+  /* Resolve socket owned by PID 4003 past 330 kernel threads. */
+  product_linux_sock_diag_key_t k;
+  memset(&k, 0, sizeof(k));
+  k.ip_family = 4U; k.protocol = IPPROTO_TCP;
+  k.local_ip[0] = 10; k.local_ip[3] = 2; k.local_port = 55001U;
+  k.remote_ip[0] = 93; k.remote_ip[3] = 184; k.remote_port = 443U;
+  k.uid = (uint32_t)getuid();
+  g_mock_diag.should_hit = 1;
+  g_mock_diag.uid = k.uid;
+  g_mock_diag.cookie = 0xfeedfaceULL;
+  g_mock_diag.inode = 81003ULL;
+  sid = 0ULL;
+  assert(product_linux_sock_diag_resolve_sync_for_test(&k, 9000000ULL, &sid, canon, sizeof(canon)) == 1);
+  assert(sid == sakamoto_subject_id_str("linux.app:curl"));
+
+  /* 4. C-P1-05: exe_map refresh MUST invoke registered ct-fastpath swap hook. */
+  g_skm34_exe_map_hook_calls = 0U;
+  product_linux_sock_diag_set_exe_map_hook(test_skm34_exe_map_hook, &g_skm34_exe_map_hook_calls);
+  product_linux_exe_map_entry_t ent;
+  memset(&ent, 0, sizeof(ent));
+  snprintf(ent.exe_path, sizeof(ent.exe_path), "/usr/bin/custom-app");
+  snprintf(ent.canonical_subject, sizeof(ent.canonical_subject), "linux.app:custom-app");
+  ent.subject_id = sakamoto_subject_id_str(ent.canonical_subject);
+  assert(product_linux_sock_diag_set_exe_map(&ent, 1U) == 0);
+  assert(g_skm34_exe_map_hook_calls == 1U);
+  product_linux_sock_diag_set_exe_map_hook(NULL, NULL);
+
+  /* 5. C-P1-03 (Spec P2-1): TCP exact 5-tuple mask excludes TCP_TIME_WAIT (6)
+   *    and TCP_NEW_SYN_RECV (12), and includes TCP_ESTABLISHED (1). */
+  {
+    uint32_t tcp_mask = product_linux_sock_diag_tcp_exact_states_mask_for_test();
+    assert((tcp_mask & (1U << 6)) == 0U);  /* TCP_TIME_WAIT excluded */
+    assert((tcp_mask & (1U << 12)) == 0U); /* TCP_NEW_SYN_RECV excluded */
+    assert((tcp_mask & (1U << 1)) != 0U);  /* TCP_ESTABLISHED included */
+  }
+
+  char rm_cmd[600];
+  snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_dir);
+  assert(system(rm_cmd) == 0);
+  product_linux_sock_diag_reset_for_test();
+}
+
+typedef struct {
+  int exact_calls;
+  int listen_calls;
+  uint32_t uid;
+  uint32_t listen_inode;
+} minisock_fallback_ctx_t;
+
+static int mock_minisock_zero_inode_fallback_query(
+    void *ctx, const product_linux_sock_diag_key_t *key,
+    uint32_t *out_uid, uint64_t *out_cookie, uint32_t *out_inode) {
+  minisock_fallback_ctx_t *m = (minisock_fallback_ctx_t *)ctx;
+  if (key->reserved == 0U) {
+    /* Exact 5-tuple probe: simulate minisock returning rc==0 with inode==0! */
+    m->exact_calls++;
+    *out_uid = m->uid;
+    *out_cookie = 0x1111222233334444ULL;
+    *out_inode = 0U;
+    return 0;
+  }
+  /* TCP_LISTEN fallback probe: remote_ip/remote_port must be zeroed. */
+  m->listen_calls++;
+  assert(key->remote_port == 0U);
+  static const uint8_t zero16[16] = {0};
+  assert(memcmp(key->remote_ip, zero16, 16U) == 0);
+  *out_uid = m->uid;
+  *out_cookie = 0x5555666677778888ULL;
+  *out_inode = m->listen_inode;
+  return 0;
+}
+
+static void test_c_p1_03_minisock_zero_inode_falls_back_to_tcp_listen(void) {
+  char tmp_dir[] = "/tmp/sakamoto-sock-minisock-XXXXXX";
+  assert(mkdtemp(tmp_dir) != NULL);
+  uint32_t my_uid = (uint32_t)getuid();
+  make_mock_proc_entry(tmp_dir, 5001U, "nginx", 5555ULL,
+                       "0::/system.slice/nginx.service\n",
+                       "/usr/sbin/nginx", 91001ULL);
+
+  minisock_fallback_ctx_t mctx = {
+    .exact_calls = 0, .listen_calls = 0, .uid = my_uid, .listen_inode = 91001U
+  };
+  product_linux_sock_diag_reset_for_test();
+  product_linux_sock_diag_test_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.query_socket = mock_minisock_zero_inode_fallback_query;
+  cfg.ctx = &mctx;
+  cfg.proc_root = tmp_dir;
+  product_linux_sock_diag_configure_for_test(&cfg);
+
+  product_linux_sock_diag_key_t k;
+  memset(&k, 0, sizeof(k));
+  k.ip_family = 4U; k.protocol = IPPROTO_TCP;
+  k.local_ip[0] = 10; k.local_ip[3] = 2; k.local_port = 8080U;
+  k.remote_ip[0] = 198; k.remote_ip[1] = 51; k.remote_ip[2] = 100; k.remote_ip[3] = 9;
+  k.remote_port = 51234U;
+  k.uid = UINT32_MAX; /* Inbound SYN has unknown UID */
+
+  uint64_t sid = 0ULL;
+  char canon[128] = {0};
+  assert(product_linux_sock_diag_resolve_sync_for_test(&k, 1000000ULL, &sid, canon, sizeof(canon)) == 1);
+  assert(mctx.exact_calls == 1 && mctx.listen_calls == 1);
+  assert(strcmp(canon, "linux.svc:nginx.service") == 0);
+  assert(sid == sakamoto_subject_id_str("linux.svc:nginx.service"));
+
+  char rm_cmd[600];
+  snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_dir);
+  assert(system(rm_cmd) == 0);
+  product_linux_sock_diag_reset_for_test();
+}
+
 int main(void) {
   test_mock_proc_and_sock_diag_engine();
   test_concurrent_seqlock_zero_tearing();
   test_flow_upgrade_dual_subject_and_ct_fastpath_deferral();
   test_r1_env_tsv_cgroup_and_dual_stack_fallbacks();
   test_forward_gateway_domain_l7_and_scope();
+  test_skm34_hardening_spoof_kernel_threads_and_exe_map_hook();
+  test_c_p1_03_minisock_zero_inode_falls_back_to_tcp_listen();
   test_real_kernel_netlink_sock_diag_zero_mock();
   puts("product_linux_sock_diag_test: PASS");
   return 0;

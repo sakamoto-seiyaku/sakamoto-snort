@@ -121,22 +121,18 @@ pub(super) fn verify(p: Packet, id: u16) -> Verdict {
             let mut fields = s.split(|&v| v == 32);
             let tag = fields.next()?;
             let cmd = fields.next()?;
-            require(
-                (tag == b"*" && one_of(cmd, &[b"OK", b"PREAUTH", b"BYE"]))
-                    || (!tag.is_empty()
-                        && tag.iter().all(u8::is_ascii_alphanumeric)
-                        && one_of(
-                            cmd,
-                            &[
-                                b"LOGIN",
-                                b"SELECT",
-                                b"CAPABILITY",
-                                b"LOGOUT",
-                                b"EXAMINE",
-                                b"STARTTLS",
-                            ],
-                        )),
-            )?;
+            let arg1 = fields.next();
+            let arg2 = fields.next();
+            let tagged_ok = !tag.is_empty()
+                && tag.iter().all(u8::is_ascii_alphanumeric)
+                && ((one_of(cmd, &[b"CAPABILITY", b"LOGOUT", b"STARTTLS"])
+                        && arg1.is_none())
+                    || (one_of(cmd, &[b"SELECT", b"EXAMINE"])
+                        && arg1.is_some_and(|a| !a.is_empty()))
+                    || (one_of(cmd, &[b"LOGIN"])
+                        && arg1.is_some_and(|a| !a.is_empty())
+                        && arg2.is_some_and(|a| !a.is_empty())));
+            require((tag == b"*" && one_of(cmd, &[b"OK", b"PREAUTH", b"BYE"])) || tagged_ok)?;
         }
         2018 => {
             let s = line(b, 512)?;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_packet_graph_internal.h"
+#include "sakamoto_product_abi.h"
 
 void
 product_packet_graph_flow_status (product_packet_graph_flow_status_t *status)
@@ -1310,9 +1311,21 @@ show_product_caps_cli (vlib_main_t *vm, unformat_input_t *input,
       ? "explicit_nft_jhash"
       : "canonical_hash";
   u8 ct_fp = __atomic_load_n (&product_packet_graph_main.root_ct_fastpath_enabled, __ATOMIC_ACQUIRE);
-  vlib_cli_output (vm, "%s crc32c=%s nfq_steering=%s root_hash_owners=%u ct_fastpath=%u",
+  u8 ct_deg = __atomic_load_n (&product_packet_graph_main.root_ct_fastpath_degraded, __ATOMIC_ACQUIRE);
+  u8 ob_fc = __atomic_load_n (&product_packet_graph_main.over_budget_fail_closed, __ATOMIC_ACQUIRE);
+  uint32_t health_flags = 0U;
+  uint64_t queue_overflows = 0ULL;
+  product_packet_graph_runtime_health_summary (&health_flags, &queue_overflows);
+  unsigned protection_degraded =
+    (health_flags & SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED) ? 1U : 0U;
+  u64 sni_ob_drops = __atomic_load_n (&product_packet_graph_main.sni_over_budget_drops, __ATOMIC_RELAXED);
+  u64 reass_fc_drops = __atomic_load_n (&product_packet_graph_main.reassembly_fail_closed_drops, __ATOMIC_RELAXED);
+  vlib_cli_output (vm, "%s crc32c=%s nfq_steering=%s root_hash_owners=%u ct_fastpath=%u ct_fastpath_degraded=%u over_budget_fail_closed=%u queue_overflows=%llu protection_degraded=%u sni_over_budget_drops=%llu reassembly_fail_closed_drops=%llu",
                    buf, product_crc32c_active_backend (), steering,
-                   (unsigned) root_owners, (unsigned) ct_fp);
+                   (unsigned) root_owners, (unsigned) ct_fp, (unsigned) ct_deg,
+                   (unsigned) ob_fc, (unsigned long long) queue_overflows,
+                   protection_degraded, (unsigned long long) sni_ob_drops,
+                   (unsigned long long) reass_fc_drops);
   return 0;
 }
 
@@ -1337,14 +1350,22 @@ set_product_root_ct_fastpath_cli (vlib_main_t *vm, unformat_input_t *input,
     mode = 2;
   if (mode < 0 || unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     return clib_error_return (0, "expected: set product root ct-fastpath enable|disable|reset");
+  if (mode == 1
+      && __atomic_load_n (&graph->root_ct_fastpath_degraded, __ATOMIC_ACQUIRE) != 0U)
+    {
+      __atomic_store_n (&graph->root_ct_fastpath_enabled, 0U, __ATOMIC_RELEASE);
+      return clib_error_return (
+        0, "root ct-fastpath is degraded-latched; clear via conntrack slot_mask flush before re-enabling");
+    }
   if (mode == 0 || mode == 1)
     __atomic_store_n (&graph->root_ct_fastpath_enabled, (u8) mode, __ATOMIC_RELEASE);
   for (u32 w = 0; w < PRODUCT_GRAPH_WORKERS; ++w)
     if (graph->flow_pools[w])
       product_flow_runtime_reset_ct_fastpath (graph->flow_pools[w]);
   clib_atomic_fetch_add_relax (&graph->root_ct_fastpath_resets, 1);
-  vlib_cli_output (vm, "root.ct_fastpath enabled=%u resets=%llu",
+  vlib_cli_output (vm, "root.ct_fastpath enabled=%u degraded=%u resets=%llu",
                    (unsigned) __atomic_load_n (&graph->root_ct_fastpath_enabled, __ATOMIC_ACQUIRE),
+                   (unsigned) __atomic_load_n (&graph->root_ct_fastpath_degraded, __ATOMIC_ACQUIRE),
                    (unsigned long long) __atomic_load_n (&graph->root_ct_fastpath_resets, __ATOMIC_RELAXED));
   return 0;
 }
@@ -1353,4 +1374,30 @@ VLIB_CLI_COMMAND (set_product_root_ct_fastpath_command, static) = {
   .path = "set product root ct-fastpath",
   .short_help = "set product root ct-fastpath enable|disable|reset",
   .function = set_product_root_ct_fastpath_cli,
+};
+
+static clib_error_t *
+set_product_over_budget_fail_closed_cli (vlib_main_t *vm, unformat_input_t *input,
+                                         vlib_cli_command_t *cmd)
+{
+  (void) cmd;
+  int enable = -1;
+  if (unformat (input, "enable"))
+    enable = 1;
+  else if (unformat (input, "disable"))
+    enable = 0;
+  if (enable < 0 || unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    return clib_error_return (0, "expected: set product over-budget-fail-closed enable|disable");
+  uint8_t active = 0;
+  int rc = product_packet_graph_fail_closed_config ((uint8_t) enable, 0ULL, &active);
+  if (rc < 0)
+    return clib_error_return (0, "failed to update over-budget-fail-closed rc=%d", rc);
+  vlib_cli_output (vm, "product.over_budget_fail_closed enabled=%u", (unsigned) active);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (set_product_over_budget_fail_closed_command, static) = {
+  .path = "set product over-budget-fail-closed",
+  .short_help = "set product over-budget-fail-closed enable|disable",
+  .function = set_product_over_budget_fail_closed_cli,
 };

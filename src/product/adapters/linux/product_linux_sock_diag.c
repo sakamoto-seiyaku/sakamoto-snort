@@ -13,6 +13,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Exclude inode-less TCP minisock states (TCP_TIME_WAIT=6, TCP_NEW_SYN_RECV=12)
+ * on exact 5-tuple probes so inbound SYN/request_sock entries do not short-circuit
+ * the TCP_LISTEN listener fallback chain. */
+#define SD_TCP_EXACT_STATES_MASK (~((1U << 6) | (1U << 12)))
+
 /* Shared canonical identifier formatter (exact match with Rust `CanonicalSubject::parse`
  * and `app_catalog::normalize_linux_subject_id`).
  * Allowed identifier bytes: lowercase ASCII [a-z0-9._:@+-], length 1..=128
@@ -105,6 +110,9 @@ void product_linux_sock_diag_enqueue (const product_linux_sock_diag_key_t *key, 
 { (void) key; (void) now_us; }
 int product_linux_sock_diag_set_exe_map (const product_linux_exe_map_entry_t *entries, uint32_t count)
 { (void) entries; (void) count; return 0; }
+void product_linux_sock_diag_set_exe_map_hook (
+  product_linux_sock_diag_exe_map_hook_fn fn, void *ctx)
+{ (void) fn; (void) ctx; }
 int product_linux_sock_diag_load_exe_map_file (const char *path)
 { (void) path; return 0; }
 uint32_t product_linux_sock_diag_drain_discovered (
@@ -122,6 +130,8 @@ int product_linux_sock_diag_resolve_sync_for_test (
   const product_linux_sock_diag_key_t *key, uint64_t now_us,
   uint64_t *out_subject_id, char *out_canonical, size_t out_canonical_cap)
 { (void) key; (void) now_us; (void) out_subject_id; (void) out_canonical; (void) out_canonical_cap; return 0; }
+uint32_t product_linux_sock_diag_tcp_exact_states_mask_for_test (void)
+{ return SD_TCP_EXACT_STATES_MASK; }
 
 #else /* defined(__linux__) && !defined(__ANDROID__) */
 
@@ -150,8 +160,8 @@ int product_linux_sock_diag_resolve_sync_for_test (
 #define SOCK_DIAG_RECENT_PIDS 64U
 #define SOCK_DIAG_EXE_MAP_MAX 4096U
 #define SOCK_DIAG_DISCOVERED_MAX 2048U
-#define SOCK_DIAG_MAX_PROC_SCAN 256U
-#define SOCK_DIAG_MAX_FD_SCAN 1024U
+#define SOCK_DIAG_MAX_PROC_SCAN 4096U
+#define SOCK_DIAG_MAX_FD_SCAN 4096U
 #define SOCK_DIAG_MAX_EXE_MAP_FILE_BYTES (512U * 1024U)
 #define SOCK_DIAG_MAX_PROC_FILE_BYTES 8192U
 
@@ -265,6 +275,8 @@ typedef struct
   uint64_t exe_last_check_us;
   uint64_t exe_map_epoch;             /* atomic monotonic counter bumped on exe_map change */
   uint64_t worker_exe_epoch;          /* worker-private last observed exe_map_epoch */
+  product_linux_sock_diag_exe_map_hook_fn exe_map_hook_fn;
+  void *exe_map_hook_ctx;
 
   /* Dynamic discovered subject registry (protected by disc_mu; only worker & control). */
   pthread_mutex_t disc_mu;
@@ -886,6 +898,8 @@ static int
 sd_extract_cgroup_subject (const char *cgroup_buf,
                            int *out_is_service,
                            int *out_is_container,
+                           int *out_in_user_slice,
+                           int *out_cg_kind,
                            char *out_id,
                            size_t out_cap)
 {
@@ -894,6 +908,10 @@ sd_extract_cgroup_subject (const char *cgroup_buf,
   *out_is_service = 0;
   if (out_is_container)
     *out_is_container = 0;
+  if (out_in_user_slice)
+    *out_in_user_slice = 0;
+  if (out_cg_kind)
+    *out_cg_kind = 0;
   out_id[0] = '\0';
 
   const char *line = cgroup_buf;
@@ -963,6 +981,10 @@ sd_extract_cgroup_subject (const char *cgroup_buf,
                           *out_is_service = 0;
                           if (out_is_container)
                             *out_is_container = 1;
+                          if (out_in_user_slice)
+                            *out_in_user_slice = in_user_slice;
+                          if (out_cg_kind)
+                            *out_cg_kind = 1; /* flatpak */
                           return 1;
                         }
                     }
@@ -981,6 +1003,10 @@ sd_extract_cgroup_subject (const char *cgroup_buf,
                           *out_is_service = 0;
                           if (out_is_container)
                             *out_is_container = 1;
+                          if (out_in_user_slice)
+                            *out_in_user_slice = in_user_slice;
+                          if (out_cg_kind)
+                            *out_cg_kind = 2; /* snap */
                           return 1;
                         }
                     }
@@ -1037,6 +1063,10 @@ sd_extract_cgroup_subject (const char *cgroup_buf,
                           *out_is_service = 0;
                           if (out_is_container)
                             *out_is_container = 0;
+                          if (out_in_user_slice)
+                            *out_in_user_slice = in_user_slice;
+                          if (out_cg_kind)
+                            *out_cg_kind = 3; /* xdg app scope */
                           return 1;
                         }
                     }
@@ -1058,6 +1088,10 @@ sd_extract_cgroup_subject (const char *cgroup_buf,
                           *out_is_service = 1;
                           if (out_is_container)
                             *out_is_container = 0;
+                          if (out_in_user_slice)
+                            *out_in_user_slice = 0;
+                          if (out_cg_kind)
+                            *out_cg_kind = 4; /* system service */
                           return 1;
                         }
                     }
@@ -1068,6 +1102,184 @@ sd_extract_cgroup_subject (const char *cgroup_buf,
       if (!nl)
         break;
       line = nl + 1;
+    }
+  return 0;
+}
+
+static int
+sd_mount_fstype_is_safe (const char *fstype)
+{
+  if (!fstype || !fstype[0])
+    return 0;
+  /* Reject fuse / fuse.* / fuseblk / fusectl and overlay overmounts so a
+   * user-namespace FUSE or stacked mount cannot stall root sd_worker_main or
+   * shadow /.flatpak-info. */
+  if (strncmp (fstype, "fuse", 4U) == 0)
+    return 0;
+  if (strcmp (fstype, "overlay") == 0)
+    return 0;
+  return 1;
+}
+
+static int
+sd_verify_flatpak_mountinfo (const char *proc_root, pid_t pid,
+                             const char *cg_id)
+{
+  if (!proc_root || !proc_root[0] || pid <= 0 || !cg_id || !cg_id[0])
+    return 0;
+  char mi_path[320];
+  int mn = snprintf (mi_path, sizeof (mi_path), "%s/%ld/mountinfo",
+                     proc_root, (long) pid);
+  if (mn <= 0 || (size_t) mn >= sizeof (mi_path))
+    return 0;
+  FILE *fp = fopen (mi_path, "re");
+  if (!fp)
+    return 0;
+  /* Scan the ENTIRE mountinfo file so stacked overmounts (e.g. a later
+   * fuse.evil mounted on top of an earlier tmpfs /.flatpak-info or on top of
+   * /) are always detected via the top-of-stack (last) entry. Fail closed on
+   * any truncated overlong line to prevent pushing "- fuse.*" past the buffer. */
+  int root_seen = 0;
+  int root_safe = 0;
+  int fp_seen = 0;
+  int fp_safe = 0;
+  char line[1024];
+  while (fgets (line, sizeof (line), fp) != NULL)
+    {
+      if (strchr (line, '\n') == NULL && !feof (fp))
+        {
+          fclose (fp);
+          return 0;
+        }
+      /* mountinfo format (proc(5)):
+       * 1:mount_id 2:parent_id 3:major:minor 4:root 5:mount_point 6:mount_opts ... - fstype source super_opts */
+      char *save = NULL;
+      char *tok = strtok_r (line, " \t\r\n", &save);
+      int field = 0;
+      const char *mount_point = NULL;
+      const char *fstype = NULL;
+      int saw_sep = 0;
+      while (tok)
+        {
+          field++;
+          if (field == 5)
+            mount_point = tok;
+          else if (!saw_sep && strcmp (tok, "-") == 0)
+            saw_sep = 1;
+          else if (saw_sep && !fstype)
+            {
+              fstype = tok;
+              break;
+            }
+          tok = strtok_r (NULL, " \t\r\n", &save);
+        }
+      if (!mount_point || !fstype)
+        continue;
+      if (strcmp (mount_point, "/") == 0)
+        {
+          root_seen = 1;
+          root_safe = sd_mount_fstype_is_safe (fstype);
+        }
+      else if (strcmp (mount_point, "/.flatpak-info") == 0)
+        {
+          fp_seen = 1;
+          fp_safe = sd_mount_fstype_is_safe (fstype);
+        }
+    }
+  int mi_err = ferror (fp);
+  fclose (fp);
+  if (mi_err || !fp_seen || !fp_safe || !root_seen || !root_safe)
+    return 0;
+
+  /* Verify [Application] name=<cg_id> inside /.flatpak-info (already confirmed
+   * non-FUSE/non-overlay at the top of both / and /.flatpak-info mounts,
+   * opened with O_NONBLOCK|O_NOFOLLOW and bounded EINTR-safe read). */
+  char fp_info_path[352];
+  int fn = snprintf (fp_info_path, sizeof (fp_info_path),
+                     "%s/%ld/root/.flatpak-info", proc_root, (long) pid);
+  if (fn <= 0 || (size_t) fn >= sizeof (fp_info_path))
+    return 0;
+  int fd = open (fp_info_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    return 0;
+  struct stat st;
+  if (fstat (fd, &st) != 0 || !S_ISREG (st.st_mode))
+    {
+      close (fd);
+      return 0;
+    }
+  char info_buf[4097];
+  size_t got = 0U;
+  while (got < 4096U)
+    {
+      ssize_t n = read (fd, info_buf + got, 4096U - got);
+      if (n < 0)
+        {
+          if (errno == EINTR)
+            continue;
+          close (fd);
+          return 0;
+        }
+      if (n == 0)
+        break;
+      got += (size_t) n;
+    }
+  close (fd);
+  info_buf[got] = '\0';
+  int in_app_section = 0;
+  const char *p = info_buf;
+  while (*p)
+    {
+      const char *nl = strchr (p, '\n');
+      size_t len = nl ? (size_t) (nl - p) : strlen (p);
+      while (len > 0U && (p[len - 1U] == '\r' || p[len - 1U] == ' ' || p[len - 1U] == '\t'))
+        len--;
+      if (len > 0U && p[0] == '[')
+        {
+          in_app_section = (len == 13U && strncmp (p, "[Application]", 13U) == 0);
+        }
+      else if (in_app_section && len > 5U && strncmp (p, "name=", 5U) == 0)
+        {
+          const char *val = p + 5;
+          size_t vlen = len - 5U;
+          if (vlen == strlen (cg_id) && strncasecmp (val, cg_id, vlen) == 0)
+            return 1;
+          return 0;
+        }
+      if (!nl)
+        break;
+      p = nl + 1;
+    }
+  return 0;
+}
+
+static int
+sd_verify_snap_evidence (const char *proc_root, pid_t pid,
+                         const char *exe_path, const char *cg_id)
+{
+  if (!cg_id || !cg_id[0])
+    return 0;
+  size_t id_len = strlen (cg_id);
+  /* Evidence 1: executable lives inside /snap/<app>/ */
+  if (exe_path && strncmp (exe_path, "/snap/", 6U) == 0
+      && strncmp (exe_path + 6, cg_id, id_len) == 0
+      && exe_path[6U + id_len] == '/')
+    return 1;
+  /* Evidence 2: kernel-enforced AppArmor label starts with "snap.<app>." */
+  if (proc_root && proc_root[0] && pid > 0)
+    {
+      char aa_path[320];
+      char aa_buf[256];
+      int an = snprintf (aa_path, sizeof (aa_path), "%s/%ld/attr/current",
+                         proc_root, (long) pid);
+      if (an > 0 && (size_t) an < sizeof (aa_path)
+          && sd_read_file_bounded (aa_path, aa_buf, sizeof (aa_buf) - 1U, 1) > 0)
+        {
+          if (strncmp (aa_buf, "snap.", 5U) == 0
+              && strncmp (aa_buf + 5, cg_id, id_len) == 0
+              && aa_buf[5U + id_len] == '.')
+            return 1;
+        }
     }
   return 0;
 }
@@ -1115,28 +1327,66 @@ product_linux_sock_diag_attribute_proc_for_test (
         have_cg = 1;
     }
 
-  /* Priority 1: Flatpak / Snap / systemd XDG app scope from /proc/<pid>/cgroup
-   *             (NEVER open /proc/<pid>/root/... — untrusted userns FUSE can hang root!).
+  /* Priority 1: Verified Flatpak / Snap / non-user-slice XDG app scope from
+   *             /proc/<pid>/cgroup. User-controllable /user.slice scopes are
+   *             NEVER trusted on unit name alone (not even for /usr/bin binaries):
+   *             - Flatpak requires streaming mountinfo match on exact mount point
+   *               "/.flatpak-info" (non-FUSE) + [Application] name=<cg_id>;
+   *             - Snap requires /snap/<app>/ exe_path or AppArmor "snap.<app>.";
+   *             - Plain /user.slice app-*.scope is only accepted when backed by a
+   *               matching exe_map entry (otherwise falls through to Priority 2/4).
    * Priority 2: Catalog exe_path mapping (maps /usr/lib/firefox/firefox -> linux.app:org.mozilla.firefox).
    * Priority 3: Systemd system.slice daemon service (linux.svc:<unit>).
-   * Priority 4: Normalized executable basename fallback (linux.app:<exe>). */
+   * Priority 4: Normalized executable basename fallback (linux.app:<exe>), strictly
+   *             restricted to trusted system paths. */
   int cg_is_service = 0;
   int cg_is_container = 0;
+  int cg_in_user_slice = 0;
+  int cg_kind = 0;
   char cg_id[192];
   int have_cg_id = have_cg
-    && sd_extract_cgroup_subject (cg_buf, &cg_is_service, &cg_is_container, cg_id, sizeof (cg_id));
+    && sd_extract_cgroup_subject (cg_buf, &cg_is_service, &cg_is_container,
+                                  &cg_in_user_slice, &cg_kind, cg_id, sizeof (cg_id));
 
   if (have_cg_id && !cg_is_service)
     {
-      /* Confirmed Flatpak/Snap containers keep their cgroup identity unconditionally.
-       * For non-container XDG scopes, prefer an exact/system catalog mapping when
-       * the cgroup gave only a short name without reverse-DNS '.'. */
-      if (!cg_is_container && strchr (cg_id, '.') == NULL && exe_path[0] != '\0'
-          && sd_lookup_exe_map (exe_path, out_canonical, out_cap, out_subject_id))
-        return 1;
-      if (product_linux_sock_diag_format_subject (
-            "linux.app", cg_id, out_canonical, out_cap, out_subject_id))
-        return 1;
+      int cg_verified = 0;
+      if (cg_kind == 1) /* Flatpak */
+        {
+          cg_verified = sd_verify_flatpak_mountinfo (proc_root, pid, cg_id);
+        }
+      else if (cg_kind == 2) /* Snap */
+        {
+          cg_verified = sd_verify_snap_evidence (proc_root, pid, exe_path, cg_id);
+        }
+      else /* Systemd XDG app-* scope */
+        {
+          if (!cg_in_user_slice)
+            cg_verified = 1;
+          else if (exe_path[0] != '\0')
+            {
+              char mapped[256];
+              char expected[256];
+              if (sd_lookup_exe_map (exe_path, mapped, sizeof (mapped), NULL)
+                  && product_linux_sock_diag_format_subject (
+                       "linux.app", cg_id, expected, sizeof (expected), NULL)
+                  && strcmp (mapped, expected) == 0)
+                cg_verified = 1;
+            }
+        }
+
+      if (cg_verified)
+        {
+          /* Confirmed Flatpak/Snap containers keep their cgroup identity.
+           * For non-container XDG scopes, prefer an exact/system catalog mapping when
+           * the cgroup gave only a short name without reverse-DNS '.'. */
+          if (!cg_is_container && strchr (cg_id, '.') == NULL && exe_path[0] != '\0'
+              && sd_lookup_exe_map (exe_path, out_canonical, out_cap, out_subject_id))
+            return 1;
+          if (product_linux_sock_diag_format_subject (
+                "linux.app", cg_id, out_canonical, out_cap, out_subject_id))
+            return 1;
+        }
     }
 
   if (exe_path[0] != '\0'
@@ -1150,7 +1400,7 @@ product_linux_sock_diag_attribute_proc_for_test (
         return 1;
     }
 
-  if (exe_path[0] != '\0')
+  if (exe_path[0] != '\0' && sd_is_trusted_system_path (exe_path))
     {
       const char *base = sd_basename (exe_path);
       if (base[0] != '\0'
@@ -1350,6 +1600,18 @@ sd_find_pid_by_inode (const char *proc_root, uint32_t inode, uint32_t uid, pid_t
       pid_t pid = (pid_t) val;
       if (pid == self_pid)
         continue;
+
+      /* Skip kernel threads (no /proc/<pid>/exe) without consuming scan budget. */
+      {
+        char exe_link[320];
+        char exe_probe[16];
+        int en = snprintf (exe_link, sizeof (exe_link), "%s/%ld/exe", proc_root, (long) pid);
+        if (en > 0 && (size_t) en < sizeof (exe_link))
+          {
+            if (readlink (exe_link, exe_probe, sizeof (exe_probe)) < 0 && errno == ENOENT)
+              continue;
+          }
+      }
 
       /* Filter by /proc/<pid> owner UID before opening /proc/<pid>/fd. */
       if (uid != UINT32_MAX)
@@ -1595,13 +1857,30 @@ sd_netlink_query_once (int nl_fd,
       if (!(pfds[0].revents & POLLIN))
         return -EIO;
 
-      ssize_t rlen = recv (nl_fd, rbuf, sizeof (rbuf), 0);
+      struct sockaddr_nl sender;
+      memset (&sender, 0, sizeof (sender));
+      struct iovec iov = { .iov_base = rbuf, .iov_len = sizeof (rbuf) };
+      struct msghdr msg;
+      memset (&msg, 0, sizeof (msg));
+      msg.msg_name = &sender;
+      msg.msg_namelen = sizeof (sender);
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1U;
+      ssize_t rlen = recvmsg (nl_fd, &msg, 0);
       if (rlen < 0)
         {
           if (errno == EINTR || errno == EAGAIN)
             continue;
           return -errno;
         }
+      if (rlen == 0)
+        return -EPROTO;
+      if (msg.msg_namelen != sizeof (sender)
+          || sender.nl_family != AF_NETLINK
+          || sender.nl_pid != 0U)
+        continue;
+      if ((msg.msg_flags & MSG_TRUNC) != 0)
+        return -EMSGSIZE;
       for (const struct nlmsghdr *nlh = (const struct nlmsghdr *) rbuf;
            rlen >= (ssize_t) sizeof (struct nlmsghdr)
              && NLMSG_OK (nlh, (size_t) rlen);
@@ -1671,7 +1950,7 @@ sd_query_socket_probe (const product_linux_sock_diag_key_t *probe,
 
 /* Query NETLINK_SOCK_DIAG (or test hook) with full Linux socket fallback chain:
  *   TCP:
- *     1) exact 5-tuple (~0U)
+ *     1) exact 5-tuple (SD_TCP_EXACT_STATES_MASK; excludes TCP_TIME_WAIT & TCP_NEW_SYN_RECV)
  *     2) local_ip:local_port TCP_LISTEN (inbound SYN to local server)
  *     3) wildcard:local_port TCP_LISTEN
  *     4) if IPv4: dual-stack AF_INET6 ::ffff:<local> / ::ffff:<remote> exact,
@@ -1690,11 +1969,14 @@ sd_query_socket (const product_linux_sock_diag_key_t *key,
 {
   static const uint8_t zero_ip[16] = { 0 };
   const uint32_t tcp_listen_mask = 1U << 10; /* TCP_LISTEN == 10 */
+  const uint32_t exact_mask =
+    key->protocol == IPPROTO_TCP ? SD_TCP_EXACT_STATES_MASK : ~0U;
 
   product_linux_sock_diag_key_t probe = *key;
   probe.reserved = 0U;
-  int rc = sd_query_socket_probe (&probe, ~0U, out_uid, out_cookie, out_inode);
-  if (rc == 0 || rc == -ECANCELED)
+  *out_inode = 0U;
+  int rc = sd_query_socket_probe (&probe, exact_mask, out_uid, out_cookie, out_inode);
+  if (rc == -ECANCELED || (rc == 0 && *out_inode != 0U))
     return rc;
 
   if (key->protocol == IPPROTO_TCP)
@@ -1703,13 +1985,15 @@ sd_query_socket (const product_linux_sock_diag_key_t *key,
       memset (probe.remote_ip, 0, sizeof (probe.remote_ip));
       probe.remote_port = 0U;
       probe.reserved = 1U; /* TCP_LISTEN probe hint */
+      *out_inode = 0U;
       rc = sd_query_socket_probe (&probe, tcp_listen_mask, out_uid, out_cookie, out_inode);
-      if (rc == 0 || rc == -ECANCELED)
+      if (rc == -ECANCELED || (rc == 0 && *out_inode != 0U))
         return rc;
 
       memcpy (probe.local_ip, zero_ip, 16U);
+      *out_inode = 0U;
       rc = sd_query_socket_probe (&probe, tcp_listen_mask, out_uid, out_cookie, out_inode);
-      if (rc == 0 || rc == -ECANCELED)
+      if (rc == -ECANCELED || (rc == 0 && *out_inode != 0U))
         return rc;
 
       /* Dual-stack AF_INET6 (::ffff:a.b.c.d / [::]) fallback for IPv4 packets. */
@@ -1720,23 +2004,26 @@ sd_query_socket (const product_linux_sock_diag_key_t *key,
           sd_make_v4_mapped_v6 (key->remote_ip, probe.remote_ip);
           probe.remote_port = key->remote_port;
           probe.reserved = 0U;
-          rc = sd_query_socket_probe (&probe, ~0U, out_uid, out_cookie, out_inode);
-          if (rc == 0 || rc == -ECANCELED)
+          *out_inode = 0U;
+          rc = sd_query_socket_probe (&probe, SD_TCP_EXACT_STATES_MASK, out_uid, out_cookie, out_inode);
+          if (rc == -ECANCELED || (rc == 0 && *out_inode != 0U))
             return rc;
 
           memset (probe.remote_ip, 0, sizeof (probe.remote_ip));
           probe.remote_port = 0U;
           probe.reserved = 1U;
+          *out_inode = 0U;
           rc = sd_query_socket_probe (&probe, tcp_listen_mask, out_uid, out_cookie, out_inode);
-          if (rc == 0 || rc == -ECANCELED)
+          if (rc == -ECANCELED || (rc == 0 && *out_inode != 0U))
             return rc;
 
           memcpy (probe.local_ip, zero_ip, 16U);
+          *out_inode = 0U;
           rc = sd_query_socket_probe (&probe, tcp_listen_mask, out_uid, out_cookie, out_inode);
-          if (rc == 0 || rc == -ECANCELED)
+          if (rc == -ECANCELED || (rc == 0 && *out_inode != 0U))
             return rc;
         }
-      return rc;
+      return (rc == 0 && *out_inode == 0U) ? -ENOENT : rc;
     }
 
   if (key->protocol == IPPROTO_UDP)
@@ -2178,10 +2465,25 @@ product_linux_sock_diag_set_exe_map (
   free (g_sd.exe_entries);
   g_sd.exe_entries = next;
   g_sd.exe_count = kept;
+  product_linux_sock_diag_exe_map_hook_fn hook_fn = g_sd.exe_map_hook_fn;
+  void *hook_ctx = g_sd.exe_map_hook_ctx;
   pthread_mutex_unlock (&g_sd.exe_mu);
   __atomic_fetch_add (&g_sd.exe_map_epoch, 1ULL, __ATOMIC_RELEASE);
   sd_invalidate_tuples_safe ();
+  if (hook_fn)
+    hook_fn (hook_ctx);
   return 0;
+}
+
+void
+product_linux_sock_diag_set_exe_map_hook (
+  product_linux_sock_diag_exe_map_hook_fn fn,
+  void *ctx)
+{
+  pthread_mutex_lock (&g_sd.exe_mu);
+  g_sd.exe_map_hook_fn = fn;
+  g_sd.exe_map_hook_ctx = ctx;
+  pthread_mutex_unlock (&g_sd.exe_mu);
 }
 
 int
@@ -2336,6 +2638,12 @@ product_linux_sock_diag_resolve_sync_for_test (
   int rc = sd_resolve_one (key, now_us, out_subject_id, out_canonical, out_canonical_cap);
   sd_flush_discovered_file ();
   return rc;
+}
+
+uint32_t
+product_linux_sock_diag_tcp_exact_states_mask_for_test (void)
+{
+  return SD_TCP_EXACT_STATES_MASK;
 }
 
 #endif /* defined(__linux__) && !defined(__ANDROID__) */

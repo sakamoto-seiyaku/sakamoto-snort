@@ -184,7 +184,10 @@ static int usable (unsigned family, const uint8_t *a)
 {
   if (family == 4) return a[0] && a[0] != 127 && a[0] < 224;
   static const uint8_t zero[16];
+  static const uint8_t v4_mapped_prefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
   if (!memcmp (a, zero, 16) || a[0] == 0xff) return 0;
+  /* Reject RFC 4291 ::ffff:0:0/96 IPv4-mapped AAAA records to prevent IPv4 rule bypass. */
+  if (!memcmp (a, v4_mapped_prefix, sizeof (v4_mapped_prefix))) return 0;
   for (unsigned i = 0; i < 15; ++i) if (a[i]) return 1;
   return a[15] != 1;
 }
@@ -488,11 +491,31 @@ void product_dns_assoc_advance (product_dns_assoc_t *table, uint64_t now_us,
     {
       assoc_bucket_t *b = &table->buckets[i];
       int dirty = 0;
-      for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+      uint32_t s0 = __atomic_load_n (&b->seq, __ATOMIC_ACQUIRE);
+      if ((s0 & 1U) != 0U)
         {
-          assoc_slot_t peek;
-          assoc_slot_load (&peek, &b->ways[w]);
-          if (peek.entry.used) { dirty = 1; break; }
+          dirty = 1;
+        }
+      else
+        {
+          for (unsigned w = 0; w < PRODUCT_DNS_ASSOC_WAYS; ++w)
+            {
+              assoc_slot_t peek;
+              assoc_slot_load (&peek, &b->ways[w]);
+              if (peek.entry.used
+                  && (peek.entry.expires <= now_us
+                      || (!lagging
+                          && (peek.entry.source.network_revision < high_net
+                              || peek.entry.source.route_revision < high_route))))
+                {
+                  dirty = 1;
+                  break;
+                }
+            }
+          __atomic_thread_fence (__ATOMIC_ACQUIRE);
+          uint32_t s1 = __atomic_load_n (&b->seq, __ATOMIC_ACQUIRE);
+          if (s0 != s1)
+            dirty = 1;
         }
       if (!dirty) continue;
       bucket_write_begin (b);
@@ -525,6 +548,8 @@ void product_dns_assoc_qualify (const product_dns_assoc_t *table, uint64_t now_u
     return;
   uint8_t norm_addr[16] = {0};
   memcpy (norm_addr, address, family == 4 ? 4U : 16U);
+  if (!usable (family, norm_addr))
+    return;
   const assoc_bucket_t *b = &table->buckets[assoc_bucket_index (family, norm_addr)];
   assoc_slot_t snap;
   int found = 0;

@@ -202,7 +202,7 @@ _Static_assert (offsetof (product_flow_entry_t, http_mode) < 128,
                 "Accounting and transport updates fit in the first 128 bytes");
 _Static_assert (offsetof (product_flow_entry_t, canonical_hash) < 192,
                 "Verified steady-state hash check must stay in CL 2");
-_Static_assert (sizeof (product_flow_cold_t) == 8344, "Bound parser reservation");
+_Static_assert (sizeof (product_flow_cold_t) == 32920, "Bound parser reservation");
 _Static_assert (offsetof (product_flow_entry_t, key) == 192,
                 "Flow tracker, accounting and policy must fit in the first 192 bytes");
 _Static_assert (offsetof (product_flow_recog_t, sni.deadline_us) + sizeof (uint64_t) <= 64,
@@ -444,6 +444,13 @@ const product_flow_entry_t *product_flow_entry_current_hinted (product_flow_runt
 int product_flow_entry_enrich_uid (product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, uint64_t generation,
   uint64_t incarnation, uint32_t uid, uint64_t timestamp_us);
+int product_flow_entry_enrich_uid_ex (product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment, uint64_t generation,
+  uint64_t incarnation, uint32_t uid, uint64_t timestamp_us,
+  uint32_t *out_slot);
+int product_flow_entry_clear_uid_ex (product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment, uint64_t generation,
+  uint64_t incarnation, uint64_t timestamp_us, uint32_t *out_slot);
 
 /* Current owner only; synchronous payload borrow, never retained. Stale
  * generation/incarnation or ended entries reject before feature mutation. */
@@ -523,6 +530,9 @@ product_flow_reschedule_if_changed (product_flow_runtime_t *pool, uint32_t slot,
 }
 uint32_t product_flow_sni_retained_bytes (const product_flow_entry_t *);
 void product_flow_sni_stop (product_flow_entry_t *, unsigned);
+int product_flow_sni_latch_late_udp_handshake (product_flow_entry_t *);
+int product_flow_entry_latch_late_udp_handshake (product_flow_runtime_t *, uint32_t slot,
+  uint64_t generation, uint64_t incarnation);
 /* Owner-thread observer for the packet that product_flow_sni_observe just saw. */
 void product_flow_http_observe (product_flow_entry_t *, const product_packet_facts_t *,
   const uint8_t *, uint32_t);
@@ -543,6 +553,8 @@ typedef struct {
   uint8_t valid;
   uint8_t had_direct_target;
   uint8_t had_non_http_cold;
+  uint8_t syn_started;
+  uint8_t had_recog;
   uint8_t http_mode;
   uint8_t more;
   uint8_t has_denied;

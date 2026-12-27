@@ -139,6 +139,29 @@ void product_flow_http_observe (product_flow_entry_t *entry, const product_packe
       unsigned saved = entry->http.prefix_length;
       if (!length || side || (entry->http_mode == PRODUCT_HTTP_NOT_HTTP && !saved)) return;
       const product_flow_recog_t *recog_ro = product_flow_recog_ro (entry);
+      if (!saved)
+        {
+          if (recog_ro && recog_ro->sni.stop != PRODUCT_SNI_RUNNING
+              && recog_ro->sni.stop != PRODUCT_SNI_UNSUPPORTED)
+            {
+              entry->http_mode = PRODUCT_HTTP_NOT_HTTP;
+              return;
+            }
+          int have_base = 0;
+          uint32_t base_seq = 0;
+          if (entry->cold && entry->cold->tcp_bytes.started[0])
+            {
+              have_base = 1;
+              base_seq = entry->cold->tcp_bytes.base_sequence[0];
+            }
+          else if ((entry->syn_started & 1U) != 0U && recog_ro)
+            {
+              have_base = 1;
+              base_seq = recog_ro->syn_sequence[0];
+            }
+          if (have_base && sequence != base_seq)
+            return;
+        }
       unsigned first = saved ? recog_ro->http_prefix[0] : payload[0];
       unsigned mode = first >= 'A' && first <= 'Z' ? PRODUCT_HTTP_ACTIVE
                     : first == 4 || first == 5 ? PRODUCT_HTTP_SOCKS : PRODUCT_HTTP_NOT_HTTP;
@@ -255,6 +278,8 @@ void product_flow_http_snapshot_capture (const product_flow_entry_t *entry,
   if (!entry || entry->key.protocol != 6) return;
   out->had_direct_target = 0;
   out->had_non_http_cold = 0;
+  out->syn_started = entry->syn_started;
+  out->had_recog = entry->recog != NULL ? 1U : 0U;
   out->http_mode = entry->http_mode;
   out->more = entry->http.more;
   out->has_denied = entry->http.has_denied;
@@ -308,10 +333,14 @@ product_flow_entry_status_t product_flow_http_snapshot_restore (
       entry->http.has_denied = snap->has_denied;
       entry->http.identify_done = 0U;
       entry->http.prefix_length = snap->prefix_length;
+      entry->syn_started = snap->syn_started;
       entry->names_revision = snap->names_revision;
       if (entry->recog)
         {
-          memcpy (entry->recog->http_prefix, snap->http_prefix, sizeof (entry->recog->http_prefix));
+          if (snap->had_recog || snap->prefix_length)
+            memcpy (entry->recog->http_prefix, snap->http_prefix, sizeof (entry->recog->http_prefix));
+          else
+            memset (entry->recog->http_prefix, 0, sizeof (entry->recog->http_prefix));
           entry->recog->http_prefix_next = snap->http_prefix_next;
           if (!snap->had_non_http_cold)
             entry->recog->sni = snap->sni;

@@ -630,10 +630,12 @@ uint64_t product_flow_entry_current_incarnation_hinted (
   return entry ? entry->incarnation : 0;
 }
 
-int product_flow_entry_enrich_uid (product_flow_runtime_t *pool,
+int product_flow_entry_enrich_uid_ex (product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, uint64_t generation,
-  uint64_t incarnation, uint32_t uid, uint64_t timestamp_us)
+  uint64_t incarnation, uint32_t uid, uint64_t timestamp_us,
+  uint32_t *out_slot)
 {
+  if (out_slot) *out_slot = UINT32_MAX;
   if (!pool || !assignment || !incarnation || uid == PRODUCT_FLOW_ENTRY_UID_UNKNOWN
       || !generation || pool->stats.generation != generation
       || assignment->execution_owner != pool->stats.worker_index)
@@ -644,6 +646,7 @@ int product_flow_entry_enrich_uid (product_flow_runtime_t *pool,
   if (entry->incarnation != incarnation
       || (entry->deadline_us && entry->deadline_us <= timestamp_us)) return 0;
   if (entry->uid == uid) return 0;
+  if (out_slot) *out_slot = slot;
   if (entry->uid != PRODUCT_FLOW_ENTRY_UID_UNKNOWN)
     return product_flow_runtime_close(pool, slot, generation, incarnation,
         PRODUCT_FLOW_END_REPLACED) == PRODUCT_FLOW_ENTRY_STATUS_OK ? 2 : -1;
@@ -653,6 +656,45 @@ int product_flow_entry_enrich_uid (product_flow_runtime_t *pool,
   entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
   entry->winner_rule_id = 0;
   entry->reason_id = 0;
+  return 1;
+}
+
+int product_flow_entry_enrich_uid (product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment, uint64_t generation,
+  uint64_t incarnation, uint32_t uid, uint64_t timestamp_us)
+{
+  return product_flow_entry_enrich_uid_ex (
+    pool, assignment, generation, incarnation, uid, timestamp_us, NULL);
+}
+
+int product_flow_entry_clear_uid_ex (product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment, uint64_t generation,
+  uint64_t incarnation, uint64_t timestamp_us, uint32_t *out_slot)
+{
+  if (out_slot) *out_slot = UINT32_MAX;
+  if (!pool || !assignment || !incarnation || !generation
+      || pool->stats.generation != generation
+      || assignment->execution_owner != pool->stats.worker_index)
+    return 0;
+  uint32_t slot = find_entry(pool, assignment);
+  if (slot == NO_SLOT) return 0;
+  product_flow_entry_t *entry = &pool->slots[slot].entry;
+  if (entry->incarnation != incarnation
+      || (entry->deadline_us && entry->deadline_us <= timestamp_us))
+    return 0;
+  if (entry->uid == PRODUCT_FLOW_ENTRY_UID_UNKNOWN)
+    return 0;
+  if (out_slot) *out_slot = slot;
+  entry->uid = PRODUCT_FLOW_ENTRY_UID_UNKNOWN;
+  if ((entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) == 0U)
+    {
+      entry->subject_id = 0;
+      entry->subject_kind = 0;
+    }
+  entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
+  entry->winner_rule_id = 0;
+  entry->reason_id = 0;
+  entry->http.ct_fastpath_promoted = 0;
   return 1;
 }
 
@@ -1268,30 +1310,45 @@ product_flow_entry_observe_impl (
           entry->subject_id = packet->subject_id;
           entry->subject_kind = packet->subject_kind & 0x7U;
           entry->subject_flags = packet->subject_flags;
-          if ((packet->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U)
+          entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
+          entry->winner_rule_id = 0U;
+          entry->reason_id = 0U;
+          entry->http.ct_fastpath_promoted = 0U;
+          observation->subject_upgraded = 1U;
+        }
+      else if ((entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) == 0U
+               && packet->subject_id != 0U)
+        {
+          if (packet->subject_id != entry->subject_id)
             {
+              /* Any unlocked subject upgrade or transition invalidates cached flow
+               * policy decisions so stale allow/drop verdicts never survive. */
+              entry->subject_id = packet->subject_id;
+              entry->subject_kind = packet->subject_kind & 0x7U;
+              entry->subject_flags = packet->subject_flags;
               entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
               entry->winner_rule_id = 0U;
               entry->reason_id = 0U;
               entry->http.ct_fastpath_promoted = 0U;
               observation->subject_upgraded = 1U;
             }
-        }
-      else if ((entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) == 0U
-               && (packet->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U
-               && packet->subject_id != 0U
-               && packet->subject_id != entry->subject_id)
-        {
-          /* Monotonic one-way upgrade from fallback UID attribution to a locked
-           * application/service subject; invalidate cached flow policy decision. */
-          entry->subject_id = packet->subject_id;
-          entry->subject_kind = packet->subject_kind & 0x7U;
-          entry->subject_flags |= PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
-          entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
-          entry->winner_rule_id = 0U;
-          entry->reason_id = 0U;
-          entry->http.ct_fastpath_promoted = 0U;
-          observation->subject_upgraded = 1U;
+          else if ((packet->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U)
+            {
+              /* Same subject_id promoted from unlocked subject_map to LOCKED
+               * sock_diag identity: latch LOCKED and invalidate cached policy
+               * state if subject_kind also changed. */
+              uint8_t new_kind = packet->subject_kind & 0x7U;
+              entry->subject_flags |= PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
+              if (new_kind != 0U && new_kind != entry->subject_kind)
+                {
+                  entry->subject_kind = new_kind;
+                  entry->decision = PRODUCT_FLOW_ENTRY_DECISION_NONE;
+                  entry->winner_rule_id = 0U;
+                  entry->reason_id = 0U;
+                  entry->http.ct_fastpath_promoted = 0U;
+                  observation->subject_upgraded = 1U;
+                }
+            }
         }
       pool->stats.reuse_count++;
       pool->stats.protocol[protocol].hits++;
@@ -1583,4 +1640,16 @@ product_flow_entry_restore_tcp_state (
   entry->protocol_state.tcp = *saved_tcp;
   return product_flow_runtime_set_deadline (
     pool, slot, generation, incarnation, saved_deadline_us, saved_timeout_class);
+}
+
+int
+product_flow_entry_latch_late_udp_handshake (
+  product_flow_runtime_t *pool, uint32_t slot,
+  uint64_t generation, uint64_t incarnation)
+{
+  product_flow_entry_t *entry = NULL;
+  if (product_flow_runtime_active_entry (pool, slot, generation, incarnation, &entry)
+      != PRODUCT_FLOW_ENTRY_STATUS_OK)
+    return 0;
+  return product_flow_sni_latch_late_udp_handshake (entry);
 }

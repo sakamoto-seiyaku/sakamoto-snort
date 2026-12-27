@@ -627,6 +627,46 @@ static void test_subject_map_null_out_and_post_flowless_blocked_contract(void) {
   free(map);
 }
 
+static void test_forward_wan_to_lan_origin_attribution(void) {
+  /* C-P1-05: Unsolicited WAN -> LAN FORWARD ORIG packet must attribute DEVICE
+   * subject to the internal LAN destination, not the external WAN source IP. */
+  product_subject_map_t *map = calloc(1, sizeof(*map));
+  assert(map != NULL);
+  product_subject_map_init(map, SAKAMOTO_SUBJECT_PLATFORM_LINUX);
+
+  uint8_t wan_ip[4] = { 198, 51, 100, 20 };
+  uint8_t lan_ip[4] = { 192, 168, 1, 50 };
+  uint64_t expected_lan_dev = sakamoto_subject_id_device_ip(4U, lan_ip);
+  uint64_t wrong_wan_dev = sakamoto_subject_id_device_ip(4U, wan_ip);
+  assert(expected_lan_dev != wrong_wan_dev);
+
+  product_resolved_subjects_t res;
+  /* WAN -> LAN ORIG (flow_direction = 1) */
+  product_subject_resolve_packet(
+      map, PRODUCT_L4_POLICY_DIRECTION_FORWARD, 0U, UINT32_MAX, 4U,
+      wan_ip, lan_ip, 1U, 1U, &res);
+  assert(res.subject_count >= 2U);
+  assert(res.subjects[1].kind == SKIMG2_SUBJECT_DEVICE);
+  assert(res.subjects[1].id == expected_lan_dev);
+
+  /* LAN -> WAN REPLY (flow_direction = 2) for same WAN-initiated flow */
+  product_subject_resolve_packet(
+      map, PRODUCT_L4_POLICY_DIRECTION_FORWARD, 0U, UINT32_MAX, 4U,
+      lan_ip, wan_ip, 1U, 2U, &res);
+  assert(res.subject_count >= 2U);
+  assert(res.subjects[1].kind == SKIMG2_SUBJECT_DEVICE);
+  assert(res.subjects[1].id == expected_lan_dev);
+
+  /* LAN -> WAN ORIG (flow_direction = 1) still attributes to LAN source */
+  product_subject_resolve_packet(
+      map, PRODUCT_L4_POLICY_DIRECTION_FORWARD, 0U, UINT32_MAX, 4U,
+      lan_ip, wan_ip, 1U, 1U, &res);
+  assert(res.subject_count >= 2U);
+  assert(res.subjects[1].kind == SKIMG2_SUBJECT_DEVICE);
+  assert(res.subjects[1].id == expected_lan_dev);
+  free(map);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--eval-phase-b") == 0) {
     eval_phase_b_skimg(argv[2]);
@@ -635,6 +675,7 @@ int main(int argc, char **argv) {
   }
   test_fnv1a_golden_vectors();
   test_subject_map_and_forward_resolution();
+  test_forward_wan_to_lan_origin_attribution();
   test_subject_map_concurrent_zero_fail_open();
   test_subject_map_null_out_and_post_flowless_blocked_contract();
   test_blocked_observation_v15_subject_wire();

@@ -79,6 +79,9 @@ define product_core_status_reply {
     string policy_snapshot_identity[96];
     /* Logical VPP worker position of VPN TUN lane; ~0 for Root. */
     u32 product_graph_tun_io_worker_index;
+    /* 2B runtime health degradation flags & queue overflow count. */
+    u32 runtime_health_flags;
+    u64 queue_overflow_count;
 };
 
 /**
@@ -201,6 +204,8 @@ define product_core_diagnostics_reply {
     u64 policy_l4_typed_match_policy_key;
     u64 policy_l4_typed_match_probe_key;
     u64 policy_l4_last_evaluation_probe_key;
+    u32 runtime_health_flags;
+    u64 queue_overflow_count;
 };
 
 typedef product_network_entry {
@@ -424,4 +429,18 @@ define product_core_subject_map_publish_reply {
   u64 active_revision;
   u64 active_version;
   u32 entry_count;
+};
+
+/* Configure 2B over-budget fail-closed mode (default enabled = 1). */
+define product_core_fail_closed_config {
+  u32 client_index;
+  u32 context;
+  u64 expected_generation;
+  u8 enable;
+};
+
+define product_core_fail_closed_config_reply {
+  u32 context;
+  i32 retval;
+  u8 active_enabled;
 };

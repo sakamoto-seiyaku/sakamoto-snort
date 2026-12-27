@@ -523,8 +523,13 @@ static u32 controlled_recog_rev = 0;
 static u8 controlled_policy_recog_rev = 0;
 static u32 controlled_names_rev = 0;
 static u8 controlled_origin_a = 1;
+static u8 controlled_subject_flags = 0;
+static u64 controlled_subject_id = 0;
+static u8 controlled_subject_upgraded = 0;
 static product_http_flow_t *controlled_http_state = NULL;
 static product_flow_cold_t *controlled_cold = NULL;
+static const uint8_t *controlled_late_udp_payload = NULL;
+static uint32_t controlled_late_udp_len = 0;
 static char controlled_pool;
 static product_flow_policy_identity_t submitted_identity;
 static u64 submitted_winner;
@@ -624,6 +629,7 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
       ? controlled_entry.http.ct_fastpath_promoted : 0U;
     controlled_entry=(product_flow_entry_t){.in_use=1,.linked=1,.incarnation=controlled_inc,
       .origin_is_endpoint_a=controlled_origin_a,
+      .subject_id=controlled_subject_id,.subject_flags=controlled_subject_flags,
       .recognition_revision=controlled_recog_rev,.names_revision=controlled_names_rev,
       .policy_recog_rev=(uint8_t)(controlled_policy_recog_rev & 0x7FU),
       .policy_generation=e->generation,.policy_revision=e->revision,.policy_snapshot_hash=e->snapshot_hash,
@@ -634,6 +640,29 @@ static void product_packet_graph_flow_observe(vlib_main_t *vm,u32 index,product_
     controlled_entry.http.ct_fastpath_promoted=keep_ct_fp;
     controlled_entry.recog=&controlled_recog;
     controlled_entry.key.protocol=controlled_proto;
+    if (controlled_proto == 17 && controlled_late_udp_payload && controlled_late_udp_len >= 5U
+        && controlled_recog.sni.handshake_seen == 0U
+        && controlled_recog.sni.stop != PRODUCT_SNI_RUNNING
+        && controlled_recog.sni.stop != PRODUCT_SNI_COMPLETE
+        && controlled_recog.sni.stop != PRODUCT_SNI_FLOW_END
+        && product_sni_udp_is_handshake_magic(controlled_late_udp_payload, controlled_late_udp_len)) {
+      controlled_recog.sni.handshake_seen = 1U;
+      controlled_names_rev++;
+      controlled_entry.names_revision = controlled_names_rev;
+      if (product_packet_graph_main.flow_plans[0]
+          && controlled_slot < product_packet_graph_main.flow_capacity) {
+        product_packet_graph_main.flow_plans[0][controlled_slot].dir[0].valid = 0;
+        product_packet_graph_main.flow_plans[0][controlled_slot].dir[1].valid = 0;
+      }
+    }
+    if (controlled_subject_upgraded) {
+      out->subject_upgraded = 1U;
+      if (product_packet_graph_main.flow_plans[0]
+          && controlled_slot < product_packet_graph_main.flow_capacity) {
+        product_packet_graph_main.flow_plans[0][controlled_slot].dir[0].valid = 0;
+        product_packet_graph_main.flow_plans[0][controlled_slot].dir[1].valid = 0;
+      }
+    }
     out->entry=&controlled_entry;out->slot=controlled_slot;out->created=controlled_created;
     out->tracker.facts.state=controlled_ct_state;
     out->tracker.facts.direction=controlled_flow_dir;
@@ -2250,6 +2279,235 @@ static product_skimg2_handle_t *build_prefinal_img(uint64_t rev, uint8_t default
   return out;
 }
 
+static int mock_sd_enoent_query(void *ctx,
+                                const product_linux_sock_diag_key_t *key,
+                                uint32_t *out_uid, uint64_t *out_cookie,
+                                uint32_t *out_inode) {
+  (void)ctx; (void)key; (void)out_uid; (void)out_cookie; (void)out_inode;
+  return -ENOENT;
+}
+
+static product_skimg2_handle_t *build_app_allow_img(uint64_t rev, uint64_t app_sid) {
+  uint8_t pred[1] = { SKIMG2_OP_TRUE };
+  uint32_t nsec = 5, hdr_sz = 64;
+  uint32_t off = hdr_sz + nsec * 32;
+  uint32_t off_bind = off; off += 24;
+  uint32_t off_rref = off; off += 8;
+  uint32_t off_rule = off; off += 40;
+  uint32_t off_act = off; off += 48;
+  uint32_t off_pred = off; off += 8;
+  uint8_t *b = calloc(1, off); assert(b != NULL);
+  skimg2_header_t h; memset(&h, 0, sizeof(h));
+  memcpy(h.magic, "SKIMG002", 8);
+  h.format_version = SKIMG2_VERSION; h.section_count = nsec;
+  h.generation = 7; h.revision = rev; h.total_bytes = off;
+  h.default_action_idx = 1; h.default_visibility_mask = 0x7;
+  memcpy(b, &h, sizeof(h));
+  skimg_section_desc_t d[5] = {
+    { SKIMG2_SEC_BIND, 0, off_bind, 24, 1, 24 },
+    { SKIMG2_SEC_RULE_REF, 0, off_rref, 4, 1, 4 },
+    { SKIMG2_SEC_RULE, 0, off_rule, 40, 1, 40 },
+    { SKIMG2_SEC_ACTION, 0, off_act, 48, 2, 24 },
+    { SKIMG2_SEC_PRED_BYTES, 0, off_pred, 1, 1, 1 },
+  };
+  memcpy(b + hdr_sz, d, sizeof(d));
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_APP, 0, app_sid, 0, 1 };
+  memcpy(b + off_bind, &bind, sizeof(bind));
+  uint32_t rref = 0; memcpy(b + off_rref, &rref, 4);
+  skimg2_rule_t rule; memset(&rule, 0, sizeof(rule));
+  rule.rule_id = 950; rule.winner_rank = 0; rule.action_idx = 0;
+  rule.pred_off = 0; rule.pred_len = 1;
+  rule.position = SKIMG2_POS_POST; rule.mode = SKIMG2_MODE_ENFORCE; rule.reason_id = 950;
+  memcpy(b + off_rule, &rule, sizeof(rule));
+  skimg2_action_t acts[2]; memset(acts, 0, sizeof(acts));
+  acts[0].access = SKIMG2_ACCESS_DROP;
+  acts[1].access = SKIMG2_ACCESS_ALLOW;
+  memcpy(b + off_act, acts, sizeof(acts));
+  memcpy(b + off_pred, pred, 1);
+  uint32_t pcrc = pb_crc32c(b + 64, off - 64); memcpy(b + 48, &pcrc, 4);
+  uint32_t hcrc = pb_crc32c(b, 64); memcpy(b + 44, &hcrc, 4);
+  char tmpl[] = "/tmp/skimg2-app-XXXXXX";
+  int fd = mkstemp(tmpl); assert(fd >= 0);
+  assert(write(fd, b, off) == (ssize_t)off);
+  assert(fchmod(fd, 0444) == 0);
+  close(fd); free(b);
+  product_skimg2_handle_t *out = NULL; product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  assert(product_skimg2_map_path(tmpl, PRODUCT_SKIMG2_DEFAULT_MAX_BYTES, &out, &err) == 1 && out != NULL);
+  unlink(tmpl);
+  return out;
+}
+
+static product_skimg2_handle_t *build_sni_ct_est_img(uint64_t rev) {
+  /* Rule: POST ENFORCE DROP when AND(DIRECTION==OUTPUT, CT_STATE==ESTABLISHED, SNI_ABSENT);
+   * default ALLOW. Used to verify NEW->ESTABLISHED transition cannot prematurely
+   * promote ct-fastpath from a stale CT_NEW dir[0] plan. */
+  uint8_t pred_buf[8] = {
+    SKIMG2_OP_AND, 3,
+    SKIMG2_OP_DIRECTION, PRODUCT_PACKET_DIRECTION_OUTPUT,
+    SKIMG2_OP_CT_STATE, PRODUCT_CT_ESTABLISHED,
+    SKIMG2_OP_SNI_ABSENT,
+    0
+  };
+  uint32_t nsec = 5U, hdr_sz = 64U;
+  uint32_t off = hdr_sz + nsec * 32U;
+  uint32_t off_bind = off; off += 24U;
+  uint32_t off_rref = off; off += 8U;
+  uint32_t off_rule = off; off += 40U;
+  uint32_t off_act = off; off += 48U;
+  uint32_t off_pred = off; off += 8U;
+  uint8_t *b = calloc(1, off); assert(b != NULL);
+  skimg2_header_t h; memset(&h, 0, sizeof(h));
+  memcpy(h.magic, "SKIMG002", 8);
+  h.format_version = SKIMG2_VERSION; h.section_count = nsec;
+  h.generation = 7; h.revision = rev; h.total_bytes = off;
+  h.default_action_idx = 1; h.default_visibility_mask = 0x7;
+  memcpy(b, &h, sizeof(h));
+  skimg_section_desc_t d[5] = {
+    { SKIMG2_SEC_BIND, 0, off_bind, 24, 1, 24 },
+    { SKIMG2_SEC_RULE_REF, 0, off_rref, 4, 1, 4 },
+    { SKIMG2_SEC_RULE, 0, off_rule, 40, 1, 40 },
+    { SKIMG2_SEC_ACTION, 0, off_act, 48, 2, 24 },
+    { SKIMG2_SEC_PRED_BYTES, 0, off_pred, 7, 7, 1 },
+  };
+  memcpy(b + hdr_sz, d, sizeof(d));
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, 1 };
+  memcpy(b + off_bind, &bind, sizeof(bind));
+  uint32_t rref = 0; memcpy(b + off_rref, &rref, 4);
+  skimg2_rule_t rule; memset(&rule, 0, sizeof(rule));
+  rule.rule_id = 960; rule.winner_rank = 0; rule.action_idx = 0;
+  rule.pred_off = 0; rule.pred_len = 7;
+  rule.position = SKIMG2_POS_POST; rule.mode = SKIMG2_MODE_ENFORCE; rule.reason_id = 960;
+  memcpy(b + off_rule, &rule, sizeof(rule));
+  skimg2_action_t acts[2]; memset(acts, 0, sizeof(acts));
+  acts[0].access = SKIMG2_ACCESS_DROP;
+  acts[1].access = SKIMG2_ACCESS_ALLOW;
+  memcpy(b + off_act, acts, sizeof(acts));
+  memcpy(b + off_pred, pred_buf, 7);
+  uint32_t pcrc = pb_crc32c(b + 64, off - 64); memcpy(b + 48, &pcrc, 4);
+  uint32_t hcrc = pb_crc32c(b, 64); memcpy(b + 44, &hcrc, 4);
+  char tmpl[] = "/tmp/skimg2-sni-est-XXXXXX";
+  int fd = mkstemp(tmpl); assert(fd >= 0);
+  assert(write(fd, b, off) == (ssize_t)off);
+  assert(fchmod(fd, 0444) == 0);
+  close(fd); free(b);
+  product_skimg2_handle_t *out = NULL; product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  assert(product_skimg2_map_path(tmpl, PRODUCT_SKIMG2_DEFAULT_MAX_BYTES, &out, &err) == 1 && out != NULL);
+  unlink(tmpl);
+  return out;
+}
+
+static product_skimg2_handle_t *build_sni_budget_img(uint64_t rev,
+                                                     int mode,
+                                                     uint32_t default_scope_id) {
+  /* Modes:
+   *  0: [rank 0 POST ENFORCE DROP (port 443 && SNI_ABSENT)], default ALLOW (+optional scope)
+   *  1: [rank 0 PRE ENFORCE ALLOW (rule 911), rank 1 POST ENFORCE DROP (port 443 && SNI_ABSENT)]
+   *  2: [rank 0 POST ENFORCE ALLOW (rule 911), rank 1 POST ENFORCE DROP (port 443 && SNI_ABSENT)]
+   *  3: [rank 0 POST ENFORCE DROP (port 443 && SNI_ABSENT), rank 1 POST ENFORCE ALLOW (rule 913, scope_id)] */
+  uint16_t p443 = 443;
+  uint8_t pred_buf[16];
+  memset(pred_buf, 0, sizeof(pred_buf));
+  uint32_t pred_dom_off = (mode == 1 || mode == 2) ? 1U : 0U;
+  uint32_t pred_dom_len = 8U;
+  uint32_t pred_true_off = (mode == 3) ? 8U : 0U;
+  if (mode != 0)
+    pred_buf[pred_true_off] = SKIMG2_OP_TRUE;
+  pred_buf[pred_dom_off + 0] = SKIMG2_OP_AND;
+  pred_buf[pred_dom_off + 1] = 2;
+  pred_buf[pred_dom_off + 2] = SKIMG2_OP_DST_PORT_RANGE;
+  memcpy(pred_buf + pred_dom_off + 3, &p443, 2);
+  memcpy(pred_buf + pred_dom_off + 5, &p443, 2);
+  pred_buf[pred_dom_off + 7] = SKIMG2_OP_SNI_ABSENT;
+
+  uint32_t nrules = (mode != 0) ? 2U : 1U;
+  uint32_t nacts = (mode != 0) ? 3U : 2U;
+  int has_scope = default_scope_id != 0;
+  uint32_t nsec = has_scope ? 6U : 5U;
+  uint32_t hdr_sz = 64U;
+  uint32_t off = hdr_sz + nsec * 32U;
+  uint32_t off_bind = off; off += 24U;
+  uint32_t off_rref = off; off += 8U;
+  uint32_t off_rule = off; off += nrules * 40U;
+  uint32_t off_act = off; off += nacts * 24U;
+  uint32_t off_pred = off; off += (mode != 0) ? 16U : 8U;
+  uint32_t off_scope = off; if (has_scope) off += (uint32_t)sizeof(skimg_scope_entry_t);
+
+  uint8_t *b = calloc(1, off); assert(b != NULL);
+  skimg2_header_t h; memset(&h, 0, sizeof(h));
+  memcpy(h.magic, "SKIMG002", 8);
+  h.format_version = SKIMG2_VERSION;
+  h.section_count = nsec;
+  h.generation = 7;
+  h.revision = rev;
+  h.total_bytes = off;
+  h.default_action_idx = 1;
+  h.default_visibility_mask = 0x7;
+  memcpy(b, &h, sizeof(h));
+
+  skimg_section_desc_t d[6] = {
+    { SKIMG2_SEC_BIND,       0, off_bind, 24, 1, 24 },
+    { SKIMG2_SEC_RULE_REF,   0, off_rref, nrules * 4U, nrules, 4 },
+    { SKIMG2_SEC_RULE,       0, off_rule, nrules * 40U, nrules, 40 },
+    { SKIMG2_SEC_ACTION,     0, off_act,  nacts * 24U, nacts, 24 },
+    { SKIMG2_SEC_PRED_BYTES, 0, off_pred, (mode != 0) ? 9U : 8U, (mode != 0) ? 9U : 8U, 1 },
+    { SKIMG2_SEC_SCOPE,      0, off_scope, (uint32_t)sizeof(skimg_scope_entry_t), 1, (uint32_t)sizeof(skimg_scope_entry_t) },
+  };
+  memcpy(b + hdr_sz, d, nsec * sizeof(skimg_section_desc_t));
+
+  skimg2_bind_t bind = { SKIMG2_SUBJECT_ANY, 0, 0, 0, nrules };
+  memcpy(b + off_bind, &bind, sizeof(bind));
+  uint32_t rrefs[2] = { 0, 1 };
+  memcpy(b + off_rref, rrefs, nrules * 4U);
+
+  skimg2_rule_t rules[2]; memset(rules, 0, sizeof(rules));
+  if (mode == 1 || mode == 2) {
+    rules[0].rule_id = 911; rules[0].winner_rank = 0; rules[0].action_idx = 2;
+    rules[0].pred_off = 0; rules[0].pred_len = 1;
+    rules[0].position = (mode == 1) ? SKIMG2_POS_PRE : SKIMG2_POS_POST;
+    rules[0].mode = SKIMG2_MODE_ENFORCE; rules[0].reason_id = 911;
+    rules[1].rule_id = 912; rules[1].winner_rank = 1; rules[1].action_idx = 0;
+    rules[1].pred_off = pred_dom_off; rules[1].pred_len = pred_dom_len;
+    rules[1].position = SKIMG2_POS_POST; rules[1].mode = SKIMG2_MODE_ENFORCE; rules[1].reason_id = 912;
+  } else if (mode == 3) {
+    rules[0].rule_id = 912; rules[0].winner_rank = 0; rules[0].action_idx = 0;
+    rules[0].pred_off = pred_dom_off; rules[0].pred_len = pred_dom_len;
+    rules[0].position = SKIMG2_POS_POST; rules[0].mode = SKIMG2_MODE_ENFORCE; rules[0].reason_id = 912;
+    rules[1].rule_id = 913; rules[1].winner_rank = 1; rules[1].action_idx = 2;
+    rules[1].pred_off = pred_true_off; rules[1].pred_len = 1;
+    rules[1].position = SKIMG2_POS_POST; rules[1].mode = SKIMG2_MODE_ENFORCE; rules[1].reason_id = 913;
+  } else {
+    rules[0].rule_id = 912; rules[0].winner_rank = 0; rules[0].action_idx = 0;
+    rules[0].pred_off = pred_dom_off; rules[0].pred_len = pred_dom_len;
+    rules[0].position = SKIMG2_POS_POST; rules[0].mode = SKIMG2_MODE_ENFORCE; rules[0].reason_id = 912;
+  }
+  memcpy(b + off_rule, rules, nrules * sizeof(skimg2_rule_t));
+
+  skimg2_action_t acts[3]; memset(acts, 0, sizeof(acts));
+  acts[0].access = SKIMG2_ACCESS_DROP;
+  acts[1].access = SKIMG2_ACCESS_ALLOW; acts[1].scope_id = default_scope_id;
+  acts[2].access = SKIMG2_ACCESS_ALLOW; acts[2].scope_id = default_scope_id;
+  memcpy(b + off_act, acts, nacts * sizeof(skimg2_action_t));
+  memcpy(b + off_pred, pred_buf, (mode != 0) ? 9U : 8U);
+  if (has_scope) {
+    skimg_scope_entry_t sc; memset(&sc, 0, sizeof(sc));
+    sc.scope_id = default_scope_id; sc.rate_bps = 10000000ULL;
+    sc.burst_bytes = 65536ULL; sc.max_conns = 1; sc.mode = SK_SCOPE_MODE_CAS;
+    memcpy(b + off_scope, &sc, sizeof(sc));
+  }
+  uint32_t pcrc = pb_crc32c(b + 64, off - 64); memcpy(b + 48, &pcrc, 4);
+  uint32_t hcrc = pb_crc32c(b, 64); memcpy(b + 44, &hcrc, 4);
+
+  char tmpl[] = "/tmp/skimg2-sni-XXXXXX";
+  int fd = mkstemp(tmpl); assert(fd >= 0);
+  assert(write(fd, b, off) == (ssize_t)off);
+  assert(fchmod(fd, 0444) == 0);
+  close(fd); free(b);
+  product_skimg2_handle_t *out = NULL; product_skimg_error_t err = PRODUCT_SKIMG_OK;
+  assert(product_skimg2_map_path(tmpl, PRODUCT_SKIMG2_DEFAULT_MAX_BYTES, &out, &err) == 1 && out != NULL);
+  unlink(tmpl);
+  return out;
+}
+
 static product_skimg2_handle_t *build_pre_kind_img(uint64_t rev, int kind_mode) {
   uint8_t p_true[2] = { SKIMG2_OP_TRUE, SKIMG2_OP_TRUE };
   uint32_t nrules = (kind_mode == 1 || kind_mode == 3) ? 2U : 1U;
@@ -3632,6 +3890,660 @@ static void skimg2_plan_cache_and_frame_telemetry_tests(void) {
 #endif
   }
   puts("PASS Case 20: POST-deferred FORWARD flow-less DROP emits device-subject blocked observation");
+  /* Case 21 (M-P0-1): sni_over_budget fail-closed MUST distinguish genuine TLS/QUIC
+   * handshake over-budget from non-TLS/non-QUIC traffic, MUST NOT leak Scope slots,
+   * MUST NOT carry stale ALLOW rule_id, MUST NOT override explicit PRE ALLOW, and
+   * MUST NEVER promote ct-fastpath or cache a PASS flow_plan on genuine over-budget. */
+  {
+    reset_graph();
+    product_packet_graph_main_t *g21 = &product_packet_graph_main;
+    static product_flow_scope_slot_t scopes21[16];
+    static product_flow_skimg2_plan_t plans21[16];
+    memset(scopes21, 0, sizeof(scopes21));
+    memset(plans21, 0, sizeof(plans21));
+    g21->generation = 7;
+    g21->flow_capacity = 16;
+    g21->flow_pools[0] = (product_flow_runtime_t *)(uintptr_t)0x3000;
+    g21->flow_scopes[0] = scopes21;
+    g21->flow_plans[0] = plans21;
+    g21->root_ct_fastpath_enabled = 1U;
+    g21->skimg2_worker_frame_now_ns[0] = 2000000000ULL;
+    flow_interface_mode = 4;
+    controlled_created = 1;
+    controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    controlled_origin_a = 1;
+    vlib_main_t vm21 = {.thread_index = 1};
+    product_policy_snapshot_t snap21;
+    product_policy_snapshot_acquire(g21, &snap21);
+    product_skimg2_slot_init(&g21->skimg2_slot, 1);
+
+    /* (a) Default ALLOW + Scope (max_conns=1) + ENFORCE domain rule:
+     * Non-QUIC UDP with stop=PACKET_BUDGET & handshake_seen=0 -> MUST PASS (no false drop)! */
+    product_skimg2_handle_t *h_dom = build_sni_budget_img(501, 0, 77);
+    assert(product_skimg2_has_domain_or_sni_rules(h_dom) == 1U);
+    assert(product_skimg2_slot_publish_at(&g21->skimg2_slot, h_dom, 1000000000ULL) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p_dom = product_skimg2_window_pin(&g21->skimg2_slot, 0);
+    g21->over_budget_fail_closed = 1U;
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_recog.sni.stop = PRODUCT_SNI_PACKET_BUDGET;
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 0; /* Non-QUIC UDP */
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_identify_done = 1;
+    controlled_slot = 1; controlled_inc = 1101; controlled_proto = 17;
+    product_packet_lease_t l_udp = scoped_lease(51820, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_udp.assignment.source_is_a = 1;
+    product_packet_graph_policy_evaluation_t ev21;
+    memset(&ev21, 0, sizeof(ev21));
+    u64 drops0 = g21->sni_over_budget_drops;
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_udp, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(g21->sni_over_budget_drops == drops0);
+
+    /* (b) Genuine TLS ClientHello over-budget (handshake_seen=1, stop=PACKET_BUDGET, result=0):
+     * MUST fail-closed DROP BEFORE Scope enforcement -> ZERO scope leak (max_conns=1 still free),
+     * ev21.matched == 0, ev21.rule_id == 0, NO flow_plan cached, NO ct-fastpath promotion! */
+    memset(scopes21, 0, sizeof(scopes21));
+    memset(plans21, 0, sizeof(plans21));
+    product_skimg2_window_unpin(&g21->skimg2_slot, 0);
+    h_dom = build_sni_budget_img(502, 0, 77);
+    assert(product_skimg2_slot_publish_at(&g21->skimg2_slot, h_dom, 1000000000ULL) == PRODUCT_SKIMG_OK);
+    p_dom = product_skimg2_window_pin(&g21->skimg2_slot, 0);
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_recog.sni.stop = PRODUCT_SNI_PACKET_BUDGET;
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 1; /* Genuine TLS handshake observed */
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_identify_done = 1;
+    controlled_slot = 2; controlled_inc = 1102; controlled_proto = 6;
+    product_packet_lease_t l_tls = scoped_lease(443, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_tls.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    drops0 = g21->sni_over_budget_drops;
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_tls, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+    assert(g21->sni_over_budget_drops == drops0 + 1U);
+    assert(ev21.matched == 0U && ev21.rule_id == 0U);
+    assert(scopes21[2].scope_count == 0U); /* Zero Scope slot leak! */
+    assert(plans21[2].dir[0].valid == 0U && plans21[2].dir[1].valid == 0U); /* Never caches PASS flow_plan */
+    assert(controlled_entry.http.ct_fastpath_promoted == 0U); /* Never promotes ct-fastpath */
+
+    /* Confirm max_conns=1 Scope quota was NOT consumed by the dropped TLS flow:
+     * a clean non-TLS flow on slot 3 MUST still succeed under max_conns=1! */
+    controlled_recog.sni.handshake_seen = 0;
+    controlled_recog.sni.stop = PRODUCT_SNI_UNSUPPORTED;
+    controlled_slot = 3; controlled_inc = 1103;
+    product_packet_lease_t l_ok = scoped_lease(8080, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_ok.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_ok, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(scopes21[3].scope_count == 1U);
+
+    /* (c) Explicit PRE ALLOW rule (rule_id=911) MUST NOT be overridden by sni_over_budget,
+     * yet MUST still refuse to cache flow_plan or promote ct-fastpath. */
+    product_skimg2_window_unpin(&g21->skimg2_slot, 0);
+    memset(scopes21, 0, sizeof(scopes21));
+    memset(plans21, 0, sizeof(plans21));
+    product_skimg2_handle_t *h_exp = build_sni_budget_img(503, 1, 0);
+    assert(product_skimg2_has_domain_or_sni_rules(h_exp) == 1U);
+    assert(product_skimg2_slot_publish_at(&g21->skimg2_slot, h_exp, 1000000000ULL) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p_exp = product_skimg2_window_pin(&g21->skimg2_slot, 0);
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_recog.sni.stop = PRODUCT_SNI_TIMEOUT;
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 1;
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_slot = 4; controlled_inc = 1104; controlled_proto = 6;
+    product_packet_lease_t l_exp = scoped_lease(443, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_exp.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_exp, &ev21, 0, p_exp
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(ev21.rule_id == 911U);
+    assert(plans21[4].dir[0].valid == 0U && plans21[4].dir[1].valid == 0U);
+    assert(controlled_entry.http.ct_fastpath_promoted == 0U);
+
+    /* (c2) R2-P1-1: Explicit higher-priority POST ALLOW (mode=2, rank 0) BEFORE domain DENY (rank 1)
+     * MUST NOT be overridden by sni_over_budget (domain_unknown_before_winner == 0)! */
+    product_skimg2_window_unpin(&g21->skimg2_slot, 0);
+    memset(plans21, 0, sizeof(plans21));
+    product_skimg2_handle_t *h_post_allow = build_sni_budget_img(505, 2, 0);
+    assert(product_skimg2_slot_publish_at(&g21->skimg2_slot, h_post_allow, 1000000000ULL) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p_post_allow = product_skimg2_window_pin(&g21->skimg2_slot, 0);
+    controlled_slot = 6; controlled_inc = 1106; controlled_proto = 6;
+    product_packet_lease_t l_pa = scoped_lease(443, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_pa.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_pa, &ev21, 0, p_post_allow
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(ev21.rule_id == 911U);
+    assert(controlled_entry.http.ct_fastpath_promoted == 0U);
+
+    /* (c3) R2-P1-1: Lower-priority scoped POST ALLOW (mode=3, rank 1, scope_id=77) AFTER domain DENY (rank 0)
+     * MUST fail-closed DROP with mode=0, scope_id=0, rule_id=0, matched=0, zero scope leak, and policy_stage_drops++! */
+    product_skimg2_window_unpin(&g21->skimg2_slot, 0);
+    memset(scopes21, 0, sizeof(scopes21));
+    memset(plans21, 0, sizeof(plans21));
+    product_skimg2_handle_t *h_low_allow = build_sni_budget_img(506, 3, 77);
+    assert(product_skimg2_slot_publish_at(&g21->skimg2_slot, h_low_allow, 1000000000ULL) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p_low_allow = product_skimg2_window_pin(&g21->skimg2_slot, 0);
+    controlled_recog.sni.stop = PRODUCT_SNI_QUIC_VERSION; /* Also exercises R2-P0-2 QUIC v2 fail-closed */
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 1;
+    controlled_slot = 7; controlled_inc = 1107; controlled_proto = 17;
+    product_packet_lease_t l_la = scoped_lease(443, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_la.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    drops0 = g21->sni_over_budget_drops;
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_la, &ev21, 0, p_low_allow
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+    assert(g21->sni_over_budget_drops == drops0 + 1U);
+    assert(ev21.matched == 0U && ev21.rule_id == 0U && ev21.mode == 0U && ev21.scope_id == 0U);
+    assert(scopes21[7].scope_count == 0U);
+    assert(plans21[7].dir[0].valid == 0U && plans21[7].dir[1].valid == 0U);
+    assert(controlled_entry.http.ct_fastpath_promoted == 0U);
+
+    /* (c4) R3: Bad-GCM-tag QUIC v1 Initial (stop=PRODUCT_SNI_QUIC_AUTH, handshake_seen=1)
+     * MUST trigger 2B fail-closed DROP and NEVER cache flow_plan or promote ct-fastpath. */
+    memset(scopes21, 0, sizeof(scopes21));
+    memset(plans21, 0, sizeof(plans21));
+    controlled_recog.sni.stop = PRODUCT_SNI_QUIC_AUTH;
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 1;
+    controlled_slot = 8; controlled_inc = 1108; controlled_proto = 17;
+    product_packet_lease_t l_qa = scoped_lease(443, 200, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_qa.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    drops0 = g21->sni_over_budget_drops;
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_qa, &ev21, 0, p_low_allow
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+    assert(g21->sni_over_budget_drops == drops0 + 1U);
+    assert(ev21.matched == 0U && ev21.rule_id == 0U && ev21.mode == 0U && ev21.scope_id == 0U);
+    assert(scopes21[8].scope_count == 0U);
+    assert(plans21[8].dir[0].valid == 0U && plans21[8].dir[1].valid == 0U);
+    assert(controlled_entry.http.ct_fastpath_promoted == 0U);
+
+    /* (c5) Spec R4 P0-1: 1B {0xc0} precursor stops QUIC with handshake_seen=0
+     * and caches ALLOW flow_plan on slot 9; subsequent real QUIC v1 Initial
+     * MUST break the cached flow_plan via late UDP handshake latch and fail-closed
+     * DROP without promoting ct-fastpath. */
+    product_skimg2_window_unpin(&g21->skimg2_slot, 0);
+    h_dom = build_sni_budget_img(508, 0, 0);
+    assert(product_skimg2_slot_publish_at(&g21->skimg2_slot, h_dom, 1000000000ULL) == PRODUCT_SKIMG_OK);
+    p_dom = product_skimg2_window_pin(&g21->skimg2_slot, 0);
+    memset(plans21, 0, sizeof(plans21));
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_recog.sni.stop = PRODUCT_SNI_QUIC_INCOMPLETE;
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 0;
+    controlled_recog.lpi.stop_reason = 0;
+    controlled_identify_done = 0;
+    controlled_names_rev = 1;
+    controlled_slot = 9; controlled_inc = 1109; controlled_proto = 17;
+    controlled_late_udp_payload = NULL; controlled_late_udp_len = 0;
+    product_packet_lease_t l_pre1 = scoped_lease(443, 29, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_pre1.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_pre1, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(plans21[9].dir[0].valid == 1U);
+    /* Packet 2: real QUIC v1 Long Header on same flow */
+    const uint8_t quic_v1_hdr[16] = { 0xc0, 0x00, 0x00, 0x00, 0x01, 0x08 };
+    controlled_late_udp_payload = quic_v1_hdr;
+    controlled_late_udp_len = sizeof(quic_v1_hdr);
+    drops0 = g21->sni_over_budget_drops;
+    product_packet_lease_t l_q1 = scoped_lease(443, 1228, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_q1.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_q1, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+    assert(g21->sni_over_budget_drops == drops0 + 1U);
+    assert(plans21[9].dir[0].valid == 0U && plans21[9].dir[1].valid == 0U);
+    assert(controlled_entry.http.ct_fastpath_promoted == 0U);
+
+    /* (c6) Spec R4 P0-1: 20x "x" precursor reaches identify_done=1 and caches
+     * ALLOW flow_plan on slot 10; packet 21 real QUIC v2 Initial breaks plan
+     * and triggers 2B fail-closed DROP, while ordinary non-QUIC UDP keeps passing. */
+    memset(plans21, 0, sizeof(plans21));
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_recog.sni.stop = PRODUCT_SNI_PACKET_BUDGET;
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 0;
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_identify_done = 1;
+    controlled_names_rev = 1;
+    controlled_slot = 10; controlled_inc = 1110; controlled_proto = 17;
+    const uint8_t plain_udp[12] = "hello-plain";
+    controlled_late_udp_payload = plain_udp;
+    controlled_late_udp_len = sizeof(plain_udp);
+    product_packet_lease_t l_u20 = scoped_lease(443, 40, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_u20.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_u20, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(plans21[10].dir[0].valid == 1U);
+    assert(controlled_recog.sni.handshake_seen == 0U);
+    /* Packet 21: real QUIC v2 Long Header -> breaks plan & 2B DROP */
+    const uint8_t quic_v2_hdr[16] = { 0xd0, 0x6b, 0x33, 0x43, 0xcf, 0x08 };
+    controlled_late_udp_payload = quic_v2_hdr;
+    controlled_late_udp_len = sizeof(quic_v2_hdr);
+    drops0 = g21->sni_over_budget_drops;
+    product_packet_lease_t l_q2 = scoped_lease(443, 1228, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_q2.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_q2, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+    assert(g21->sni_over_budget_drops == drops0 + 1U);
+    assert(plans21[10].dir[0].valid == 0U && plans21[10].dir[1].valid == 0U);
+    assert(controlled_entry.http.ct_fastpath_promoted == 0U);
+    controlled_late_udp_payload = NULL; controlled_late_udp_len = 0;
+
+    /* (c7) Spec R5 P0-2: Under DST_PORT==443 && SNI_ABSENT, OUTPUT 20x "x" to 443
+     * followed by server INPUT REPLY (dst_port=ephemeral) MUST NOT promote the
+     * bidirectional 5-tuple to kernel ct-fastpath, so subsequent OUTPUT real QUIC/DTLS
+     * still hits VPP and triggers 2B fail-closed DROP! */
+    memset(plans21, 0, sizeof(plans21));
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_recog.sni.stop = PRODUCT_SNI_PACKET_BUDGET;
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 0;
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_identify_done = 1;
+    controlled_names_rev = 1;
+    controlled_slot = 11; controlled_inc = 1111; controlled_proto = 17;
+    controlled_created = 1;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    controlled_entry.http.ct_fastpath_promoted = 0U;
+    controlled_late_udp_payload = plain_udp;
+    controlled_late_udp_len = sizeof(plain_udp);
+    product_packet_lease_t l_out443 = scoped_lease(443, 40, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_out443.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_out443, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(ev21.root_ct_fastpath_promote == 0U && controlled_entry.http.ct_fastpath_promoted == 0U);
+    assert(plans21[11].dir[0].valid == 1U && plans21[11].dir[0].match.skimg2_domain_unknown_before_winner == 1U);
+
+    /* Server INPUT REPLY packet (dst_port = ephemeral 51234, src_port = 443):
+     * cur_dom_unk == 0, but dir[0] has domain_unknown_before_winner == 1 -> MUST NOT promote! */
+    controlled_created = 0;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_REPLY;
+    product_packet_lease_t l_in_rep = scoped_lease(51234, 40, 17, PRODUCT_PACKET_DIRECTION_INPUT);
+    l_in_rep.facts.source_port = 443;
+    l_in_rep.assignment.source_is_a = 0;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_in_rep, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(ev21.root_ct_fastpath_promote == 0U && controlled_entry.http.ct_fastpath_promoted == 0U);
+
+    /* Subsequent OUTPUT DTLS ClientHello still reaches VPP -> 2B fail-closed DROP! */
+    const uint8_t dtls_hdr[16] = { 22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1, 0, 0 };
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    controlled_late_udp_payload = dtls_hdr;
+    controlled_late_udp_len = sizeof(dtls_hdr);
+    drops0 = g21->sni_over_budget_drops;
+    product_packet_lease_t l_out_dtls = scoped_lease(443, 60, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_out_dtls.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_out_dtls, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+    assert(g21->sni_over_budget_drops == drops0 + 1U);
+    assert(ev21.root_ct_fastpath_promote == 0U && controlled_entry.http.ct_fastpath_promoted == 0U);
+
+    /* (c8) Spec R5/R6 P0-2 positive control: unrelated bidirectional UDP (port 51820,
+     * WireGuard) under the same DST_PORT==443 domain policy transitions
+     * ORIG(NEW) -> REPLY(ESTABLISHED) -> ORIG(ESTABLISHED) and promotes to
+     * ct-fastpath once BOTH dir[0] and dir[1] plans are ESTABLISHED with
+     * domain_unknown==0 and shadow_count==0! */
+    memset(plans21, 0, sizeof(plans21));
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_recog.sni.stop = PRODUCT_SNI_PACKET_BUDGET;
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 0;
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_identify_done = 1;
+    controlled_names_rev = 1;
+    controlled_slot = 12; controlled_inc = 1112; controlled_proto = 17;
+    controlled_created = 1;
+    controlled_ct_state = PRODUCT_CT_NEW;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    controlled_entry.http.ct_fastpath_promoted = 0U;
+    controlled_late_udp_payload = plain_udp;
+    controlled_late_udp_len = sizeof(plain_udp);
+    product_packet_lease_t l_wg_out = scoped_lease(51820, 64, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_wg_out.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_wg_out, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(ev21.root_ct_fastpath_promote == 0U);
+    assert(plans21[12].dir[0].valid == 1U && plans21[12].dir[0].ct_state == PRODUCT_CT_NEW
+           && plans21[12].dir[0].match.skimg2_domain_unknown_before_winner == 0U);
+    /* Server REPLY transitions to ESTABLISHED -> dir[0] is still NEW, so NOT promoted yet! */
+    controlled_created = 0;
+    controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_REPLY;
+    product_packet_lease_t l_wg_in = scoped_lease(51235, 64, 17, PRODUCT_PACKET_DIRECTION_INPUT);
+    l_wg_in.facts.source_port = 51820;
+    l_wg_in.assignment.source_is_a = 0;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_wg_in, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(plans21[12].dir[1].valid == 1U && plans21[12].dir[1].ct_state == PRODUCT_CT_ESTABLISHED);
+    assert(ev21.root_ct_fastpath_promote == 0U && controlled_entry.http.ct_fastpath_promoted == 0U);
+    /* Next ORIG packet at ESTABLISHED updates dir[0] to ESTABLISHED -> both dirs ESTABLISHED & safe -> promotes! */
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_wg_out, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(plans21[12].dir[0].ct_state == PRODUCT_CT_ESTABLISHED);
+    assert(ev21.root_ct_fastpath_promote == 1U && controlled_entry.http.ct_fastpath_promoted == 1U);
+
+    /* (c9) Spec R6 P0-1 / Standards P1-1: Under AND(OUTPUT, CT_STATE(ESTABLISHED), SNI_ABSENT),
+     * ORIG(NEW) writes dir[0] with ct_state=NEW & dom_unk=0; subsequent INPUT REPLY transitions
+     * to ESTABLISHED (with identify_done=1, stop=PACKET_BUDGET, handshake_seen=0) -> MUST NOT
+     * promote ct-fastpath because dir[0].ct_state == NEW != ESTABLISHED! Then OUTPUT real QUIC v1
+     * Initial still hits VPP and triggers 2B fail-closed DROP! */
+    product_skimg2_window_unpin(&g21->skimg2_slot, 0);
+    product_skimg2_handle_t *h_est = build_sni_ct_est_img(509);
+    assert(product_skimg2_has_domain_or_sni_rules(h_est) == 1U);
+    assert(product_skimg2_slot_publish_at(&g21->skimg2_slot, h_est, 2000000000ULL) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p_est = product_skimg2_window_pin(&g21->skimg2_slot, 0);
+    memset(plans21, 0, sizeof(plans21));
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_recog.sni.stop = PRODUCT_SNI_PACKET_BUDGET;
+    controlled_recog.sni.result = 0;
+    controlled_recog.sni.handshake_seen = 0;
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_identify_done = 1;
+    controlled_names_rev = 1;
+    controlled_slot = 15; controlled_inc = 1115; controlled_proto = 17;
+    controlled_created = 1;
+    controlled_ct_state = PRODUCT_CT_NEW;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    controlled_entry.http.ct_fastpath_promoted = 0U;
+    controlled_late_udp_payload = plain_udp;
+    controlled_late_udp_len = sizeof(plain_udp);
+    product_packet_lease_t l_est_orig = scoped_lease(443, 40, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_est_orig.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_est_orig, &ev21, 0, p_est
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(plans21[15].dir[0].valid == 1U
+           && plans21[15].dir[0].ct_state == PRODUCT_CT_NEW
+           && plans21[15].dir[0].match.skimg2_domain_unknown_before_winner == 0U);
+    /* Server INPUT REPLY transitions flow to ESTABLISHED: MUST NOT promote! */
+    controlled_created = 0;
+    controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_REPLY;
+    product_packet_lease_t l_est_rep = scoped_lease(51236, 40, 17, PRODUCT_PACKET_DIRECTION_INPUT);
+    l_est_rep.facts.source_port = 443;
+    l_est_rep.assignment.source_is_a = 0;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_est_rep, &ev21, 0, p_est
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(ev21.root_ct_fastpath_promote == 0U && controlled_entry.http.ct_fastpath_promoted == 0U);
+    /* Subsequent OUTPUT real QUIC v1 Initial at ESTABLISHED -> 2B fail-closed DROP! */
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    controlled_late_udp_payload = quic_v1_hdr;
+    controlled_late_udp_len = sizeof(quic_v1_hdr);
+    drops0 = g21->sni_over_budget_drops;
+    product_packet_lease_t l_est_q1 = scoped_lease(443, 1228, 17, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_est_q1.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_est_q1, &ev21, 0, p_est
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP);
+    assert(g21->sni_over_budget_drops == drops0 + 1U);
+    assert(ev21.root_ct_fastpath_promote == 0U && controlled_entry.http.ct_fastpath_promoted == 0U);
+    controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    controlled_created = 1;
+    controlled_late_udp_payload = NULL; controlled_late_udp_len = 0;
+
+    /* (d) With over_budget_fail_closed=0: genuine TLS over-budget passes,
+     * but STILL never caches PASS flow_plan or promotes ct-fastpath. */
+    product_skimg2_window_unpin(&g21->skimg2_slot, 0);
+    h_dom = build_sni_budget_img(510, 0, 0);
+    assert(product_skimg2_slot_publish_at(&g21->skimg2_slot, h_dom, 3000000000ULL) == PRODUCT_SKIMG_OK);
+    p_dom = product_skimg2_window_pin(&g21->skimg2_slot, 0);
+    g21->over_budget_fail_closed = 0U;
+    memset(plans21, 0, sizeof(plans21));
+    controlled_recog.sni.stop = PRODUCT_SNI_TIMEOUT;
+    controlled_slot = 5; controlled_inc = 1105; controlled_proto = 6;
+    product_packet_lease_t l_off = scoped_lease(443, 200, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_off.assignment.source_is_a = 1;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_off, &ev21, 0, p_dom
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(plans21[5].dir[0].valid == 0U && plans21[5].dir[1].valid == 0U);
+    assert(controlled_entry.http.ct_fastpath_promoted == 0U);
+    g21->over_budget_fail_closed = 1U;
+
+    /* (e) Spec P2-1 (C-P0-09): PRODUCT_LINUX_SOCK_DIAG_NEGATIVE MUST prevent
+     * root_ct_fastpath_promote when active policy has SKIMG2_SUBJECT_APP rules;
+     * once the flow carries a LOCKED app subject, promotion succeeds. */
+    product_skimg2_window_unpin(&g21->skimg2_slot, 0);
+    product_skimg2_handle_t *h_app = build_app_allow_img(511, 0x12345678ULL);
+    assert(product_skimg2_slot_publish_at(&g21->skimg2_slot, h_app, 4000000000ULL) == PRODUCT_SKIMG_OK);
+    const product_skimg2_handle_t *p_app = product_skimg2_window_pin(&g21->skimg2_slot, 0);
+    product_linux_sock_diag_reset_for_test();
+    product_linux_sock_diag_test_config_t sd_cfg;
+    memset(&sd_cfg, 0, sizeof(sd_cfg));
+    sd_cfg.query_socket = mock_sd_enoent_query;
+    product_linux_sock_diag_configure_for_test(&sd_cfg);
+    product_linux_sock_diag_start(7ULL);
+    product_packet_lease_t l_sd = scoped_lease(8443, 100, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_sd.assignment.source_is_a = 1;
+    l_sd.facts.tcp_flags = 0x10; /* ACK */
+    product_linux_sock_diag_key_t sd_key;
+    memset(&sd_key, 0, sizeof(sd_key));
+    sd_key.ip_family = l_sd.facts.ip_family;
+    sd_key.protocol = l_sd.facts.protocol;
+    memcpy(sd_key.local_ip, l_sd.facts.source_address + 12, 4U);
+    memcpy(sd_key.remote_ip, l_sd.facts.destination_address + 12, 4U);
+    sd_key.local_port = l_sd.facts.source_port;
+    sd_key.remote_port = l_sd.facts.destination_port;
+    sd_key.uid = l_sd.platform.uid;
+    uint64_t sd_out = 0;
+    assert(product_linux_sock_diag_resolve_sync_for_test(&sd_key, 0ULL, &sd_out, NULL, 0U) == 0);
+    assert(product_linux_sock_diag_lookup(&sd_key, 0ULL, &sd_out) == PRODUCT_LINUX_SOCK_DIAG_NEGATIVE);
+
+    memset(plans21, 0, sizeof(plans21));
+    memset(&controlled_recog, 0, sizeof(controlled_recog));
+    controlled_recog.sni.stop = PRODUCT_SNI_UNSUPPORTED;
+    controlled_recog.lpi.stop_reason = 1;
+    controlled_identify_done = 1;
+    controlled_http_mode = PRODUCT_HTTP_NOT_HTTP;
+    controlled_subject_flags = 0U;
+    controlled_subject_id = 0ULL;
+    controlled_slot = 13; controlled_inc = 1113; controlled_proto = 6;
+    controlled_entry.http.ct_fastpath_promoted = 0U;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_sd, &ev21, 0, p_app
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(ev21.root_ct_fastpath_promote == 0U && controlled_entry.http.ct_fastpath_promoted == 0U);
+
+    /* Positive control: LOCKED app subject (different from blocked 0x12345678) promotes. */
+    controlled_subject_flags = PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
+    controlled_subject_id = 0x99999999ULL;
+    controlled_slot = 14; controlled_inc = 1114;
+    controlled_entry.http.ct_fastpath_promoted = 0U;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_sd, &ev21, 0, p_app
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(ev21.root_ct_fastpath_promote == 1U && controlled_entry.http.ct_fastpath_promoted == 1U);
+    controlled_subject_flags = 0U;
+    controlled_subject_id = 0ULL;
+    product_linux_sock_diag_stop();
+    product_linux_sock_diag_reset_for_test();
+
+    /* (f) Spec R6 P1-2: Cached ALLOW plan for subject_id==0 MUST hit on an unchanged
+     * packet (positive control proving PRE plan match), and MUST miss on the very
+     * packet where flow_observe() triggers observation.subject_upgraded (invalidating
+     * plan->valid), so the newly bound DENY subject (0x12345678) drops immediately! */
+    memset(plans21, 0, sizeof(plans21));
+    controlled_subject_flags = 0U;
+    controlled_subject_id = 0ULL;
+    controlled_subject_upgraded = 0U;
+    controlled_http_mode = PRODUCT_HTTP_NOT_HTTP;
+    controlled_http_prefix_len = 0U;
+    controlled_slot = 14; controlled_inc = 1120; controlled_proto = 6;
+    controlled_created = 1;
+    controlled_ct_state = PRODUCT_CT_ESTABLISHED;
+    controlled_flow_dir = PRODUCT_FLOW_DIRECTION_ORIG;
+    controlled_entry.http.ct_fastpath_promoted = 0U;
+    current_lookup_entry = NULL; current_lookup_slot = 0U;
+    g21->root_ct_fastpath_enabled = 0U;
+    product_packet_lease_t l_upg = scoped_lease(8443, 100, 6, PRODUCT_PACKET_DIRECTION_OUTPUT);
+    l_upg.assignment.source_is_a = 1;
+    l_upg.facts.tcp_flags = 0x10;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_upg, &ev21, 0, p_app
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    assert(plans21[14].dir[0].valid == 1U && plans21[14].dir[0].primary_subject_id == 0ULL);
+    /* Packet 2 (positive control): unchanged subject_id==0 hits the cached plan! */
+    controlled_created = 0;
+    current_lookup_entry = &controlled_entry;
+    current_lookup_slot = 14U;
+    u64 ph_before_ctrl = g21->skimg2_plan_hits;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_upg, &ev21, 0, p_app
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(g21->skimg2_plan_hits == ph_before_ctrl + 1U);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT);
+    /* Packet 3 (adversarial): PRE lookup sees subject_id==0 and matches plan, then
+     * flow_observe() upgrades subject to blocked 0x12345678 and clears plan->valid ->
+     * POST-observe check MUST miss plan and immediately DROP (rule 950)! */
+    controlled_subject_flags = PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
+    controlled_subject_id = 0x12345678ULL;
+    controlled_subject_upgraded = 1U;
+    controlled_entry.subject_id = 0ULL;
+    controlled_entry.subject_flags = 0U;
+    u64 ph_before_upg = g21->skimg2_plan_hits;
+    memset(&ev21, 0, sizeof(ev21));
+    assert(product_packet_graph_policy_on_owner(&vm21, 0, &l_upg, &ev21, 0, p_app
+#ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
+      , &snap21
+#endif
+      ) == PRODUCT_PACKET_OK);
+    assert(g21->skimg2_plan_hits == ph_before_upg);
+    assert(ev21.verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP && ev21.rule_id == 950U);
+    current_lookup_entry = NULL; current_lookup_slot = 0U;
+    controlled_subject_upgraded = 0U;
+    controlled_subject_flags = 0U;
+    controlled_subject_id = 0ULL;
+    controlled_created = 1;
+    g21->root_ct_fastpath_enabled = 1U;
+
+    product_skimg2_window_unpin(&g21->skimg2_slot, 0);
+    product_skimg2_slot_destroy(&g21->skimg2_slot);
+    product_policy_snapshot_release(g21, &snap21);
+    g21->flow_scopes[0] = NULL;
+    g21->flow_plans[0] = NULL;
+    g21->flow_pools[0] = NULL;
+    flow_interface_mode = 0;
+  }
+  puts("PASS Case 21 (M-P0-1): sni_over_budget discriminates non-TLS/non-QUIC, prevents scope/rule_id leak, respects explicit PRE ALLOW, and blocks ct-fastpath");
 }
 
 int main(void) {

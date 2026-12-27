@@ -226,6 +226,8 @@ uint32_t product_skimg2_subject_kind_mask(const product_skimg2_handle_t *h);
 uint64_t product_skimg2_mapped_bytes(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_rule_count(const product_skimg2_handle_t *h);
 int product_skimg2_has_forward_subjects(const product_skimg2_handle_t *h);
+int product_skimg2_has_domain_or_sni_rules(const product_skimg2_handle_t *h);
+int product_skimg2_has_l4_evasion_rules(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_bind_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_domain_count(const product_skimg2_handle_t *h);
 uint32_t product_skimg2_ip4_count(const product_skimg2_handle_t *h);
@@ -290,6 +292,8 @@ typedef struct {
 } product_skimg2_scope_binding_t;
 
 void product_skimg2_slot_init(product_skimg2_slot_t *slot, uint32_t worker_count);
+int product_skimg2_slot_sync_worker_count(product_skimg2_slot_t *slot,
+                                          uint32_t worker_count);
 /* Transactionally updates Root CAS (0) vs VPN LEASE (1) mode for future
  * publications AND reconfigures any surviving current handle when mode changes.
  * Requires exclusive writer ownership and full worker pin quiescence
@@ -408,6 +412,10 @@ typedef struct {
     uint8_t matched;
     uint8_t deferred_to_post;
     uint8_t shadow_deferred;
+    /* 1 iff at least one ENFORCE rule evaluated before the final winner
+     * (or before default fallback) returned TRI_UNKNOWN due to unavailable
+     * domain / SNI (SKIMG2_OP_DOMAIN_SET or SKIMG2_OP_SNI_ABSENT). */
+    uint8_t domain_unknown_before_winner;
     uint64_t rule_id;
     uint32_t rule_idx;
     uint32_t winner_rank;

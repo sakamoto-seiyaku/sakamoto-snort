@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_reject_packet.h"
+#include "../packet/product_fragment.h"
 
 #include <string.h>
 
@@ -11,8 +12,10 @@
 #define REJECT_IPV6_NH_HOPOPTS 0U
 #define REJECT_IPV6_NH_ROUTING 43U
 #define REJECT_IPV6_NH_FRAGMENT 44U
+#define REJECT_IPV6_NH_AH 51U
 #define REJECT_IPV6_NH_DSTOPTS 60U
-#define REJECT_IPV6_MAX_EXT_HEADERS 6U
+#define REJECT_IPV6_MAX_EXT_HEADERS PRODUCT_IPV6_MAX_EXT_HEADERS
+#define REJECT_IPV6_MAX_EXT_BYTES PRODUCT_IPV6_MAX_EXT_BYTES
 
 #define REJECT_TCP_FLAG_FIN 0x01U
 #define REJECT_TCP_FLAG_SYN 0x02U
@@ -117,8 +120,8 @@ typedef struct
 } reject_parsed_ip_t;
 
 static int
-reject_parse_ip (const uint8_t *orig_ip, size_t orig_len,
-                 reject_parsed_ip_t *out)
+reject_parse_ip_ex (const uint8_t *orig_ip, size_t orig_len,
+                    int allow_gso_prefix, reject_parsed_ip_t *out)
 {
   if (!orig_ip || !out || orig_len < 20U)
     return 0;
@@ -129,8 +132,22 @@ reject_parse_ip (const uint8_t *orig_ip, size_t orig_len,
       if (ihl < 20U || ihl > orig_len)
         return 0;
       size_t total_len = (size_t) reject_load_be16 (orig_ip + 2);
-      if (total_len < ihl || total_len > orig_len)
-        return 0;
+      size_t bounded_len;
+      if (allow_gso_prefix)
+        {
+          if (total_len == 0U)
+            bounded_len = orig_len;
+          else if (total_len < ihl)
+            return 0;
+          else
+            bounded_len = total_len < orig_len ? total_len : orig_len;
+        }
+      else
+        {
+          if (total_len < ihl || total_len > orig_len)
+            return 0;
+          bounded_len = total_len;
+        }
       uint16_t frag_field = reject_load_be16 (orig_ip + 6);
       if ((frag_field & 0x1fffU) != 0U)
         return 0;
@@ -142,7 +159,7 @@ reject_parse_ip (const uint8_t *orig_ip, size_t orig_len,
       out->more_frags = (frag_field & 0x2000U) != 0U ? 1U : 0U;
       out->l3_header_len = ihl;
       out->l4_offset = ihl;
-      out->total_len = total_len;
+      out->total_len = bounded_len;
       return 1;
     }
   if (version == 6U)
@@ -151,13 +168,26 @@ reject_parse_ip (const uint8_t *orig_ip, size_t orig_len,
         return 0;
       size_t payload_len = (size_t) reject_load_be16 (orig_ip + 4);
       size_t total_len = 40U + payload_len;
-      if (total_len > orig_len)
-        return 0;
+      size_t bounded_len;
+      if (allow_gso_prefix)
+        {
+          if (payload_len == 0U)
+            bounded_len = orig_len;
+          else
+            bounded_len = total_len < orig_len ? total_len : orig_len;
+        }
+      else
+        {
+          if (total_len > orig_len)
+            return 0;
+          bounded_len = total_len;
+        }
       if (reject_ipv6_addr_forbidden (orig_ip + 8)
           || reject_ipv6_addr_forbidden (orig_ip + 24))
         return 0;
       uint8_t next_hdr = orig_ip[6];
       size_t off = 40U;
+      size_t ext_bytes = 0U;
       uint8_t more_frags = 0U;
       for (unsigned step = 0; step < REJECT_IPV6_MAX_EXT_HEADERS; ++step)
         {
@@ -165,17 +195,20 @@ reject_parse_ip (const uint8_t *orig_ip, size_t orig_len,
               || next_hdr == REJECT_IPV6_NH_ROUTING
               || next_hdr == REJECT_IPV6_NH_DSTOPTS)
             {
-              if (total_len - off < 8U)
+              if (bounded_len - off < 8U)
                 return 0;
               size_t ext_len = ((size_t) orig_ip[off + 1] + 1U) * 8U;
-              if (ext_len > total_len - off)
+              if (ext_len > bounded_len - off
+                  || ext_len > REJECT_IPV6_MAX_EXT_BYTES - ext_bytes)
                 return 0;
               next_hdr = orig_ip[off];
               off += ext_len;
+              ext_bytes += ext_len;
             }
           else if (next_hdr == REJECT_IPV6_NH_FRAGMENT)
             {
-              if (total_len - off < 8U)
+              if (bounded_len - off < 8U
+                  || 8U > REJECT_IPV6_MAX_EXT_BYTES - ext_bytes)
                 return 0;
               uint16_t frag_field = reject_load_be16 (orig_ip + off + 2);
               if ((frag_field & 0xfff8U) != 0U)
@@ -184,21 +217,47 @@ reject_parse_ip (const uint8_t *orig_ip, size_t orig_len,
                 more_frags = 1U;
               next_hdr = orig_ip[off];
               off += 8U;
+              ext_bytes += 8U;
+            }
+          else if (next_hdr == REJECT_IPV6_NH_AH)
+            {
+              if (bounded_len - off < 8U)
+                return 0;
+              size_t ext_len = ((size_t) orig_ip[off + 1] + 2U) * 4U;
+              if (ext_len < 8U || ext_len > bounded_len - off
+                  || ext_len > REJECT_IPV6_MAX_EXT_BYTES - ext_bytes)
+                return 0;
+              next_hdr = orig_ip[off];
+              off += ext_len;
+              ext_bytes += ext_len;
             }
           else
             {
               break;
             }
         }
+      if (next_hdr == REJECT_IPV6_NH_HOPOPTS
+          || next_hdr == REJECT_IPV6_NH_ROUTING
+          || next_hdr == REJECT_IPV6_NH_FRAGMENT
+          || next_hdr == REJECT_IPV6_NH_AH
+          || next_hdr == REJECT_IPV6_NH_DSTOPTS)
+        return 0;
       out->family = 6U;
       out->l4_proto = next_hdr;
       out->more_frags = more_frags;
       out->l3_header_len = 40U;
       out->l4_offset = off;
-      out->total_len = total_len;
+      out->total_len = bounded_len;
       return 1;
     }
   return 0;
+}
+
+static int
+reject_parse_ip (const uint8_t *orig_ip, size_t orig_len,
+                 reject_parsed_ip_t *out)
+{
+  return reject_parse_ip_ex (orig_ip, orig_len, 0, out);
 }
 
 static int
@@ -221,15 +280,17 @@ reject_validate_tcp (const uint8_t *orig_ip, const reject_parsed_ip_t *p,
 }
 
 int
-product_reject_should_emit_for_root (const uint8_t *orig_ip, size_t orig_len)
+product_reject_should_emit_for_root_ex (const uint8_t *orig_ip,
+                                        size_t readable_len,
+                                        int allow_gso_prefix)
 {
   reject_parsed_ip_t p;
-  if (!reject_parse_ip (orig_ip, orig_len, &p))
+  if (!reject_parse_ip_ex (orig_ip, readable_len, allow_gso_prefix, &p))
     return 0;
   if (p.l4_proto == REJECT_IPPROTO_TCP)
     return reject_validate_tcp (orig_ip, &p, NULL);
   if (p.l4_proto == REJECT_IPPROTO_UDP)
-    return (p.total_len - p.l4_offset >= 8U) ? 1 : 0;
+    return (!p.more_frags && p.total_len - p.l4_offset >= 8U) ? 1 : 0;
   if (p.family == 4U && p.l4_proto == REJECT_IPPROTO_ICMP)
     {
       if (p.more_frags || p.total_len - p.l4_offset < 8U)
@@ -243,6 +304,12 @@ product_reject_should_emit_for_root (const uint8_t *orig_ip, size_t orig_len)
       return orig_ip[p.l4_offset] == REJECT_ICMPV6_ECHO_REQUEST ? 1 : 0;
     }
   return 0;
+}
+
+int
+product_reject_should_emit_for_root (const uint8_t *orig_ip, size_t orig_len)
+{
+  return product_reject_should_emit_for_root_ex (orig_ip, orig_len, 0);
 }
 
 static void
@@ -333,7 +400,7 @@ product_reject_synthesize_ip_packet (const uint8_t *orig_ip, size_t orig_len,
         }
       if (p.l4_proto == REJECT_IPPROTO_UDP)
         {
-          if (p.total_len - p.l4_offset < 8U)
+          if (p.more_frags || p.total_len - p.l4_offset < 8U)
             return 0U;
           size_t quote_len = p.l3_header_len + 8U;
           if (quote_len > p.total_len)
@@ -395,7 +462,7 @@ product_reject_synthesize_ip_packet (const uint8_t *orig_ip, size_t orig_len,
         }
       if (p.l4_proto == REJECT_IPPROTO_UDP)
         {
-          if (p.total_len - p.l4_offset < 8U)
+          if (p.more_frags || p.total_len - p.l4_offset < 8U)
             return 0U;
           size_t max_quote = PRODUCT_REJECT_MAX_PACKET_BYTES - 48U;
           size_t quote_len = p.total_len < max_quote ? p.total_len : max_quote;

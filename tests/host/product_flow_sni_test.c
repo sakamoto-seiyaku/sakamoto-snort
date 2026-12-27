@@ -224,7 +224,42 @@ static void boundaries(void)
     product_sni_state_t s=sample(bad,sizeof bad,0,0,0);
     assert(!s.result && s.stop==PRODUCT_SNI_MALFORMED);
   }
-  uint8_t huge[4097]={22,3,1,16,0};
+  /* C-P0-10: 16 KiB TCP ClientHello cache accommodates modern PQ ClientHello
+   * (~5 KiB with key_share/padding), while exceeding 16384-5 bytes stops at BYTE_BUDGET. */
+  {
+    static uint8_t pq_ch[5200]={0};
+    const char *host="pq-clienthello.example.test";
+    uint16_t hlen=(uint16_t)strlen(host);
+    uint16_t pad_len=4800;
+    uint16_t sni_ext_len=(uint16_t)(5+hlen);
+    uint16_t exts_len=(uint16_t)((4+pad_len)+(4+sni_ext_len));
+    uint16_t body_len=(uint16_t)(2+32+1+2+2+1+1+2+exts_len);
+    uint16_t rec_len=(uint16_t)(4+body_len);
+    size_t pos=0;
+    pq_ch[pos++]=22; pq_ch[pos++]=3; pq_ch[pos++]=1;
+    pq_ch[pos++]=(uint8_t)(rec_len>>8); pq_ch[pos++]=(uint8_t)rec_len;
+    pq_ch[pos++]=1; pq_ch[pos++]=0;
+    pq_ch[pos++]=(uint8_t)(body_len>>8); pq_ch[pos++]=(uint8_t)body_len;
+    pq_ch[pos++]=3; pq_ch[pos++]=3;
+    pos+=32; /* random */
+    pq_ch[pos++]=0; /* session_id len */
+    pq_ch[pos++]=0; pq_ch[pos++]=2; pq_ch[pos++]=0x13; pq_ch[pos++]=0x01; /* cipher */
+    pq_ch[pos++]=1; pq_ch[pos++]=0; /* compression */
+    pq_ch[pos++]=(uint8_t)(exts_len>>8); pq_ch[pos++]=(uint8_t)exts_len;
+    pq_ch[pos++]=0; pq_ch[pos++]=21; /* padding ext */
+    pq_ch[pos++]=(uint8_t)(pad_len>>8); pq_ch[pos++]=(uint8_t)pad_len;
+    pos+=pad_len;
+    pq_ch[pos++]=0; pq_ch[pos++]=0; /* server_name ext */
+    pq_ch[pos++]=(uint8_t)(sni_ext_len>>8); pq_ch[pos++]=(uint8_t)sni_ext_len;
+    pq_ch[pos++]=(uint8_t)((3+hlen)>>8); pq_ch[pos++]=(uint8_t)(3+hlen);
+    pq_ch[pos++]=0;
+    pq_ch[pos++]=(uint8_t)(hlen>>8); pq_ch[pos++]=(uint8_t)hlen;
+    memcpy(pq_ch+pos,host,hlen); pos+=hlen;
+    product_sni_state_t pq_s=sample(pq_ch,pos,0,0,0);
+    assert(pq_s.result==PRODUCT_SNI_NAME && pq_s.stop==PRODUCT_SNI_COMPLETE);
+    assert(pq_s.name_length==hlen && memcmp(pq_s.name,host,hlen)==0);
+  }
+  uint8_t huge[PRODUCT_TCP_CACHE_SIDE_BYTES+1]={22,3,1,0x3f,0xfc}; /* record payload 16380 > 16384-5 */
   product_sni_state_t s=sample(huge,sizeof huge,0,0,0);
   assert(!s.result && s.stop==PRODUCT_SNI_BYTE_BUDGET);
   uint8_t extensions[sizeof absent+10];memcpy(extensions,absent,sizeof absent);
@@ -412,9 +447,11 @@ static void sparse_and_duplex(void)
   assert(!product_flow_sni(c.observation.entry)->result && !c.observation.entry->cold);
   assert(product_flow_sni(c.observation.entry)->bytes==16 && c.observation.entry->linked);
   product_flow_runtime_destroy(c.pool);
-  c=stream_case();stream_send(&c,0,4195,absent,1,16);
+  c=stream_case();stream_send(&c,0,4196,absent,1,16);
   assert(!product_flow_sni(c.observation.entry)->stop && product_flow_sni(c.observation.entry)->bytes==1);
-  stream_send(&c,0,4196,absent,1,16);
+  stream_send(&c,0,100+PRODUCT_TCP_CACHE_SIDE_BYTES-1,absent,1,16);
+  assert(!product_flow_sni(c.observation.entry)->stop && product_flow_sni(c.observation.entry)->bytes==2);
+  stream_send(&c,0,100+PRODUCT_TCP_CACHE_SIDE_BYTES,absent,1,16);
   assert(product_flow_sni(c.observation.entry)->stop==PRODUCT_SNI_BYTE_BUDGET && !product_flow_sni(c.observation.entry)->result);
   product_flow_runtime_destroy(c.pool);
   c=stream_case();stream_send(&c,1,999,NULL,0,18);
@@ -425,7 +462,7 @@ static void sparse_and_duplex(void)
   assert(product_flow_sni(c.observation.entry)->result==PRODUCT_SNI_ABSENT && product_flow_sni(c.observation.entry)->bytes==75);
   assert(!c.observation.entry->cold);
   product_flow_runtime_destroy(c.pool);
-  puts("Independent direction spaces, 16 sparse ranges and 4096-byte span bound: PASS");
+  puts("Independent direction spaces, 16 sparse ranges and 16384-byte span bound: PASS");
 }
 static void recognition_stopped_before_reassembly(void)
 {
@@ -503,6 +540,360 @@ static void overlap_work_budget(void)
   product_flow_runtime_destroy(c.pool);
   puts("Long equal overlaps exhaust work before packet/byte/span/metadata/time limits: PASS");
 }
+static void non_tls_small_prefix_and_handshake_seen_distinction(void)
+{
+  /* M-P0-1: non-TLS TCP prefixes (<5B) MUST terminate immediately as
+   * PRODUCT_SNI_UNSUPPORTED with handshake_seen == 0 so plain TCP streams
+   * never trigger sni_over_budget fail-closed drops. */
+  stream_case_t c = stream_case();
+  const uint8_t get3[3] = { 'G', 'E', 'T' };
+  stream_send(&c, 0, 100, get3, sizeof(get3), 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_UNSUPPORTED);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 0U);
+  product_flow_runtime_destroy(c.pool);
+
+  /* Single non-0x16 byte MUST also reject immediately with handshake_seen == 0. */
+  c = stream_case();
+  const uint8_t one = 'X';
+  stream_send(&c, 0, 100, &one, 1, 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_UNSUPPORTED);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 0U);
+  product_flow_runtime_destroy(c.pool);
+
+  /* Genuine TLS record header (0x16 0x03 0x01 ...) that times out before completion
+   * MUST set handshake_seen == 1 and stop == PRODUCT_SNI_TIMEOUT with result == 0. */
+  c = stream_case();
+  const uint8_t tls_hdr[8] = { 0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01 };
+  stream_send(&c, 0, 100, tls_hdr, sizeof(tls_hdr), 16);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  assert(product_flow_sni(c.observation.entry)->stop == 0U);
+  c.tick += 6000000ULL;
+  const uint8_t more[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
+  stream_send(&c, 0, 108, more, sizeof(more), 16);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_TIMEOUT);
+  assert(product_flow_sni(c.observation.entry)->result == 0U);
+  product_flow_runtime_destroy(c.pool);
+  puts("M-P0-1 non-TLS small prefix vs genuine TLS handshake_seen distinction: PASS");
+}
+static void r2_p0_2_tcp_evasion_adversarial(void)
+{
+  /* 1. TCP 1-byte {0x16} and 2-byte {0x16, 0x03} TLS prefixes MUST set handshake_seen=1
+   *    so exhausting timeout/budget still triggers 2B fail-closed. */
+  stream_case_t c = stream_case();
+  const uint8_t b1[1] = { 0x16 };
+  stream_send(&c, 0, 100, b1, 1, 16);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  c.tick += 6000000ULL;
+  stream_send(&c, 0, 101, b1, 1, 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_TIMEOUT);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  product_flow_runtime_destroy(c.pool);
+
+  c = stream_case();
+  const uint8_t b2[2] = { 0x16, 0x03 };
+  stream_send(&c, 0, 100, b2, 2, 16);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  c.tick += 6000000ULL;
+  stream_send(&c, 0, 102, b1, 1, 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_TIMEOUT);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  product_flow_runtime_destroy(c.pool);
+
+  /* 2. TCP non-GSO oversized first packet (first==0 && length>16384):
+   *    - TLS prefix (0x16 0x03 0x01) -> handshake_seen=1 + BYTE_BUDGET
+   *    - Plaintext prefix ("GET ") -> handshake_seen=0 + UNSUPPORTED (no false drop) */
+  uint8_t *big = calloc(1, PRODUCT_TCP_CACHE_SIDE_BYTES + 64U);
+  assert(big != NULL);
+  big[0] = 0x16; big[1] = 0x03; big[2] = 0x01; big[3] = 0x40; big[4] = 0x20;
+  c = stream_case();
+  stream_send(&c, 0, 100, big, PRODUCT_TCP_CACHE_SIDE_BYTES + 64U, 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_BYTE_BUDGET);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  product_flow_runtime_destroy(c.pool);
+
+  memcpy(big, "GET / HTTP/1.1\r\n", 16);
+  c = stream_case();
+  stream_send(&c, 0, 100, big, PRODUCT_TCP_CACHE_SIDE_BYTES + 64U, 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_UNSUPPORTED);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 0U);
+  product_flow_runtime_destroy(c.pool);
+  free(big);
+
+  /* 3. Pre-emptive high-offset out-of-order segment (first >= 16384 before offset 0)
+   *    MUST set handshake_seen=1 when stopping with BYTE_BUDGET so attacker cannot
+   *    disable SNI inspection before sending a real ClientHello. */
+  c = stream_case();
+  const uint8_t bait[4] = { 0xde, 0xad, 0xbe, 0xef };
+  stream_send(&c, 0, 100U + PRODUCT_TCP_CACHE_SIDE_BYTES, bait, sizeof(bait), 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_BYTE_BUDGET);
+  assert(product_flow_sni(c.observation.entry)->result == 0U);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  /* Subsequent real ClientHello cannot slip past without handshake_seen=1 remaining latched. */
+  stream_send(&c, 0, 100U, absent, sizeof(absent), 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_BYTE_BUDGET);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  product_flow_runtime_destroy(c.pool);
+
+  /* 4. 17 out-of-order high-offset segments (contiguous==0) exhausting segment/packet budget
+   *    MUST ALSO latch handshake_seen=1. */
+  c = stream_case();
+  for (unsigned i = 0; i < 17U; ++i)
+    stream_send(&c, 0, 101U + 2U * i, bait, 1U, 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_BYTE_BUDGET);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  product_flow_runtime_destroy(c.pool);
+
+  /* 5. R3: Out-of-order high-offset segment expired by product_flow_runtime_run_due()
+   *    (timer-driven TIMEOUT) MUST latch handshake_seen=1 via central stop invariant. */
+  c = stream_case();
+  stream_send(&c, 0, 200U, bait, sizeof(bait), 16);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_RUNNING);
+  assert(product_flow_runtime_set_deadline(
+           c.pool, c.observation.slot, 7, c.observation.entry->incarnation,
+           c.tick + 60000000ULL, PRODUCT_CT_TIMEOUT_TCP_ESTABLISHED)
+         == PRODUCT_FLOW_ENTRY_STATUS_OK);
+  uint32_t closed = 0;
+  assert(product_flow_runtime_run_due(c.pool, c.tick + PRODUCT_SNI_TIMEOUT_US + 1000ULL,
+                                      16U, &closed) == PRODUCT_FLOW_ENTRY_STATUS_OK);
+  assert(closed == 0U);
+  assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_TIMEOUT);
+  assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+  assert(product_sni_is_over_budget_failure(product_flow_sni(c.observation.entry)) == 1);
+  product_flow_runtime_destroy(c.pool);
+
+  /* 6. R3: 9x out-of-order retransmissions of [512, 14512) consuming TLS work budget
+   *    followed by [0, 512):
+   *    - TLS ClientHello head -> handshake_seen=1 + BYTE_BUDGET
+   *    - Plaintext HTTP head -> handshake_seen=0 + UNSUPPORTED (no false drop) */
+  {
+    uint8_t *tail = calloc(1, 14000U);
+    uint8_t head[512];
+    assert(tail != NULL);
+    memset(tail, 0x41, 14000U);
+    memset(head, 0x42, sizeof(head));
+    memcpy(head, absent, sizeof(absent));
+    c = stream_case();
+    for (unsigned i = 0; i < 9U; ++i)
+      stream_send(&c, 0, 100U + 512U, tail, 14000U, 16);
+    assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_RUNNING);
+    stream_send(&c, 0, 100U, head, sizeof(head), 16);
+    assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_BYTE_BUDGET);
+    assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(c.observation.entry)) == 1);
+    product_flow_runtime_destroy(c.pool);
+
+    memset(head, 'A', sizeof(head));
+    memcpy(head, "GET / HTTP/1.1\r\n", 16);
+    c = stream_case();
+    for (unsigned i = 0; i < 9U; ++i)
+      stream_send(&c, 0, 100U + 512U, tail, 14000U, 16);
+    stream_send(&c, 0, 100U, head, sizeof(head), 16);
+    assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_UNSUPPORTED);
+    assert(product_flow_sni(c.observation.entry)->handshake_seen == 0U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(c.observation.entry)) == 0);
+    product_flow_runtime_destroy(c.pool);
+    free(tail);
+  }
+
+  /* 7. R3: Single-packet 5-byte malformed TLS records (size==0 and size==16385)
+   *    MUST set handshake_seen=1 before returning PRODUCT_SNI_MALFORMED. */
+  {
+    const uint8_t mal_zero[5] = { 0x16, 0x03, 0x01, 0x00, 0x00 };
+    const uint8_t mal_over[5] = { 0x16, 0x03, 0x01, 0x40, 0x01 };
+    c = stream_case();
+    stream_send(&c, 0, 100U, mal_zero, sizeof(mal_zero), 16);
+    assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_MALFORMED);
+    assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(c.observation.entry)) == 1);
+    product_flow_runtime_destroy(c.pool);
+
+    c = stream_case();
+    stream_send(&c, 0, 100U, mal_over, sizeof(mal_over), 16);
+    assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_MALFORMED);
+    assert(product_flow_sni(c.observation.entry)->handshake_seen == 1U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(c.observation.entry)) == 1);
+    product_flow_runtime_destroy(c.pool);
+  }
+  puts("R2-P0-2 + R3 TCP 1-2B prefix, oversized first pkt, run_due timeout, TLS_WORK_LIMIT, 5B malformed: PASS");
+}
+static void r4_single_packet_tls_http_and_snapshot_and_dtls_regression(void)
+{
+  /* 1. Standards R4 P0-1: single-packet complete TLS ClientHello MUST set
+   *    entry->http_mode = PRODUCT_HTTP_NOT_HTTP so product_flow_entry_is_identify_done()
+   *    reaches 1 immediately (unblocking flow_plans and ct-fastpath). */
+  {
+    uint8_t hello[80]; memcpy(hello, absent, sizeof absent);
+    const uint8_t ext[] = { 0, 22, 0, 0, 0, 18, 0, 16, 0, 0, 13,
+      'E', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't', 's' };
+    memcpy(hello + sizeof absent, ext, sizeof ext);
+    unsigned n = sizeof absent + sizeof ext;
+    hello[4] = (uint8_t)(n - 5); hello[8] = (uint8_t)(n - 9);
+
+    stream_case_t c = stream_case();
+    stream_send(&c, 0, 100U, hello, n, 16);
+    assert(product_flow_sni(c.observation.entry)->result == PRODUCT_SNI_NAME);
+    assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_COMPLETE);
+    assert(!strcmp(product_flow_sni(c.observation.entry)->name, "example.tests"));
+    assert(c.observation.entry->http_mode == PRODUCT_HTTP_NOT_HTTP);
+    /* Advance LPI to its normal 20-packet completion window with TLS app data,
+     * then verify product_flow_entry_is_identify_done() reaches 1 (previously
+     * stuck at 0 forever because http_mode stayed PRODUCT_HTTP_UNDECIDED). */
+    const uint8_t tls_app[16] = { 0x17, 0x03, 0x03, 0x00, 0x0b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    uint32_t next_seq = 100U + n;
+    for (unsigned pkt = 1; pkt < 20; ++pkt) {
+      stream_send(&c, 0, next_seq, tls_app, sizeof(tls_app), 16);
+      next_seq += sizeof(tls_app);
+    }
+    assert(product_flow_lpi(c.observation.entry)->stop_reason != 0U);
+    assert(product_flow_entry_is_identify_done(c.observation.entry) == 1);
+    product_flow_runtime_destroy(c.pool);
+  }
+
+  /* 2. Standards R4 P1-1: SYN(seq=1000) -> snapshot capture -> split "GE"(seq=1001)
+   *    -> snapshot restore MUST restore syn_started==1 and syn_sequence[0]==1001
+   *    so retransmitted full HTTP request parses Host cleanly without BYTE_BUDGET. */
+  {
+    stream_case_t c = { .facts = { .l3_status = 1, .l4_status = 1, .ip_family = 4, .protocol = 6,
+      .source_port = 42000, .destination_port = 80, .l4_header_length = 20, .tcp_window = 65535 } };
+    c.facts.source_address[0] = 10; c.facts.destination_address[0] = 11;
+    product_worker_layout_t layout = { 1, 1 };
+    assert(!product_owner_assign(&layout, &c.facts, &c.owner));
+    assert(!product_flow_runtime_create(&c.pool, 0, 1, 7, 1));
+    stream_send(&c, 0, 1000U, NULL, 0, 2); /* SYN -> syn_sequence[0] = 1001 */
+    assert((c.observation.entry->syn_started & 1U) == 1U);
+    assert(c.observation.entry->recog != NULL);
+    assert(c.observation.entry->recog->syn_sequence[0] == 1001U);
+
+    product_flow_http_snapshot_t snap;
+    product_flow_http_snapshot_capture(c.observation.entry, &snap);
+    assert(snap.valid == 1U && snap.syn_started == 1U && snap.had_recog == 1U);
+
+    const uint8_t split_ge[2] = { 'G', 'E' };
+    stream_send(&c, 0, 1001U, split_ge, sizeof(split_ge), 16);
+    assert(c.observation.entry->http.prefix_length == 2U);
+
+    assert(product_flow_http_snapshot_restore(
+      c.pool, c.observation.slot, 7, c.observation.entry->incarnation, &snap)
+      == PRODUCT_FLOW_ENTRY_STATUS_OK);
+    assert((c.observation.entry->syn_started & 1U) == 1U);
+    assert(c.observation.entry->http.prefix_length == 0U);
+    assert(c.observation.entry->recog->syn_sequence[0] == 1001U);
+
+    const char *req = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    stream_send(&c, 0, 1001U, (const uint8_t *)req, (uint32_t)strlen(req), 16);
+    assert(c.observation.entry->http_mode == PRODUCT_HTTP_ACTIVE);
+    assert(c.observation.entry->http_state != NULL);
+    assert(c.observation.entry->http_state->pending_count == 1U);
+    assert(c.observation.entry->cold != NULL);
+    assert(!strcmp(c.observation.entry->cold->pending[0].name, "example.com"));
+    assert(product_flow_sni(c.observation.entry)->stop == PRODUCT_SNI_UNSUPPORTED);
+    assert(product_flow_sni(c.observation.entry)->handshake_seen == 0U);
+    assert(product_sni_is_over_budget_failure(product_flow_sni(c.observation.entry)) == 0);
+    product_flow_runtime_destroy(c.pool);
+  }
+
+  /* 3. Spec R4 P0-1(c): 1B "x" UDP precursor -> split DTLS 1.2 ClientHello frag 0
+   *    -> server HelloVerifyRequest reply (must NOT stop DTLS as UNSUPPORTED)
+   *    -> client DTLS ClientHello frag 1 -> SNI extracted cleanly. */
+  {
+    /* Build DTLS 1.2 ClientHello body (with 1B cookie_len=0 after session_id_len=0) */
+    const uint8_t sni_ext[] = {
+      0x00, 0x16, /* extensions_len = 22 */
+      0x00, 0x00, 0x00, 0x12, /* server_name ext len 18 */
+      0x00, 0x10, /* server_name_list len 16 */
+      0x00, 0x00, 0x0d, /* host_name len 13 */
+      'e','x','a','m','p','l','e','.','t','e','s','t','s'
+    };
+    uint8_t body[66];
+    unsigned blen = 0;
+    body[blen++] = 0xfe; body[blen++] = 0xfd; /* DTLS 1.2 */
+    memset(body + blen, 0x11, 32); blen += 32; /* random */
+    body[blen++] = 0; /* session_id len */
+    body[blen++] = 0; /* DTLS cookie len */
+    body[blen++] = 0; body[blen++] = 2; /* cipher_suites len = 2 */
+    body[blen++] = 0x00; body[blen++] = 0x2f;
+    body[blen++] = 1; body[blen++] = 0; /* compression methods */
+    memcpy(body + blen, sni_ext, sizeof(sni_ext)); blen += sizeof(sni_ext);
+    assert(blen == 66U);
+
+    /* Fragment 0: bytes [0, 33), Fragment 1: bytes [33, 66) */
+    uint8_t dtls_f0[13 + 12 + 33], dtls_f1[13 + 12 + 33];
+    const uint8_t rec_hdr[13] = { 22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 1, 0, 45 };
+    memcpy(dtls_f0, rec_hdr, 13);
+    dtls_f0[13] = 1; /* ClientHello */
+    dtls_f0[14] = 0; dtls_f0[15] = 0; dtls_f0[16] = (uint8_t)blen;
+    dtls_f0[17] = 0; dtls_f0[18] = 0; /* message_seq = 0 */
+    dtls_f0[19] = 0; dtls_f0[20] = 0; dtls_f0[21] = 0; /* frag_offset = 0 */
+    dtls_f0[22] = 0; dtls_f0[23] = 0; dtls_f0[24] = 33; /* frag_len = 33 */
+    memcpy(dtls_f0 + 25, body, 33);
+
+    memcpy(dtls_f1, rec_hdr, 13);
+    dtls_f1[10] = 2;
+    dtls_f1[13] = 1;
+    dtls_f1[14] = 0; dtls_f1[15] = 0; dtls_f1[16] = (uint8_t)blen;
+    dtls_f1[17] = 0; dtls_f1[18] = 0;
+    dtls_f1[19] = 0; dtls_f1[20] = 0; dtls_f1[21] = 33; /* frag_offset = 33 */
+    dtls_f1[22] = 0; dtls_f1[23] = 0; dtls_f1[24] = 33;
+    memcpy(dtls_f1 + 25, body + 33, 33);
+
+    /* Server HelloVerifyRequest (handshake type = 3, which would fail type!=1 if mis-fed) */
+    uint8_t srv_hvr[13 + 12 + 4] = {
+      22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 1, 0, 16,
+      3, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4,
+      0xfe, 0xfd, 1, 0xaa
+    };
+
+    product_flow_runtime_t *pool = NULL;
+    assert(!product_flow_runtime_create(&pool, 0, 1, 7, 1));
+    product_packet_facts_t fc = { .l3_status = 1, .l4_status = 1, .ip_family = 4, .protocol = 17,
+      .source_port = 43210, .destination_port = 4433, .l4_header_length = 8 };
+    fc.source_address[0] = 10; fc.destination_address[0] = 11;
+    product_packet_facts_t fs = { .l3_status = 1, .l4_status = 1, .ip_family = 4, .protocol = 17,
+      .source_port = 4433, .destination_port = 43210, .l4_header_length = 8 };
+    fs.source_address[0] = 11; fs.destination_address[0] = 10;
+    product_worker_layout_t layout = { 1, 1 };
+    product_owner_assignment_t oc, os;
+    assert(!product_owner_assign(&layout, &fc, &oc));
+    assert(!product_owner_assign(&layout, &fs, &os));
+    product_flow_entry_observation_t o;
+
+    /* Pkt 1: 1B "x" precursor (s->attempts becomes 1, cold remains NULL) */
+    fc.transport_length = 9; fc.packet_length = 29;
+    product_flow_entry_packet_t pc = { .facts = &fc, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 100 };
+    assert(!product_flow_entry_observe(pool, &oc, &pc, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &fc, (const uint8_t *)"x", 1));
+    assert(product_flow_sni(o.entry)->attempts == 1U && product_flow_sni(o.entry)->stop == 0U);
+    assert(o.entry->cold == NULL);
+
+    /* Pkt 2: Client DTLS frag 0 -> adopts DTLS, anchors q->direction = ORIG */
+    fc.transport_length = (uint16_t)(8 + sizeof(dtls_f0)); fc.packet_length = fc.transport_length + 20;
+    pc.timestamp = 200;
+    assert(!product_flow_entry_observe(pool, &oc, &pc, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &fc, dtls_f0, sizeof(dtls_f0)));
+    assert(product_flow_sni(o.entry)->dtls == 1U && product_flow_sni(o.entry)->handshake_seen == 1U);
+    assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_RUNNING);
+    assert(o.entry->cold != NULL && o.entry->cold->quic_crypto.direction == PRODUCT_FLOW_DIRECTION_ORIG);
+
+    /* Pkt 3: Server HelloVerifyRequest reply -> ignored by direction anchor (NO UNSUPPORTED!) */
+    fs.transport_length = (uint16_t)(8 + sizeof(srv_hvr)); fs.packet_length = fs.transport_length + 20;
+    product_flow_entry_packet_t ps = { .facts = &fs, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 300 };
+    assert(!product_flow_entry_observe(pool, &os, &ps, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &fs, srv_hvr, sizeof(srv_hvr)));
+    assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_RUNNING);
+
+    /* Pkt 4: Client DTLS frag 1 -> reassembles & extracts SNI cleanly */
+    fc.transport_length = (uint16_t)(8 + sizeof(dtls_f1)); fc.packet_length = fc.transport_length + 20;
+    pc.timestamp = 400;
+    assert(!product_flow_entry_observe(pool, &oc, &pc, 0, &o));
+    assert(!product_flow_entry_identify(pool, o.slot, 7, o.entry->incarnation, &fc, dtls_f1, sizeof(dtls_f1)));
+    assert(product_flow_sni(o.entry)->result == PRODUCT_SNI_NAME);
+    assert(product_flow_sni(o.entry)->stop == PRODUCT_SNI_COMPLETE);
+    assert(!strcmp(product_flow_sni(o.entry)->name, "example.tests"));
+    product_flow_runtime_destroy(pool);
+  }
+  puts("R4 single-packet TLS http_mode/identify_done, HTTP snapshot syn_sequence restore, DTLS late adoption + server reply anchor: PASS");
+}
 int main(void)
 {
   assert(!product_lpi_init());
@@ -512,6 +903,9 @@ int main(void)
   recognition_stopped_before_reassembly();
   record_split_and_pre_flow_drop();
   overlap_work_budget();
+  non_tls_small_prefix_and_handshake_seen_distinction();
+  r2_p0_2_tcp_evasion_adversarial();
+  r4_single_packet_tls_http_and_snapshot_and_dtls_regression();
   named_split();
   parser_deadline();
   boundaries();

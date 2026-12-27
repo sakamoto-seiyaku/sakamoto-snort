@@ -523,6 +523,13 @@ vl_api_product_core_status_t_handler (vl_api_product_core_status_t *mp)
                   clib_memcpy (rmp->vpp_revision,
                                SAKAMOTO_PRODUCT_MANIFEST_VPP_REVISION,
                                sizeof (SAKAMOTO_PRODUCT_MANIFEST_VPP_REVISION));
+                  uint32_t health_flags = 0U;
+                  uint64_t queue_overflows = 0ULL;
+                  product_packet_graph_runtime_health_summary (
+                    &health_flags, &queue_overflows);
+                  rmp->runtime_health_flags = htonl (health_flags);
+                  rmp->queue_overflow_count =
+                    clib_host_to_net_u64 (queue_overflows);
                 }));
 }
 
@@ -675,6 +682,13 @@ vl_api_product_core_diagnostics_t_handler (
                   rmp->product_graph_handoff_debt =
                     clib_host_to_net_u64 (product_packet_graph_handoff_debt ());
                   product_core_set_policy_diagnostics_fields (rmp);
+                  uint32_t health_flags = 0U;
+                  uint64_t queue_overflows = 0ULL;
+                  product_packet_graph_runtime_health_summary (
+                    &health_flags, &queue_overflows);
+                  rmp->runtime_health_flags = htonl (health_flags);
+                  rmp->queue_overflow_count =
+                    clib_host_to_net_u64 (queue_overflows);
                 }));
 }
 
@@ -1109,6 +1123,25 @@ vl_api_product_core_subject_map_publish_t_handler (
        rmp->entry_count = htonl (entry_count); }));
 }
 
+static void
+vl_api_product_core_fail_closed_config_t_handler (
+  vl_api_product_core_fail_closed_config_t *mp)
+{
+  product_core_main_t *pcm = &product_core_main;
+  vl_api_product_core_fail_closed_config_reply_t *rmp;
+  u64 expected_generation = clib_net_to_host_u64 (mp->expected_generation);
+  u8 enable = mp->enable ? 1U : 0U;
+  uint8_t active_enabled = 0U;
+  int rv = 0;
+  if (expected_generation != 0 && expected_generation != pcm->generation)
+    rv = -ESTALE;
+  else
+    rv = product_packet_graph_fail_closed_config (enable, 0U, &active_enabled);
+  REPLY_MACRO2 (VL_API_PRODUCT_CORE_FAIL_CLOSED_CONFIG_REPLY,
+    ({ rmp->retval = htonl (rv);
+       rmp->active_enabled = active_enabled; }));
+}
+
 #include "product_core.api.c"
 
 static clib_error_t *
@@ -1141,6 +1174,8 @@ product_core_init (vlib_main_t *vm)
     pcm->msg_id_base + VL_API_PRODUCT_CORE_CT_FASTPATH_CONFIG, 1);
   vl_api_set_msg_thread_safe (vlibapi_get_main (),
     pcm->msg_id_base + VL_API_PRODUCT_CORE_SUBJECT_MAP_PUBLISH, 1);
+  vl_api_set_msg_thread_safe (vlibapi_get_main (),
+    pcm->msg_id_base + VL_API_PRODUCT_CORE_FAIL_CLOSED_CONFIG, 1);
   if (product_packet_graph_skimg2_boot_load (vm) == 0)
     {
       product_packet_graph_skimg2_info_t boot_info;

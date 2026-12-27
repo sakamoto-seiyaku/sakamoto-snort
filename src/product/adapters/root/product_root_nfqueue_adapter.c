@@ -1306,7 +1306,7 @@ product_root_nfqueue_accept_unadmitted (product_root_nfqueue_main_t *nm,
     }
   if (!accepted_count)
     {
-      lane->identity_losses++;
+      clib_atomic_fetch_add_relax (&lane->identity_losses, 1);
       clib_atomic_fetch_add_relax (&nm->ingress_identity_missing, 1);
     }
 }
@@ -1457,7 +1457,8 @@ product_root_nfqueue_prepare_completion (
 
   if (verdict == NF_DROP
       && completion->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT
-      && !capacity_bypass)
+      && !capacity_bypass
+      && !(completion->flags & PRODUCT_COMPLETION_FRAGMENT_MEMBER))
     {
       vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
       product_platform_packet_facts_t platform;
@@ -1467,13 +1468,16 @@ product_root_nfqueue_prepare_completion (
           + offsetof (product_root_buffer_platform_metadata_t, platform),
         sizeof (platform));
       u32 orig_mark = product_root_dns_original_mark (buffer);
+      product_packet_view_t view = product_packet_view (buffer, &platform);
+      int allow_gso =
+        (platform.availability & PRODUCT_PLATFORM_ROOT_GSO) != 0U;
       if (platform.provenance == PRODUCT_PACKET_PROVENANCE_ROOT_NFQUEUE
           && (platform.direction == PRODUCT_PACKET_DIRECTION_OUTPUT
               || platform.direction == PRODUCT_PACKET_DIRECTION_INPUT
               || platform.direction == PRODUCT_PACKET_DIRECTION_FORWARD)
           && !(orig_mark & PRODUCT_ROOT_REJECT_MARK_BIT)
-          && product_reject_should_emit_for_root (
-               vlib_buffer_get_current (buffer), buffer->current_length))
+          && product_reject_should_emit_for_root_ex (
+               view.data, view.length, allow_gso))
         {
           verdict = NF_REPEAT;
           mark = orig_mark | PRODUCT_ROOT_REJECT_MARK_BIT;
@@ -2359,7 +2363,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
               goto receive_error;
             }
           lane->receive_datagrams++;
-          lane->reserve_losses++;
+          clib_atomic_fetch_add_relax (&lane->reserve_losses, 1);
           if (read_lane_tlim && lane->reserve_losses <= read_lane_tlim)
             fprintf (stderr, "s233 event=ingress_loss generation=%llu thread=%u lane=%u queue=%u reason=reserve_exhausted bytes=%lld verdict_attempted=0\n",
               (unsigned long long) lane->generation, vm->thread_index,
@@ -2405,7 +2409,7 @@ product_root_nfqueue_read_dispatch (clib_file_t *file)
       if (lane->identity_fault
           || nm->fault_mode == PRODUCT_ROOT_NFQUEUE_FAULT_MISSING_IDENTITY)
         {
-          lane->identity_losses++;
+          clib_atomic_fetch_add_relax (&lane->identity_losses, 1);
           clib_atomic_fetch_add_relax (&nm->ingress_identity_missing, 1);
           if (read_lane_tlim && lane->identity_losses <= read_lane_tlim)
             fprintf (stderr, "s233 event=ingress_loss generation=%llu thread=%u lane=%u queue=%u reason=missing_identity bytes=%lld verdict_attempted=0\n",
@@ -2807,7 +2811,7 @@ receive_error:
   else if (saved_errno == ENOBUFS)
     {
       lane->recv_enobufs++;
-      lane->receive_overruns++;
+      clib_atomic_fetch_add_relax (&lane->receive_overruns, 1);
     }
 #ifdef SAKAMOTO_PRODUCT_ROOT_BATCH_EXPERIMENT
   PRODUCT_ROOT_FLUSH_PENDING_ADD ();
@@ -2846,7 +2850,8 @@ product_root_nfqueue_handle_socket_error (product_root_nfqueue_main_t *nm,
 {
   if (product_root_nfqueue_transient_errno (fault_errno))
     {
-      if (fault_errno == ENOBUFS) lane->receive_overruns++;
+      if (fault_errno == ENOBUFS)
+        clib_atomic_fetch_add_relax (&lane->receive_overruns, 1);
       return 0;
     }
   product_root_nfqueue_mark_lane_fault (nm, lane, "epoll", fault_errno);
@@ -3560,25 +3565,46 @@ product_root_nfqueue_adapter_policy_qualified_matched_succeeded (
 uint64_t
 product_root_nfqueue_adapter_verdict_failed_definite (void)
 {
-  return product_root_nfqueue_main.verdict_failed_definite;
+  return __atomic_load_n (&product_root_nfqueue_main.verdict_failed_definite,
+                          __ATOMIC_RELAXED);
 }
 
 uint64_t
 product_root_nfqueue_adapter_verdict_outcome_unknown (void)
 {
-  return product_root_nfqueue_main.verdict_outcome_unknown;
+  return __atomic_load_n (&product_root_nfqueue_main.verdict_outcome_unknown,
+                          __ATOMIC_RELAXED);
 }
 
 uint64_t
 product_root_nfqueue_adapter_ingress_identity_missing (void)
 {
-  return product_root_nfqueue_main.ingress_identity_missing;
+  return __atomic_load_n (&product_root_nfqueue_main.ingress_identity_missing,
+                          __ATOMIC_RELAXED);
 }
 
 uint64_t
 product_root_nfqueue_adapter_graph_submit_fail_opens (void)
 {
-  return product_root_nfqueue_main.graph_submit_fail_opens;
+  return __atomic_load_n (&product_root_nfqueue_main.graph_submit_fail_opens,
+                          __ATOMIC_RELAXED);
+}
+
+uint64_t
+product_root_nfqueue_adapter_queue_overflows (void)
+{
+  product_root_nfqueue_main_t *nm = &product_root_nfqueue_main;
+  uint64_t total =
+    __atomic_load_n (&nm->graph_submit_fail_opens, __ATOMIC_RELAXED);
+  uint32_t lanes = nm->lane_count;
+  if (lanes > PRODUCT_ROOT_NFQUEUE_MAX_LANES)
+    lanes = PRODUCT_ROOT_NFQUEUE_MAX_LANES;
+  for (uint32_t i = 0U; i < lanes; ++i)
+    {
+      total += __atomic_load_n (&nm->lanes[i].receive_overruns, __ATOMIC_RELAXED);
+      total += __atomic_load_n (&nm->lanes[i].reserve_losses, __ATOMIC_RELAXED);
+    }
+  return total;
 }
 
 uint64_t
@@ -3912,8 +3938,8 @@ product_root_receive_status_cli (vlib_main_t *vm, unformat_input_t *input,
         (unsigned long long) lane->ingress_accepts,
         (unsigned long long) lane->ingress_dns_drop_attempts,
         (unsigned long long) lane->reserve_accepts,
-        (unsigned long long) lane->reserve_losses,
-        (unsigned long long) lane->identity_losses,
+        (unsigned long long) __atomic_load_n (&lane->reserve_losses, __ATOMIC_RELAXED),
+        (unsigned long long) __atomic_load_n (&lane->identity_losses, __ATOMIC_RELAXED),
         (unsigned long long) lane->pending_collisions,
         (unsigned long long) lane->pending_full_rejections,
         (unsigned long long) lane->pending_duplicate_rejections,
@@ -3934,7 +3960,8 @@ product_root_receive_status_cli (vlib_main_t *vm, unformat_input_t *input,
         (unsigned long long) lane->policy_drops, (unsigned long long) lane->runtime_drops);
       vlib_cli_output (vm, "root.loans lane=%u target=%u prepares=%llu unused=%llu overruns=%llu",
         i, lane->receive_target, (unsigned long long) lane->loan_prepares,
-        (unsigned long long) lane->unused_loans, (unsigned long long) lane->receive_overruns);
+        (unsigned long long) lane->unused_loans,
+        (unsigned long long) __atomic_load_n (&lane->receive_overruns, __ATOMIC_RELAXED));
       for (u32 size = 1; size <= PRODUCT_ROOT_NFQUEUE_READ_BUDGET; ++size)
         if (lane->receive_batches[size])
           vlib_cli_output (vm, "root.batch lane=%u size=%u count=%llu",
@@ -4124,8 +4151,9 @@ product_root_verdict_id_fault_cli (vlib_main_t *vm, unformat_input_t *input,
       nm->lanes[index].verdict_id_probe_expired ||
       nm->lanes[index].verdict_attempts >= 4096 ||
       nm->lanes[index].last_verdict_packet_id >= 4096 ||
-      nm->lanes[index].identity_losses || nm->lanes[index].reserve_losses ||
-      nm->lanes[index].receive_overruns)
+      __atomic_load_n (&nm->lanes[index].identity_losses, __ATOMIC_RELAXED) ||
+      __atomic_load_n (&nm->lanes[index].reserve_losses, __ATOMIC_RELAXED) ||
+      __atomic_load_n (&nm->lanes[index].receive_overruns, __ATOMIC_RELAXED))
     return clib_error_return (0, "expected a live diagnostic lane before packet-ID wrap");
   nm->lanes[index].verdict_id_fault_next = 1;
   vlib_cli_output (vm, "root.verdict_id_fault=armed generation=%llu lane=%u minimum_window=3 budget=1",

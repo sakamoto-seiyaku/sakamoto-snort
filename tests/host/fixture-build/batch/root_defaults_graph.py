@@ -18,11 +18,13 @@ def graph_function(name):
 graph_prefix=r'''
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <unistd.h>
 #include "core/packet/product_packet.h"
 #include "adapters/root/product_root_defaults.h"
 #include "runtime/topology/product_runtime_topology.h"
@@ -63,9 +65,15 @@ typedef struct {
  u8 window_credit;
  uint8_t vpn_multi_queue;
  product_runtime_owner_map_t owner_map;
+ u8 linux_exe_map_refresh_pending;
+ int linux_exe_map_refresh_efd;
+ unsigned long linux_exe_map_refresh_file_index;
  int skimg2_slot;
 } product_packet_graph_main_t;
-static product_packet_graph_main_t product_packet_graph_main;
+static product_packet_graph_main_t product_packet_graph_main = {
+  .linux_exe_map_refresh_efd = -1,
+  .linux_exe_map_refresh_file_index = ~0UL,
+};
 static int skimg2_allow_lease_last = -1;
 static int skimg2_allow_lease_fail = 0;
 #define PRODUCT_SKIMG_OK 0
@@ -82,6 +90,11 @@ static int product_skimg2_slot_set_allow_lease(int *slot, int allow){
  assert(slot == &product_packet_graph_main.skimg2_slot);
  if (skimg2_allow_lease_fail) return 1;
  skimg2_allow_lease_last = allow;
+ return PRODUCT_SKIMG_OK;
+}
+static int product_skimg2_slot_sync_worker_count(int *slot, u32 wc){
+ assert(slot == &product_packet_graph_main.skimg2_slot);
+ (void)wc;
  return PRODUCT_SKIMG_OK;
 }
 static u64 product_packet_batch_stats[3];

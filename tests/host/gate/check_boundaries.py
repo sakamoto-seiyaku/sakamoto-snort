@@ -1816,7 +1816,7 @@ def graph():
                             else:
                                 yield f"B07 unexpected plugin link object in {_rel(file)}: {extra_obj} -> {src}"
         api = file.parent/"product_core.api.json"
-        if not api.is_file() or json.loads(api.read_text()).get("vl_api_version") != "0xc4d61349":
+        if not api.is_file() or json.loads(api.read_text()).get("vl_api_version") != "0x1388ce31":
             yield f"B08 generated API identity: {api}"
         for name in FAULT ^ controlled:
             yield f"B07 {_rel(file)} macro mismatch {name}"
@@ -1888,7 +1888,7 @@ def release_freshness(so, source):
 
 def abi():
     fixed = {"vpp.revision": PIN, "product.abi.version": "8", "product.api.version": "1",
-             "product.api.crc": "c4d61349", "product.api.identity": "product_core.api/1.0.0@c4d61349",
+             "product.api.crc": "1388ce31", "product.api.identity": "product_core.api/1.0.0@1388ce31",
              "product.plugin": "product_core_plugin.so", "vpp.core.patch.count": "6",
              "vpp.core.patch.sha256": PATCH}
     manifest = parse_properties(VPP/"product-vpp-artifact.properties")

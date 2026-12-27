@@ -49,12 +49,15 @@ types += "\n" + header[header.index("#define PRODUCT_PACKET_GRAPH_VPN_BATCH_SIZE
 
 prefix = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "core/packet/product_packet.h"
 #include "runtime/topology/product_runtime_topology.h"
+#include "include/sakamoto_product_abi.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef int16_t i16;
@@ -97,7 +100,12 @@ typedef struct {
   u8 window_credit;
   u32 enabled, accepting, lifecycle_buffers, lifecycle_obligations, owner_count;
   u8 root_ct_fastpath_enabled, root_ct_fastpath_degraded;
+  u8 over_budget_fail_closed;
+  u64 primary_rejected;
   u32 root_ct_fastpath_slot_mask;
+  u8 linux_exe_map_refresh_pending;
+  int linux_exe_map_refresh_efd;
+  unsigned long linux_exe_map_refresh_file_index;
   int (*ct_netlink_clear_override_fn) (uint32_t, uint32_t *);
   product_runtime_owner_map_t owner_map;
   product_adapter_obligation_kind_t adapter_kind;
@@ -132,6 +140,11 @@ static int skimg2_allow_lease_last = -1;
 static int product_skimg2_slot_set_allow_lease(int *slot, int allow) {
   assert(slot == &product_packet_graph_main.skimg2_slot);
   skimg2_allow_lease_last = allow;
+  return PRODUCT_SKIMG_OK;
+}
+static int product_skimg2_slot_sync_worker_count(int *slot, u32 wc) {
+  assert(slot == &product_packet_graph_main.skimg2_slot);
+  (void)wc;
   return PRODUCT_SKIMG_OK;
 }
 #if TEST_BATCH
@@ -256,18 +269,37 @@ static void vlib_buffer_enqueue_to_single_next(vlib_main_t *,
   vlib_node_runtime_t *, u32 *, u16, u32);
 static void product_linux_sock_diag_start(u64 generation) { (void)generation; }
 static void product_linux_sock_diag_stop(void) {}
+static u32 toggle_invalidate_calls;
+static int toggle_invalidate_last_force;
+static vlib_main_t mock_main_vm = { .thread_index = 0 };
+static uint64_t mock_nfq_queue_overflows;
+static uint64_t product_root_nfqueue_adapter_queue_overflows(void) {
+  return mock_nfq_queue_overflows;
+}
+static int product_packet_graph_dns_assoc_toggle_invalidate(product_packet_graph_main_t *graph, int force) {
+  assert(graph == &product_packet_graph_main);
+  ++toggle_invalidate_calls;
+  toggle_invalidate_last_force = force;
+  return 0;
+}
 '''
 
 dependencies = "\n".join(function(source, name) for name in (
     "product_metadata_load", "product_metadata_store",
     "product_packet_graph_set_platform_facts",
     "product_packet_graph_origin_valid", "product_packet_graph_root_dns_return_valid", "product_packet_graph_start_external",
-    "product_packet_graph_stop_external"))
+    "product_packet_graph_stop_external",
+    "product_packet_graph_on_linux_exe_map_refresh",
+    "product_packet_graph_consume_linux_exe_map_refresh"))
 production = "\n".join(function(source, name) for name in (
     "product_packet_graph_flush_vpn_returns",
     "product_packet_graph_submit_external_batch_internal",
     "product_packet_graph_submit_external_batch", "product_packet_graph_submit_external",
-    "product_packet_graph_stage_vpn_return"))
+    "product_packet_graph_stage_vpn_return")) + (
+    "\n#undef SAKAMOTO_PRODUCT_HOST_EVIDENCE\n"
+    + function(source, "product_packet_graph_runtime_health_summary")
+    + "#define SAKAMOTO_PRODUCT_HOST_EVIDENCE 1\n"
+)
 
 
 def native_enqueue_source(native_source):
@@ -357,6 +389,8 @@ static void reset_kind(product_adapter_obligation_kind_t kind) {
       !getenv("SAKAMOTO_PRODUCT_LINUX_TUN_MULTI_QUEUE"));
   unsigned initial_topology_reads = topology_reads;
   product_packet_graph_main = (product_packet_graph_main_t){0};
+  product_packet_graph_main.linux_exe_map_refresh_efd = -1;
+  product_packet_graph_main.linux_exe_map_refresh_file_index = ~0UL;
   static vlib_main_t startup_vm = {0};
   assert(product_packet_graph_start_external(&startup_vm, 7041, kind));
   assert(topology_reads > initial_topology_reads);
@@ -603,6 +637,8 @@ static void startup_and_restart(void) {
    * before changing even the old snapshot. */
   for (u32 mode = 0; mode < 7; ++mode) {
     product_packet_graph_main = (product_packet_graph_main_t){0};
+  product_packet_graph_main.linux_exe_map_refresh_efd = -1;
+  product_packet_graph_main.linux_exe_map_refresh_file_index = ~0UL;
     assert(setenv("SAKAMOTO_PRODUCT_OWNER_COUNT", mode == 0 ? "bad" : "1", 1) == 0);
     assert(setenv("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID", "3", 1) == 0);
     if (mode == 1) assert(unsetenv("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID") == 0);
@@ -848,6 +884,100 @@ static void single_wrapper(void) {
   assert(product_packet_graph_main.lifecycle_obligations == 29 && forbidden_calls == 0);
 }
 
+static void linux_exe_map_async_refresh(void) {
+  reset();
+  product_packet_graph_main_t *g = &product_packet_graph_main;
+  g->linux_exe_map_refresh_efd = -1;
+  g->linux_exe_map_refresh_file_index = ~0UL;
+  toggle_invalidate_calls = 0;
+  toggle_invalidate_last_force = -1;
+  /* Background pthread callback MUST only set pending bit & signal main thread;
+   * it MUST NOT call toggle_invalidate / barrier sync synchronously or touch VPP pools. */
+  product_packet_graph_on_linux_exe_map_refresh();
+  assert(__atomic_load_n(&g->linux_exe_map_refresh_pending, __ATOMIC_ACQUIRE) == 1U);
+  assert(toggle_invalidate_calls == 0U);
+  /* VPP main thread consumes pending flag and executes toggle_invalidate(graph, 1). */
+  assert(product_packet_graph_consume_linux_exe_map_refresh() == 1);
+  assert(__atomic_load_n(&g->linux_exe_map_refresh_pending, __ATOMIC_ACQUIRE) == 0U);
+  assert(toggle_invalidate_calls == 1U && toggle_invalidate_last_force == 1);
+  /* Idempotent when no pending flag is set. */
+  assert(product_packet_graph_consume_linux_exe_map_refresh() == 0);
+  assert(toggle_invalidate_calls == 1U);
+  /* Teardown clears pending strictly AFTER sock_diag worker join and makes subsequent consume a safe no-op. */
+  product_packet_graph_on_linux_exe_map_refresh();
+  assert(__atomic_load_n(&g->linux_exe_map_refresh_pending, __ATOMIC_ACQUIRE) == 1U);
+  g->lifecycle_buffers = 0;
+  g->lifecycle_obligations = 0;
+  product_packet_graph_stop_external(&mock_main_vm);
+  assert(__atomic_load_n(&g->linux_exe_map_refresh_pending, __ATOMIC_ACQUIRE) == 0U);
+  __atomic_store_n(&g->linux_exe_map_refresh_pending, 1U, __ATOMIC_RELEASE);
+  assert(product_packet_graph_consume_linux_exe_map_refresh() == 0);
+  assert(toggle_invalidate_calls == 1U);
+  /* Restart via start_external clears any stale pending flag before launching workers. */
+  packet_phase = 0;
+  assert(setenv("SAKAMOTO_PRODUCT_OWNER_COUNT", "2", 1) == 0);
+  assert(setenv("SAKAMOTO_PRODUCT_TUN_IO_CPU_ID", "3", 1) == 0);
+  __atomic_store_n(&g->linux_exe_map_refresh_pending, 1U, __ATOMIC_RELEASE);
+  assert(product_packet_graph_start_external(&mock_main_vm, 99, PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE) == 1);
+  assert(__atomic_load_n(&g->linux_exe_map_refresh_pending, __ATOMIC_ACQUIRE) == 0U);
+  g->lifecycle_buffers = 0;
+  g->lifecycle_obligations = 0;
+  product_packet_graph_stop_external(&mock_main_vm);
+  puts("PASS R2-P0-1: background exe_map refresh uses eventfd/atomic only; start/stop drain pending cleanly after join");
+}
+
+static void runtime_health_summary_flags(void) {
+  reset();
+  product_packet_graph_main_t *g = &product_packet_graph_main;
+  uint32_t flags = 0xdeadbeefU;
+  uint64_t overflows = 999ULL;
+
+  /* Clean healthy baseline with fail-closed off */
+  mock_nfq_queue_overflows = 0ULL;
+  g->primary_rejected = 0ULL;
+  g->root_ct_fastpath_degraded = 0U;
+  g->over_budget_fail_closed = 0U;
+  product_packet_graph_runtime_health_summary(&flags, &overflows);
+  assert(flags == 0U && overflows == 0ULL);
+
+  /* Default fail-closed on, no degradation */
+  g->over_budget_fail_closed = 1U;
+  product_packet_graph_runtime_health_summary(&flags, &overflows);
+  assert(flags == SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED && overflows == 0ULL);
+
+  /* Queue overflow only (from both NFQ adapter and graph primary_rejected) */
+  mock_nfq_queue_overflows = 7ULL;
+  g->primary_rejected = 5ULL;
+  product_packet_graph_runtime_health_summary(&flags, &overflows);
+  assert(overflows == 12ULL);
+  assert(flags == (SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED
+                   | SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED
+                   | SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED));
+
+  /* CT fastpath degraded only */
+  mock_nfq_queue_overflows = 0ULL;
+  g->primary_rejected = 0ULL;
+  g->root_ct_fastpath_degraded = 1U;
+  g->over_budget_fail_closed = 0U;
+  product_packet_graph_runtime_health_summary(&flags, &overflows);
+  assert(overflows == 0ULL);
+  assert(flags == (SAKAMOTO_PRODUCT_STATUS_FLAG_CT_FASTPATH_DEGRADED
+                   | SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED));
+
+  /* All flags active simultaneously */
+  mock_nfq_queue_overflows = 19ULL;
+  g->primary_rejected = 23ULL;
+  g->root_ct_fastpath_degraded = 1U;
+  g->over_budget_fail_closed = 1U;
+  product_packet_graph_runtime_health_summary(&flags, &overflows);
+  assert(overflows == 42ULL);
+  assert(flags == (SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED
+                   | SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED
+                   | SAKAMOTO_PRODUCT_STATUS_FLAG_CT_FASTPATH_DEGRADED
+                   | SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED));
+  puts("PASS R4-P2: product_packet_graph_runtime_health_summary flag combinations & overflow sum");
+}
+
 int main(void) {
   (void)product_metadata_store;
   /* Keep the unexpected-operation guard linked even when no forbidden seam
@@ -855,6 +985,8 @@ int main(void) {
   if (forbidden_calls) forbidden_call("preexisting operation");
   native_return_frames();
   startup_and_restart();
+  linux_exe_map_async_refresh();
+  runtime_health_summary_flags();
   invalid_snapshot_and_inactive();
   topology_matrix();
   vpn_multi_queue();

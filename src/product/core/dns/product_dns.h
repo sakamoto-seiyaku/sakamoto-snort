@@ -9,7 +9,10 @@
 #define PRODUCT_DNS_REQUESTS 1024U
 #define PRODUCT_DNS_NAMES 33U
 #define PRODUCT_DNS_REQUEST_US UINT64_C(10000000)
-#define PRODUCT_DNS_WORK_BYTES (8U * 1024U * 1024U)
+/* Per-owner DNS working memory budget (includes DNS proxy, TCP IO, and the
+ * 3.5 MiB DoT/DoH TLS owner reservation needed for full Linux CA bundles +
+ * concurrent upstream connections). */
+#define PRODUCT_DNS_WORK_BYTES (10U * 1024U * 1024U)
 
 typedef enum {
   PRODUCT_DNS_NOT_QUERY = 0,

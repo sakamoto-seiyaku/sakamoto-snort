@@ -85,11 +85,26 @@ typedef product_buffer_platform_metadata_t product_root_buffer_platform_metadata
 typedef struct {
   u64 generation; product_adapter_obligation_kind_t adapter_kind;
   u64 lifecycle_completion_frames, lifecycle_terminal_intents;
+  u8 over_budget_fail_closed, skimg2_has_l4_evasion_rules;
+  u64 reassembly_fail_closed_drops;
 } product_packet_graph_main_t;
+typedef struct {
+  const uint8_t *data;
+  uint32_t length;
+  uint32_t wire_length;
+} product_packet_view_t;
+static inline product_packet_view_t product_packet_view(
+  const vlib_buffer_t *buffer, const product_platform_packet_facts_t *platform) {
+  (void)platform;
+  uint32_t captured = buffer ? buffer->current_length : 0U;
+  product_packet_view_t v = { buffer ? vlib_buffer_get_current(buffer) : NULL, captured, captured };
+  return v;
+}
+#define TEST_MAX_BUFFERS 80U
 static product_packet_graph_main_t product_packet_graph_main;
-static vlib_buffer_t buffers[2];
+static vlib_buffer_t buffers[TEST_MAX_BUFFERS];
 static vlib_buffer_t *vlib_get_buffer(vlib_main_t *vm,u32 index) {
-  assert(vm && index<2);return &buffers[index];
+  assert(vm && index<TEST_MAX_BUFFERS);return &buffers[index];
 }
 static u32 vlib_get_worker_thread_index(u32 worker){return worker+1;}
 static u32 vlib_get_worker_index(u32 thread){return thread-1;}
@@ -100,9 +115,9 @@ static int product_packet_graph_origin_valid(const product_packet_graph_main_t *
   return graph->adapter_kind==obligation->kind && obligation->origin_worker==1;
 }
 static struct {u32 index;} product_packet_origin_completion_node={17};
-static u32 emitted[2], emitted_count;
+static u32 emitted[TEST_MAX_BUFFERS], emitted_count;
 static void product_fragment_to_node(vlib_main_t *vm,u32 node,u32 index) {
-  assert(vm && node==product_packet_origin_completion_node.index && emitted_count<2);
+  assert(vm && node==product_packet_origin_completion_node.index && emitted_count<TEST_MAX_BUFFERS);
   emitted[emitted_count++]=index;
 }
 static void product_completion_return(vlib_main_t *vm,vlib_node_runtime_t *node,u32 index,
@@ -144,7 +159,7 @@ static product_fragment_counters_t *product_fragment_counters(vlib_main_t *vm) {
 }
 static __thread int product_root_nfqueue_last_errno;
 static __thread ssize_t product_root_nfqueue_last_send_result;
-static u32 verdicts[2], verdict_count, returns[2];
+static u32 verdicts[TEST_MAX_BUFFERS], verdict_count, returns[TEST_MAX_BUFFERS];
 static u32 admission_observations,basic_failures;
 static void product_root_dns_adapter_admission_observe(vlib_main_t *v,u64 token,
  const product_platform_packet_facts_t *platform,
@@ -157,12 +172,12 @@ static void product_observation_basic(vlib_main_t *v,unsigned outcome,u32 bytes)
 }
 static int product_nfqueue_send_verdict(int fd,u32 queue,u32 packet,u32 verdict,int flags,int set_mark,u32 mark) {
   assert(!set_mark && !mark);
-  assert(fd==27 && queue==176 && packet<2 && !flags && !verdicts[packet]);
+  assert(fd==27 && queue==176 && packet<TEST_MAX_BUFFERS && !flags && !verdicts[packet]);
   verdicts[packet]=verdict+1;verdict_count++;product_root_nfqueue_last_send_result=32;
   product_root_nfqueue_last_errno=0;return 1;
 }
 static void product_root_nfqueue_return_receive(product_root_nfqueue_lane_t *lane,
- u16 slot,u32 index) {assert(lane && slot==index && !returns[index]++);}
+ u16 slot,u32 index) {assert(lane && slot<PRODUCT_ROOT_NFQUEUE_PENDING_CAPACITY && index<TEST_MAX_BUFFERS && !returns[index]++);}
 '''
 
 fragment_production = "\n".join(function(FRAG, name) for name in (
@@ -171,6 +186,7 @@ fragment_production = "\n".join(function(FRAG, name) for name in (
     "product_fragment_emit",
     "product_fragment_error_emit",
     "product_fragment_fail_bundle",
+    "product_fragment_result_to_error",
 ))
 adapter_production = "\n".join(function(ADAPTER, name) for name in (
     "product_root_nfqueue_dns_query_candidate",
@@ -256,7 +272,187 @@ int main(void) {
   run(0,1,4,NF_DROP);
   run(1,1,4,NF_ACCEPT);
   run(0,1,6,NF_DROP);
-  puts("Root DNS reassembly admission: actual resource completion drops active query first fragment, preserves off/QR response and settles every original PASS");
+  /* C-P0-11 (2B fail-closed): when over_budget_fail_closed=1 and active policy
+   * has L4/evasion rules, fragment overflow/capacity/resource errors MUST fail-closed
+   * DROP rather than NF_ACCEPT bypass; when disabled (over_budget_fail_closed=0),
+   * revert to capacity bypass (NF_ACCEPT). */
+  {
+    reset(0,0,4);
+    product_packet_graph_main.over_budget_fail_closed = 1;
+    product_packet_graph_main.skimg2_has_l4_evasion_rules = 1;
+    product_fragment_piece_t pieces[2]={{.buffer_index=0},{.buffer_index=1}};
+    product_fragment_bundle_t bundle={.pieces=pieces,.count=2,.first=0};
+    product_fragment_fail_bundle(&vm,&node,&bundle,PRODUCT_REASSEMBLY_ERROR_BUNDLE_CAPACITY);
+    assert(emitted_count==2 && product_packet_graph_main.reassembly_fail_closed_drops==2);
+    for(u32 i=0;i<2;i++) {
+      product_packet_completion_frame_t completion;
+      memcpy(&completion,buffers[emitted[i]].opaque2,sizeof(completion));
+      assert(completion.terminal_intent==PRODUCT_PACKET_INTENT_DROP_RUNTIME);
+      assert(product_root_nfqueue_complete_from_graph(&vm,emitted[i],&completion));
+    }
+    assert(verdict_count==2 && verdicts[0]==NF_DROP+1 && verdicts[1]==NF_DROP+1);
+  }
+  {
+    /* Spec P2-3: PRODUCT_REASSEMBLY_ERROR_CAPACITY (64-context overflow) -> NF_DROP */
+    reset(0,0,4);
+    product_packet_graph_main.over_budget_fail_closed = 1;
+    product_packet_graph_main.skimg2_has_l4_evasion_rules = 1;
+    product_fragment_piece_t pieces[2]={{.buffer_index=0},{.buffer_index=1}};
+    product_fragment_bundle_t bundle={.pieces=pieces,.count=2,.first=0};
+    product_fragment_fail_bundle(&vm,&node,&bundle,PRODUCT_REASSEMBLY_ERROR_CAPACITY);
+    assert(emitted_count==2 && product_packet_graph_main.reassembly_fail_closed_drops==2);
+    for(u32 i=0;i<2;i++) {
+      product_packet_completion_frame_t completion;
+      memcpy(&completion,buffers[emitted[i]].opaque2,sizeof(completion));
+      assert(completion.terminal_intent==PRODUCT_PACKET_INTENT_DROP_RUNTIME);
+      assert(product_root_nfqueue_complete_from_graph(&vm,emitted[i],&completion));
+    }
+    assert(verdict_count==2 && verdicts[0]==NF_DROP+1 && verdicts[1]==NF_DROP+1);
+  }
+  {
+    /* Spec P2-3: over_budget_fail_closed == 0 control -> reverts to NF_ACCEPT bypass */
+    reset(0,0,4);
+    product_packet_graph_main.over_budget_fail_closed = 0;
+    product_packet_graph_main.skimg2_has_l4_evasion_rules = 1;
+    product_fragment_piece_t pieces[2]={{.buffer_index=0},{.buffer_index=1}};
+    product_fragment_bundle_t bundle={.pieces=pieces,.count=2,.first=0};
+    product_fragment_fail_bundle(&vm,&node,&bundle,PRODUCT_REASSEMBLY_ERROR_CAPACITY);
+    assert(emitted_count==2 && product_packet_graph_main.reassembly_fail_closed_drops==0);
+    for(u32 i=0;i<2;i++) {
+      product_packet_completion_frame_t completion;
+      memcpy(&completion,buffers[emitted[i]].opaque2,sizeof(completion));
+      assert(completion.terminal_intent==PRODUCT_PACKET_INTENT_PROCESSING_CAPACITY_BYPASS);
+      assert(product_root_nfqueue_complete_from_graph(&vm,emitted[i],&completion));
+    }
+    assert(verdict_count==2 && verdicts[0]==NF_ACCEPT+1 && verdicts[1]==NF_ACCEPT+1);
+  }
+  /* Spec P2-1: End-to-end real product_fragment_table (64 contexts, 32 pieces)
+   * overflow -> product_fragment_result_to_error -> product_fragment_fail_bundle
+   * -> product_root_nfqueue_complete_from_graph -> NF_DROP! */
+  {
+    /* (a) 33rd piece in one fragment group -> PRODUCT_FRAGMENT_BUNDLE_FULL -> NF_DROP */
+    memset(&product_root_nfqueue_main,0,sizeof(product_root_nfqueue_main));
+    memset(&fragment_counters,0,sizeof(fragment_counters));
+    memset(verdicts,0,sizeof(verdicts));memset(returns,0,sizeof(returns));
+    emitted_count=verdict_count=0;
+    product_packet_graph_main=(product_packet_graph_main_t){
+      .generation=42,.adapter_kind=PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE,
+      .over_budget_fail_closed=1,.skimg2_has_l4_evasion_rules=1};
+    product_root_nfqueue_main.generation=42;product_root_nfqueue_main.lane_count=1;
+    product_root_nfqueue_lane_t *lane=&product_root_nfqueue_main.lanes[0];
+    lane->generation=42;lane->worker_index=0;lane->fd=27;lane->queue_id=176;lane->socket_ready=1;
+
+    product_fragment_table_t tbl;
+    assert(product_fragment_table_init(&tbl, PRODUCT_FRAGMENT_DEFAULT_CONTEXTS,
+                                       PRODUCT_FRAGMENT_DEFAULT_ORIGINALS, 30000000ULL));
+    product_owner_assignment_t assign; memset(&assign, 0, sizeof(assign));
+    assign.valid = 1;
+    product_fragment_bundle_t out_bundle;
+    product_fragment_result_t res = PRODUCT_FRAGMENT_WAIT;
+    for (u32 i = 0; i < PRODUCT_FRAGMENT_DEFAULT_ORIGINALS + 1U; ++i) {
+      packet(i, i == 0, 0, 0, 4);
+      product_root_nfqueue_pending_t *pending = &lane->pending[i];
+      product_fragment_envelope_t env;
+      memcpy(&env, buffers[i].opaque2, sizeof(env));
+      pending->completion.obligation = env.obligation;
+      pending->buffer_index = i;
+      pending->receive_slot = (u16)i;
+      pending->active = 1;
+      lane->pending_active_slots |= UINT64_C(1) << i;
+      lane->pending_count++; product_root_nfqueue_main.pending_count++;
+
+      product_fragment_piece_t pc; memset(&pc, 0, sizeof(pc));
+      pc.key.family = 4; pc.key.protocol = IPPROTO_UDP; pc.key.identification = 0x1234U;
+      pc.buffer_index = i; pc.header_length = 20;
+      pc.offset = (u16)(i * 8U); pc.length = 8U; pc.more = 1U;
+      res = product_fragment_push(&tbl, &pc, i == 0 ? &assign : NULL, 1000ULL + i, &out_bundle);
+      if (i < PRODUCT_FRAGMENT_DEFAULT_ORIGINALS)
+        assert(res == PRODUCT_FRAGMENT_WAIT);
+    }
+    assert(res == PRODUCT_FRAGMENT_BUNDLE_FULL);
+    assert(out_bundle.count == PRODUCT_FRAGMENT_DEFAULT_ORIGINALS + 1U);
+    u32 mapped_err = product_fragment_result_to_error(res);
+    assert(mapped_err == PRODUCT_REASSEMBLY_ERROR_BUNDLE_CAPACITY);
+    product_fragment_fail_bundle(&vm, &node, &out_bundle, mapped_err);
+    assert(emitted_count == PRODUCT_FRAGMENT_DEFAULT_ORIGINALS + 1U);
+    assert(product_packet_graph_main.reassembly_fail_closed_drops == PRODUCT_FRAGMENT_DEFAULT_ORIGINALS + 1U);
+    for (u32 i = 0; i < emitted_count; ++i) {
+      product_packet_completion_frame_t completion;
+      memcpy(&completion, buffers[emitted[i]].opaque2, sizeof(completion));
+      assert(completion.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME);
+      assert(product_root_nfqueue_complete_from_graph(&vm, emitted[i], &completion));
+    }
+    assert(verdict_count == PRODUCT_FRAGMENT_DEFAULT_ORIGINALS + 1U);
+    for (u32 i = 0; i < PRODUCT_FRAGMENT_DEFAULT_ORIGINALS + 1U; ++i)
+      assert(verdicts[i] == NF_DROP + 1U && returns[i] == 1U);
+    assert(product_root_nfqueue_main.pending_count == 0U);
+    product_fragment_table_destroy(&tbl);
+  }
+  {
+    /* (b) 65th distinct fragment context -> PRODUCT_FRAGMENT_CONTEXT_FULL -> NF_DROP */
+    memset(&product_root_nfqueue_main,0,sizeof(product_root_nfqueue_main));
+    memset(&fragment_counters,0,sizeof(fragment_counters));
+    memset(verdicts,0,sizeof(verdicts));memset(returns,0,sizeof(returns));
+    emitted_count=verdict_count=0;
+    product_packet_graph_main=(product_packet_graph_main_t){
+      .generation=42,.adapter_kind=PRODUCT_ADAPTER_OBLIGATION_ROOT_NFQUEUE,
+      .over_budget_fail_closed=1,.skimg2_has_l4_evasion_rules=1};
+    product_root_nfqueue_main.generation=42;product_root_nfqueue_main.lane_count=1;
+    product_root_nfqueue_lane_t *lane=&product_root_nfqueue_main.lanes[0];
+    lane->generation=42;lane->worker_index=0;lane->fd=27;lane->queue_id=176;lane->socket_ready=1;
+
+    product_fragment_table_t tbl;
+    assert(product_fragment_table_init(&tbl, PRODUCT_FRAGMENT_DEFAULT_CONTEXTS,
+                                       PRODUCT_FRAGMENT_DEFAULT_ORIGINALS, 30000000ULL));
+    product_owner_assignment_t assign; memset(&assign, 0, sizeof(assign));
+    assign.valid = 1;
+    product_fragment_bundle_t out_bundle;
+    product_fragment_result_t res = PRODUCT_FRAGMENT_WAIT;
+    for (u32 i = 0; i < PRODUCT_FRAGMENT_DEFAULT_CONTEXTS; ++i) {
+      packet(i, 1, 0, 0, 4);
+      product_fragment_piece_t pc; memset(&pc, 0, sizeof(pc));
+      pc.key.family = 4; pc.key.protocol = IPPROTO_UDP; pc.key.identification = 1000U + i;
+      pc.buffer_index = i; pc.header_length = 20;
+      pc.offset = 0U; pc.length = 8U; pc.more = 1U;
+      res = product_fragment_push(&tbl, &pc, &assign, 1000ULL + i, &out_bundle);
+      assert(res == PRODUCT_FRAGMENT_WAIT);
+    }
+    /* Register the 65th fragment (buffer_index = 64) in pending slot 0 and push it. */
+    u32 idx65 = PRODUCT_FRAGMENT_DEFAULT_CONTEXTS;
+    packet(idx65, 1, 0, 0, 4);
+    product_root_nfqueue_pending_t *p0 = &lane->pending[0];
+    product_fragment_envelope_t env65;
+    memcpy(&env65, buffers[idx65].opaque2, sizeof(env65));
+    p0->completion.obligation = env65.obligation;
+    p0->buffer_index = idx65;
+    p0->receive_slot = 0;
+    p0->active = 1;
+    lane->pending_active_slots |= UINT64_C(1);
+    lane->pending_count = 1; product_root_nfqueue_main.pending_count = 1;
+
+    product_fragment_piece_t pc65; memset(&pc65, 0, sizeof(pc65));
+    pc65.key.family = 4; pc65.key.protocol = IPPROTO_UDP; pc65.key.identification = 9999U;
+    pc65.buffer_index = idx65; pc65.header_length = 20;
+    pc65.offset = 0U; pc65.length = 8U; pc65.more = 1U;
+    res = product_fragment_push(&tbl, &pc65, &assign, 2000ULL, &out_bundle);
+    assert(res == PRODUCT_FRAGMENT_CONTEXT_FULL && out_bundle.count == 1U);
+    u32 mapped_err = product_fragment_result_to_error(res);
+    assert(mapped_err == PRODUCT_REASSEMBLY_ERROR_CAPACITY);
+    product_fragment_fail_bundle(&vm, &node, &out_bundle, mapped_err);
+    assert(emitted_count == 1U && emitted[0] == idx65);
+    assert(product_packet_graph_main.reassembly_fail_closed_drops == 1U);
+    product_packet_completion_frame_t completion;
+    memcpy(&completion, buffers[emitted[0]].opaque2, sizeof(completion));
+    assert(completion.terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME);
+    assert(product_root_nfqueue_complete_from_graph(&vm, emitted[0], &completion));
+    assert(verdict_count == 1U && verdicts[idx65] == NF_DROP + 1U && returns[idx65] == 1U);
+    assert(product_root_nfqueue_main.pending_count == 0U);
+    while (product_fragment_take_expired(&tbl, 3000ULL, 1, &out_bundle)) {
+      /* Drain remaining 64 active contexts before table destruction. */
+    }
+    product_fragment_table_destroy(&tbl);
+  }
+  puts("Root DNS reassembly admission + 2B fail-closed fragment overflow: PASS");
 }
 '''
 

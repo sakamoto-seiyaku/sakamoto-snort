@@ -6,9 +6,16 @@
 #include "../memory/product_vmem.h"
 #include <string.h>
 
+#define PRODUCT_FRAGMENT_IPV6_EXTENSION_LIMIT PRODUCT_FRAGMENT_IPV6_MAX_EXT_HEADERS
+#define PRODUCT_FRAGMENT_IPV6_HEADER_LIMIT PRODUCT_FRAGMENT_IPV6_MAX_HEADER_BYTES
+
 static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 static uint32_t be32(const uint8_t *p) { return ((uint32_t)be16(p) << 16) | be16(p+2); }
 static uint64_t mix(uint64_t h, uint8_t b) { return (h ^ b) * UINT64_C(1099511628211); }
+static int ipv6_is_v4_mapped(const uint8_t a[16]) {
+  static const uint8_t prefix[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+  return memcmp(a, prefix, sizeof(prefix)) == 0;
+}
 static int extension(uint8_t protocol) {
   return protocol==0 || protocol==43 || protocol==60 || protocol==51;
 }
@@ -60,35 +67,66 @@ int product_fragment_parse(const uint8_t *data,size_t size,
     memcpy(p->key.source+12,data+12,4); memcpy(p->key.destination+12,data+16,4);
   } else if (family==6) {
     if (size<40) return -1;
+    if (ipv6_is_v4_mapped(data+8) || ipv6_is_v4_mapped(data+24)) return -1;
     length=40+be16(data+4);
     if (length>size) return -1;
-    unsigned at=40, previous=6;
+    unsigned at=40, previous=6, extensions=0;
     uint8_t protocol=data[6];
     while (extension(protocol)) {
       unsigned end;
+      if (extensions>=PRODUCT_FRAGMENT_IPV6_EXTENSION_LIMIT) return -1;
       if (!extension_end(data,length,at,protocol,&end)) return -1;
+      if (end>PRODUCT_FRAGMENT_IPV6_HEADER_LIMIT) return -1;
       previous=at; protocol=data[at]; at=end;
+      extensions++;
     }
     if (protocol!=44) return 0;
-    if (length-at<8 || (be16(data+at+2)&6)) return -1;
+    if (at>PRODUCT_FRAGMENT_IPV6_HEADER_LIMIT-8 || length-at<8 || (be16(data+at+2)&6)) return -1;
     header=at+8;
-    p->previous_next_header=previous;
+    if (header<48 || header>PRODUCT_FRAGMENT_IPV6_HEADER_LIMIT || previous>=header-8) return -1;
+    p->previous_next_header=(uint16_t)previous;
     p->offset=be16(data+at+2)&0xfff8; p->more=data[at+3]&1;
     p->key.protocol=data[at]; p->key.identification=be32(data+at+4);
     memcpy(p->key.source,data+8,16); memcpy(p->key.destination,data+24,16);
+    unsigned payload=length-header;
+    if (!payload || (p->more && payload%8) || (uint32_t)p->offset+payload>65535
+        || (uint32_t)(header-8)+(uint32_t)p->offset+payload>65535) return -1;
+    p->key.family=family; p->header_length=(uint16_t)header; p->length=(uint16_t)payload;
+    if (!p->offset) {
+      f->l3_status=PRODUCT_PACKET_L3_COMPLETE; f->ip_family=family; f->protocol=p->key.protocol;
+      unsigned identity_header=header;
+      while (extension(f->protocol)) {
+        unsigned end;
+        if (extensions>=PRODUCT_FRAGMENT_IPV6_EXTENSION_LIMIT) return -1;
+        if (!extension_end(data,length,identity_header,f->protocol,&end)) return -1;
+        if (end>PRODUCT_FRAGMENT_IPV6_HEADER_LIMIT) return -1;
+        f->protocol=data[identity_header]; identity_header=end;
+        extensions++;
+      }
+      if (f->protocol==44) return -1;
+      unsigned identity_length=length-identity_header;
+      memcpy(f->source_address,p->key.source,16); memcpy(f->destination_address,p->key.destination,16);
+      f->l4_status=PRODUCT_PACKET_L4_OTHER_TERMINAL;
+      if (f->protocol==6 || f->protocol==17) {
+        if (identity_length<4) return -1;
+        f->source_port=be16(data+identity_header); f->destination_port=be16(data+identity_header+2);
+        f->l4_status=PRODUCT_PACKET_L4_COMPLETE;
+      } else if (f->protocol==58) {
+        if (identity_length<8) return -1;
+        f->icmp_type=data[identity_header]; f->icmp_code=data[identity_header+1];
+        f->icmp_identifier=be16(data+identity_header+4);
+        f->icmp_identity_known=f->icmp_code==0 && (f->icmp_type==128 || f->icmp_type==129);
+      }
+    }
+    return 1;
   } else return 0;
   unsigned payload=length-header;
-  if (!payload || (p->more && payload%8) || (uint32_t)p->offset+payload>65535) return -1;
-  p->key.family=family; p->header_length=header; p->length=payload;
+  if (!payload || (p->more && payload%8) || (uint32_t)p->offset+payload>65535
+      || (uint32_t)header+(uint32_t)p->offset+payload>65535) return -1;
+  p->key.family=family; p->header_length=(uint16_t)header; p->length=(uint16_t)payload;
   if (!p->offset) {
     f->l3_status=PRODUCT_PACKET_L3_COMPLETE; f->ip_family=family; f->protocol=p->key.protocol;
     unsigned identity_header=header;
-    while (family==6 && extension(f->protocol)) {
-      unsigned end;
-      if (!extension_end(data,length,identity_header,f->protocol,&end)) return -1;
-      f->protocol=data[identity_header]; identity_header=end;
-    }
-    if (family==6 && f->protocol==44) return -1;
     unsigned identity_length=length-identity_header;
     memcpy(f->source_address,p->key.source,16); memcpy(f->destination_address,p->key.destination,16);
     f->l4_status=PRODUCT_PACKET_L4_OTHER_TERMINAL;
@@ -97,13 +135,11 @@ int product_fragment_parse(const uint8_t *data,size_t size,
       if (identity_length<4) return -1;
       f->source_port=be16(data+identity_header); f->destination_port=be16(data+identity_header+2);
       f->l4_status=PRODUCT_PACKET_L4_COMPLETE;
-    } else if ((family==4 && f->protocol==1) || (family==6 && f->protocol==58)) {
+    } else if (f->protocol==1) {
       if (identity_length<8) return -1;
       f->icmp_type=data[identity_header]; f->icmp_code=data[identity_header+1];
       f->icmp_identifier=be16(data+identity_header+4);
-      f->icmp_identity_known=f->icmp_code==0 &&
-        ((family==4 && (f->icmp_type==0 || f->icmp_type==8)) ||
-         (family==6 && (f->icmp_type==128 || f->icmp_type==129)));
+      f->icmp_identity_known=f->icmp_code==0 && (f->icmp_type==0 || f->icmp_type==8);
     }
   }
   return 1;

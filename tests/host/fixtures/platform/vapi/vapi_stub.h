@@ -50,6 +50,8 @@ typedef struct {
   uint8_t api_identity[96];
   uint8_t vpp_revision[48];
   uint8_t policy_snapshot_identity[96];
+  uint32_t runtime_health_flags;
+  uint64_t queue_overflow_count;
 } vapi_payload_product_core_status_reply;
 typedef struct {
   struct {
@@ -170,6 +172,8 @@ typedef struct {
   uint64_t policy_l4_typed_match_policy_key;
   uint64_t policy_l4_typed_match_probe_key;
   uint64_t policy_l4_last_evaluation_probe_key;
+  uint32_t runtime_health_flags;
+  uint64_t queue_overflow_count;
 } vapi_payload_product_core_diagnostics_reply;
 typedef struct {
   struct {
@@ -320,6 +324,26 @@ vapi_msg_product_core_subject_map_publish *vapi_alloc_product_core_subject_map_p
 vapi_error_e vapi_product_core_subject_map_publish(vapi_ctx_t, vapi_msg_product_core_subject_map_publish *,
   vapi_product_core_subject_map_publish_callback_t, void *);
 
+typedef struct {
+  struct {
+    uint64_t expected_generation;
+    uint8_t enable;
+    uint8_t reserved[7];
+  } payload;
+} vapi_msg_product_core_fail_closed_config;
+typedef struct {
+  int32_t retval;
+  uint8_t active_enabled;
+  uint8_t reserved[3];
+} vapi_payload_product_core_fail_closed_config_reply;
+typedef vapi_error_e (*vapi_product_core_fail_closed_config_callback_t)(vapi_ctx_t, void *,
+  vapi_error_e, bool, vapi_payload_product_core_fail_closed_config_reply *);
+extern vapi_msg_id_t vapi_msg_id_product_core_fail_closed_config;
+extern vapi_msg_id_t vapi_msg_id_product_core_fail_closed_config_reply;
+vapi_msg_product_core_fail_closed_config *vapi_alloc_product_core_fail_closed_config(vapi_ctx_t);
+vapi_error_e vapi_product_core_fail_closed_config(vapi_ctx_t, vapi_msg_product_core_fail_closed_config *,
+  vapi_product_core_fail_closed_config_callback_t, void *);
+
 typedef struct __attribute__((__packed__)) {
   uint16_t _vl_msg_id;
   uint32_t context;
@@ -372,6 +396,10 @@ typedef struct __attribute__((__packed__)) {
   vapi_type_msg_header1_t header;
   vapi_payload_product_core_subject_map_publish_reply payload;
 } vapi_msg_product_core_subject_map_publish_reply;
+typedef struct __attribute__((__packed__)) {
+  vapi_type_msg_header1_t header;
+  vapi_payload_product_core_fail_closed_config_reply payload;
+} vapi_msg_product_core_fail_closed_config_reply;
 
 #define VAPI_OK 0
 #define VAPI_EINVAL 22
@@ -404,7 +432,9 @@ typedef struct __attribute__((__packed__)) {
   vapi_msg_id_t vapi_msg_id_product_core_ct_fastpath_config; \
   vapi_msg_id_t vapi_msg_id_product_core_ct_fastpath_config_reply; \
   vapi_msg_id_t vapi_msg_id_product_core_subject_map_publish; \
-  vapi_msg_id_t vapi_msg_id_product_core_subject_map_publish_reply;
+  vapi_msg_id_t vapi_msg_id_product_core_subject_map_publish_reply; \
+  vapi_msg_id_t vapi_msg_id_product_core_fail_closed_config; \
+  vapi_msg_id_t vapi_msg_id_product_core_fail_closed_config_reply;
 
 extern vapi_msg_id_t vapi_msg_id_product_core_status;
 extern vapi_msg_id_t vapi_msg_id_product_core_status_reply;

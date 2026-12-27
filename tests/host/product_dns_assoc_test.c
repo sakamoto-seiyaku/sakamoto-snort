@@ -262,6 +262,32 @@ static void capacity_is_bounded_and_evicts_the_soonest_to_expire (void)
   product_dns_assoc_close (t);
 }
 
+static void v4_mapped_aaaa_rejected_and_advance_no_spurious_seqlock_flip (void)
+{
+  product_dns_assoc_t *t = product_dns_assoc_open ();
+  /* C-P1-06: AAAA containing ::ffff:192.0.2.99 must be rejected as unusable. */
+  uint8_t mapped[16] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff,192,0,2,99};
+  wire_t w = query_wire ("mapped.example.com", 28);
+  put_rr (&w, "mapped.example.com", 28, mapped, 16);
+  header (&w, 0x8180, 1, 0, 0);
+  product_dns_assoc_admission_t r = {0};
+  assert (admit (t, &w, "mapped.example.com", 28, 10, 1, &r) == 0);
+  assert (r.reason == PRODUCT_DNS_ASSOC_UNUSABLE_ONLY && r.skipped == 1);
+  assert (product_dns_assoc_stats (t).count == 0);
+
+  /* C-P1-06: product_dns_assoc_advance must not expire or thrash live entries. */
+  const uint8_t ip[4] = {192, 0, 2, 77};
+  wire_t wa = a_answer ("steady.example.com", ip);
+  assert (admit (t, &wa, "steady.example.com", 1, 1000, 1, NULL) == 1);
+  product_dns_assoc_advance (t, 2000, 1, 1);
+  assert (product_dns_assoc_stats (t).count == 1 && product_dns_assoc_stats (t).expired == 0);
+  assert (qualify (t, 2000, ip).status == PRODUCT_DNS_ASSOC_ONE_CANDIDATE);
+  /* Past 2h TTL -> now advance sweeps and counts expiry. */
+  product_dns_assoc_advance (t, 1000 + PRODUCT_DNS_ASSOC_WINDOW_US + 1, 1, 1);
+  assert (product_dns_assoc_stats (t).count == 0 && product_dns_assoc_stats (t).expired == 1);
+  product_dns_assoc_close (t);
+}
+
 int main (void)
 {
   sakamoto_product_dns_config_t default_cfg = {0};
@@ -275,6 +301,7 @@ int main (void)
   ineligible_answers_leave_only_a_reason ();
   aaaa_pairs_use_the_ipv6_family ();
   capacity_is_bounded_and_evicts_the_soonest_to_expire ();
+  v4_mapped_aaaa_rejected_and_advance_no_spurious_seqlock_flip ();
   puts ("DNS association facts PASS");
   return 0;
 }

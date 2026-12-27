@@ -3,7 +3,7 @@
 #define SAKAMOTO_PRODUCT_SNI_H
 #include <stdint.h>
 #define PRODUCT_SNI_NAME_BYTES 254U
-#define PRODUCT_TCP_CACHE_SIDE_BYTES 4096U
+#define PRODUCT_TCP_CACHE_SIDE_BYTES 16384U
 #define PRODUCT_TCP_CACHE_RANGES 16U
 #define PRODUCT_QUIC_CRYPTO_BYTES 4096U
 #define PRODUCT_QUIC_CRYPTO_RANGES 32U
@@ -44,5 +44,37 @@ typedef struct {
   uint8_t result, stop, attempts;
   uint8_t dtls; /* UDP producer is DTLS, not QUIC; survives the stop that clears reserved storage */
   char name[PRODUCT_SNI_NAME_BYTES];
+  uint8_t handshake_seen; /* 1 once TLS/DTLS/QUIC handshake header framing has been observed */
 } product_sni_state_t;
+
+/* Single source of truth for 2B over-budget / incomplete handshake fail-closed
+ * and ct-fastpath deferral. Covers every terminal non-success stop reason
+ * (BYTE_BUDGET, PACKET_BUDGET, TIMEOUT, SEQUENCE, MALFORMED, QUIC_VERSION,
+ * QUIC_AUTH, QUIC_INCOMPLETE, CRYPTO_ERROR, or post-handshake UNSUPPORTED)
+ * once TLS/DTLS/QUIC handshake framing (or unverified TCP out-of-order
+ * exhaustion) has been observed, while never false-triggering on plaintext TCP
+ * or non-QUIC/non-DTLS UDP (handshake_seen == 0). */
+static inline int product_sni_is_over_budget_failure(const product_sni_state_t *sni)
+{
+  return sni && sni->handshake_seen != 0U
+         && sni->result == PRODUCT_SNI_UNAVAILABLE
+         && sni->stop != PRODUCT_SNI_RUNNING
+         && sni->stop != PRODUCT_SNI_COMPLETE
+         && sni->stop != PRODUCT_SNI_FLOW_END;
+}
+
+/* Detects QUIC v1/v2 Long Header (RFC 9000 / RFC 9369) or DTLS 1.0/1.2
+ * Handshake record (RFC 6347 / RFC 9147) framing on a UDP datagram. */
+static inline int product_sni_udp_is_handshake_magic(const uint8_t *p, uint32_t n)
+{
+  if (!p) return 0;
+  if (n >= 5U && (p[0] & 0xc0U) == 0xc0U) {
+    uint32_t ver = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16)
+                 | ((uint32_t)p[3] << 8)  | (uint32_t)p[4];
+    if (ver == 0x00000001U || ver == 0x6b3343cfU) return 1;
+  }
+  if (n >= 13U && p[0] == 22U && p[1] == 0xfeU && (p[2] == 0xffU || p[2] == 0xfdU))
+    return 1;
+  return 0;
+}
 #endif

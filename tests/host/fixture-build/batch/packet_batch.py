@@ -422,6 +422,7 @@ static int sk_wave_partition_hits(const u32 *slots, u32 n, u16 *hits, u16 *nh, u
 }
 #define product_vpn_uid_resolver_identify(...) 0
 #define product_vpn_uid_resolver_identify_hinted(vm,p,a,f,pl,g,h) ((void)(h), 0)
+#define product_vpn_uid_resolver_hydrate_return_uid(vm,p,a,pl,g,h) ((void)(h), 0)
 #define product_metadata_trace(...) ((void)0)
 #define product_packet_evidence_source(lease) "capture"
 #define product_add_trace(...) ((void)0)

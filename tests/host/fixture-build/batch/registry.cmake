@@ -138,7 +138,8 @@ function(product_register_batch_fixtures)
   product_batch_generate(root_dns_reassembly DEPENDS ${root}
     "${PRODUCT_VPP_DIR}/graph/product_packet_reassembly_graph.inc")
   product_batch_fixture(root-dns-reassembly-ub gnu11 root_dns_reassembly
-    ${PRODUCT_REJECT_PACKET_SOURCE}
+    ${PRODUCT_REJECT_PACKET_SOURCE} ${PRODUCT_PACKET_SOURCE}
+    ${PRODUCT_FRAGMENT_SOURCE} ${PRODUCT_FLOW_VMEM_SOURCE}
     COMPILE_OPTIONS -O1 -g ${ubsan} LINK_OPTIONS ${ubsan})
   product_batch_generate(root_dns_receiver DEPENDS ${root} "${host}/product_root_gso_test.inc")
   product_batch_fixture(root-dns-receiver-as gnu11 root_dns_receiver

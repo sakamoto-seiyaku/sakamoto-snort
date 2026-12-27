@@ -6,6 +6,7 @@
 #include "vlib/threads.h"
 #include "product_packet_graph.h"
 #include "product_network_snapshot.h"
+#include "sakamoto_product_abi.h"
 
 clib_error_t sakamoto_test_error;
 u16 sakamoto_test_message_id_base;
@@ -253,6 +254,19 @@ int product_packet_graph_subject_map_publish (
   if (entry_count_out) *entry_count_out = count;
   return 0;
 }
+int product_packet_graph_fail_closed_config (
+  uint8_t enable, uint64_t expected_generation, uint8_t *active_enabled_out)
+{
+  (void) expected_generation;
+  if (active_enabled_out) *active_enabled_out = enable ? 1U : 0U;
+  return 0;
+}
+void product_packet_graph_runtime_health_summary (
+  uint32_t *flags_out, uint64_t *queue_overflows_out)
+{
+  if (flags_out) *flags_out = SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED;
+  if (queue_overflows_out) *queue_overflows_out = 0ULL;
+}
 
 #include "product_core_plugin.c"
 
@@ -277,6 +291,7 @@ main (void)
   if (error != NULL || product_core_main.core_ready == 0U
       || product_core_main.msg_id_base != 42U
       || sakamoto_test_thread_safe[42U + VL_API_PRODUCT_CORE_ROOT_STOP] != 0
+      || sakamoto_test_thread_safe[42U + VL_API_PRODUCT_CORE_FAIL_CLOSED_CONFIG] == 0
       || product_core_start_adapters_node.process_log2_n_stack_bytes < 18)
     {
       fprintf (stderr, "available message-id setup did not reach ready\n");

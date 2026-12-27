@@ -1,5 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 #include "product_packet_graph_internal.h"
+#include "sakamoto_product_abi.h"
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+#include "../adapters/root/product_root_nfqueue_adapter.h"
+#endif
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+#include <sys/eventfd.h>
+#include <vlib/file.h>
+#endif
 
 #if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
 u32 product_completion_probe_frame_queue;
@@ -194,14 +202,32 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
     }
   graph->vlib_main = vm;
   graph->adapter_kind = adapter_kind;
-  if (product_skimg2_slot_set_allow_lease (
-        &graph->skimg2_slot, adapter_kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN ? 1 : 0)
-      != PRODUCT_SKIMG_OK)
+  graph->owner_count = topology.owner_count;
+  u32 skimg2_workers = topology.owner_count;
+  u32 vpp_workers = vlib_num_workers ();
+  if (vpp_workers > skimg2_workers)
+    skimg2_workers = vpp_workers;
+  if (skimg2_workers > PRODUCT_GRAPH_WORKERS)
+    skimg2_workers = PRODUCT_GRAPH_WORKERS;
+  u32 skimg2_slots = skimg2_workers + 1U;
+  product_packet_graph_policy_writer_lock (graph);
+  int skimg2_cfg_err = product_skimg2_slot_set_allow_lease (
+    &graph->skimg2_slot, adapter_kind == PRODUCT_ADAPTER_OBLIGATION_VPN_TUN ? 1 : 0);
+  int skimg2_sync_err = (skimg2_cfg_err == PRODUCT_SKIMG_OK)
+    ? product_skimg2_slot_sync_worker_count (&graph->skimg2_slot, skimg2_slots)
+    : PRODUCT_SKIMG_OK;
+  product_packet_graph_policy_writer_unlock (graph);
+  if (skimg2_cfg_err != PRODUCT_SKIMG_OK)
     {
       clib_warning ("Failed to configure SKIMG002 scope mode for adapter_kind=%u", adapter_kind);
       return 0;
     }
-  graph->owner_count = topology.owner_count;
+  if (skimg2_sync_err != PRODUCT_SKIMG_OK)
+    {
+      clib_warning ("Failed to synchronize SKIMG002 worker_count=%u",
+                    skimg2_slots);
+      return 0;
+    }
   graph->vpn_multi_queue = profile == PRODUCT_TOPOLOGY_VPN && topology.tun_io_worker == UINT32_MAX;
   int32_t tids[PRODUCT_GRAPH_WORKERS] = {0};
   for (u32 owner = 0; owner < graph->owner_count; ++owner)
@@ -274,6 +300,24 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
     }
   ASSERT (product_dns_bank_readers_total (graph, 0) == 0);
   ASSERT (product_dns_bank_readers_total (graph, 1) == 0);
+  __atomic_store_n (&graph->linux_exe_map_refresh_pending, 0U, __ATOMIC_RELEASE);
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+  {
+    int efd = __atomic_load_n (&graph->linux_exe_map_refresh_efd, __ATOMIC_ACQUIRE);
+    if (efd >= 0)
+      {
+        uint64_t val = 0;
+        for (;;)
+          {
+            ssize_t rn = read (efd, &val, sizeof (val));
+            if (rn < 0 && errno == EINTR)
+              continue;
+            if (rn <= 0)
+              break;
+          }
+      }
+  }
+#endif
   product_linux_sock_diag_start (generation);
   product_packet_graph_policy_writer_lock (graph);
   {
@@ -303,6 +347,24 @@ product_packet_graph_start_external (vlib_main_t *vm, u64 generation,
   if (!product_core_policy_start (generation))
     {
       product_linux_sock_diag_stop ();
+      __atomic_store_n (&graph->linux_exe_map_refresh_pending, 0U, __ATOMIC_RELEASE);
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+      {
+        int efd = __atomic_load_n (&graph->linux_exe_map_refresh_efd, __ATOMIC_ACQUIRE);
+        if (efd >= 0)
+          {
+            uint64_t val = 0;
+            for (;;)
+              {
+                ssize_t rn = read (efd, &val, sizeof (val));
+                if (rn < 0 && errno == EINTR)
+                  continue;
+                if (rn <= 0)
+                  break;
+              }
+          }
+      }
+#endif
       product_packet_graph_flow_pools_abort (graph);
       product_root_dns_adapter_stop (vm);
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
@@ -339,14 +401,36 @@ product_packet_graph_stop_external (vlib_main_t *vm)
   /* An early process exit can precede adapter startup and worker VM creation. */
   if (!vm) return;
   product_packet_graph_main_t *graph = &product_packet_graph_main;
+  /* Mark graph disabled BEFORE joining background threads (sock_diag worker)
+   * so any in-flight async exe_map refresh never races with teardown or waits
+   * on the VPP main-thread barrier. Clear pending state and drain eventfd
+   * strictly AFTER pthread_join completes inside product_linux_sock_diag_stop(). */
+  clib_atomic_store_rel_n (&graph->accepting, 0);
+  clib_atomic_store_rel_n (&graph->enabled, 0);
   product_flow_end_quiesce (vm);
   product_linux_sock_diag_stop ();
+  __atomic_store_n (&graph->linux_exe_map_refresh_pending, 0U, __ATOMIC_RELEASE);
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+  {
+    int efd = __atomic_load_n (&graph->linux_exe_map_refresh_efd, __ATOMIC_ACQUIRE);
+    if (efd >= 0)
+      {
+        uint64_t val = 0;
+        for (;;)
+          {
+            ssize_t rn = read (efd, &val, sizeof (val));
+            if (rn < 0 && errno == EINTR)
+              continue;
+            if (rn <= 0)
+              break;
+          }
+      }
+  }
+#endif
   product_root_dns_adapter_stop (vm);
   product_observation_quiesce ();
   if (PREDICT_FALSE (product_packet_graph_buffer_debt ()))
     clib_panic ("cannot stop graph with live packet/FlowEnd buffers");
-  clib_atomic_store_rel_n (&graph->accepting, 0);
-  clib_atomic_store_rel_n (&graph->enabled, 0);
 #ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
   product_packet_graph_fragment_abort ();
 #endif
@@ -820,6 +904,72 @@ product_flow_startup_config (vlib_main_t *vm, unformat_input_t *input)
 }
 VLIB_CONFIG_FUNCTION (product_flow_startup_config, "product-flow-runtime");
 
+#if defined(__linux__) && !defined(__ANDROID__)
+static void
+product_packet_graph_exe_map_hook_cb (void *ctx)
+{
+  (void) ctx;
+  product_packet_graph_on_linux_exe_map_refresh ();
+}
+#endif
+
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+static clib_error_t *
+product_packet_graph_exe_map_refresh_read (clib_file_t *f)
+{
+  if (f && f->file_descriptor >= 0)
+    {
+      uint64_t val = 0;
+      for (;;)
+        {
+          ssize_t rn = read (f->file_descriptor, &val, sizeof (val));
+          if (rn < 0 && errno == EINTR)
+            continue;
+          if (rn <= 0)
+            break;
+        }
+    }
+  (void) product_packet_graph_consume_linux_exe_map_refresh ();
+  return 0;
+}
+
+static clib_error_t *
+product_packet_graph_exe_map_refresh_error (clib_file_t *f)
+{
+  return product_packet_graph_exe_map_refresh_read (f);
+}
+
+static clib_error_t *
+product_packet_graph_exit (vlib_main_t *vm)
+{
+  (void) vm;
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  /* Enforce strict teardown order before closing linux_exe_map_refresh_efd:
+   * mark graph disabled, detach exe_map hook, and idempotently join the
+   * sock_diag background pthread so it can never write() a closed/reused fd
+   * regardless of VLIB_MAIN_LOOP_EXIT_FUNCTION registration order. */
+  clib_atomic_store_rel_n (&graph->accepting, 0);
+  clib_atomic_store_rel_n (&graph->enabled, 0);
+  product_linux_sock_diag_set_exe_map_hook (NULL, NULL);
+  product_linux_sock_diag_stop ();
+  __atomic_store_n (&graph->linux_exe_map_refresh_pending, 0U, __ATOMIC_RELEASE);
+  int efd = __atomic_exchange_n (&graph->linux_exe_map_refresh_efd, -1, __ATOMIC_ACQ_REL);
+  if (graph->linux_exe_map_refresh_file_index != ~0UL)
+    {
+      /* clib_file_del_by_index closes file_descriptor; do not double-close efd. */
+      clib_file_del_by_index (&file_main, graph->linux_exe_map_refresh_file_index);
+      graph->linux_exe_map_refresh_file_index = ~0UL;
+    }
+  else if (efd >= 0)
+    {
+      close (efd);
+    }
+  return 0;
+}
+
+VLIB_MAIN_LOOP_EXIT_FUNCTION (product_packet_graph_exit);
+#endif
+
 static clib_error_t *
 product_packet_graph_init (vlib_main_t *vm)
 {
@@ -830,13 +980,65 @@ product_packet_graph_init (vlib_main_t *vm)
   product_subject_map_init (&graph->subject_map, SAKAMOTO_SUBJECT_PLATFORM_DEFAULT);
   u32 worker;
   graph->vlib_main = vm;
+  __atomic_store_n (&graph->linux_exe_map_refresh_pending, 0U, __ATOMIC_RELEASE);
+  __atomic_store_n (&graph->linux_exe_map_refresh_efd, -1, __ATOMIC_RELEASE);
+  graph->linux_exe_map_refresh_file_index = ~0UL;
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+  {
+    int efd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0)
+      return clib_error_return_unix (0, "product exe_map eventfd");
+    clib_file_t ef = { 0 };
+    ef.read_function = product_packet_graph_exe_map_refresh_read;
+    ef.error_function = product_packet_graph_exe_map_refresh_error;
+    ef.polling_thread_index = 0;
+    ef.file_descriptor = efd;
+    ef.description = format (0, "product-exe-map-refresh%c", 0);
+    uword file_idx = clib_file_add (&file_main, &ef);
+    if (file_idx == ~0UL)
+      {
+        vec_free (ef.description);
+        close (efd);
+        return clib_error_return (0, "product exe_map eventfd registration failed");
+      }
+    graph->linux_exe_map_refresh_file_index = file_idx;
+    __atomic_store_n (&graph->linux_exe_map_refresh_efd, efd, __ATOMIC_RELEASE);
+  }
+#endif
   const char *ct_fp_env = getenv ("SAKAMOTO_PRODUCT_ROOT_CT_FASTPATH");
   __atomic_store_n (&graph->root_ct_fastpath_enabled,
                     (ct_fp_env && ct_fp_env[0] == '1' && ct_fp_env[1] == '\0') ? 1U : 0U,
                     __ATOMIC_RELEASE);
+  const char *ob_fc_env = getenv ("SAKAMOTO_PRODUCT_OVER_BUDGET_FAIL_CLOSED");
+  u8 ob_fc_default =
+    (ob_fc_env && ob_fc_env[0] == '0' && ob_fc_env[1] == '\0') ? 0U : 1U;
+  __atomic_store_n (&graph->over_budget_fail_closed, ob_fc_default, __ATOMIC_RELEASE);
+#if defined(__linux__) && !defined(__ANDROID__)
+  product_linux_sock_diag_set_exe_map_hook (
+    product_packet_graph_exe_map_hook_cb, NULL);
+#endif
   clib_error_t *flow_end_error = product_flow_end_init (vm);
   if (flow_end_error)
-    return flow_end_error;
+    {
+#if defined(__linux__) && !defined(__ANDROID__)
+      product_linux_sock_diag_set_exe_map_hook (NULL, NULL);
+#endif
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+      {
+        int efd = __atomic_exchange_n (&graph->linux_exe_map_refresh_efd, -1, __ATOMIC_ACQ_REL);
+        if (graph->linux_exe_map_refresh_file_index != ~0UL)
+          {
+            clib_file_del_by_index (&file_main, graph->linux_exe_map_refresh_file_index);
+            graph->linux_exe_map_refresh_file_index = ~0UL;
+          }
+        else if (efd >= 0)
+          {
+            close (efd);
+          }
+      }
+#endif
+      return flow_end_error;
+    }
   product_skimg2_slot_init (&graph->skimg2_slot, product_packet_graph_worker_count () + 1U);
   /* Storage belongs to an Adapter generation and is allocated at start. */
   for (worker = 0; worker < product_packet_graph_worker_count (); worker++)
@@ -1098,6 +1300,12 @@ product_packet_graph_skimg2_publish_path (
       clib_atomic_store_rel_n (&graph->l4_policy_view_active, 1U);
       clib_atomic_store_rel_n (&graph->flow_active_policy_revision, eff_rev);
       clib_atomic_store_rel_n (&graph->flow_active_snapshot_hash, shash);
+      __atomic_store_n (&graph->skimg2_has_domain_or_sni_rules,
+                        product_skimg2_has_domain_or_sni_rules (h) ? 1U : 0U,
+                        __ATOMIC_RELEASE);
+      __atomic_store_n (&graph->skimg2_has_l4_evasion_rules,
+                        product_skimg2_has_l4_evasion_rules (h) ? 1U : 0U,
+                        __ATOMIC_RELEASE);
       clib_atomic_store_rel_n (&graph->gate_table_last_match_revision, 0);
       clib_atomic_store_rel_n (&graph->gate_table_last_match_rule_id, 0);
       clib_atomic_store_rel_n (&graph->gate_table_last_winner_rank, 0);
@@ -1194,6 +1402,8 @@ product_packet_graph_skimg2_clear (vlib_main_t *vm)
       clib_atomic_store_rel_n (&graph->l4_policy_snapshot_hash, 0);
       clib_atomic_store_rel_n (&graph->flow_active_policy_revision, 0);
       clib_atomic_store_rel_n (&graph->flow_active_snapshot_hash, 0);
+      __atomic_store_n (&graph->skimg2_has_domain_or_sni_rules, 0U, __ATOMIC_RELEASE);
+      __atomic_store_n (&graph->skimg2_has_l4_evasion_rules, 0U, __ATOMIC_RELEASE);
       __atomic_store_n (&graph->policy_publish_sequence, seq + 2U, __ATOMIC_SEQ_CST);
       graph->policy_publications++;
       graph->skimg2_published_generation = 0;
@@ -1333,4 +1543,107 @@ product_packet_graph_subject_map_publish (
   if (entry_count_out)
     *entry_count_out = product_subject_map_entry_count (&graph->subject_map);
   return rc;
+}
+
+int
+product_packet_graph_fail_closed_config (uint8_t enable,
+                                         uint64_t expected_generation,
+                                         uint8_t *active_enabled_out)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  if (expected_generation != 0U && graph->generation != expected_generation)
+    return -ESTALE;
+  u8 next = enable ? 1U : 0U;
+  __atomic_store_n (&graph->over_budget_fail_closed, next, __ATOMIC_RELEASE);
+  if (active_enabled_out)
+    *active_enabled_out = next;
+  return 0;
+}
+
+uint8_t
+product_packet_graph_over_budget_fail_closed_enabled (void)
+{
+  return __atomic_load_n (&product_packet_graph_main.over_budget_fail_closed,
+                          __ATOMIC_ACQUIRE);
+}
+
+void
+product_packet_graph_runtime_health_summary (uint32_t *flags_out,
+                                             uint64_t *queue_overflows_out)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  uint64_t overflows = 0ULL;
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  overflows += product_root_nfqueue_adapter_queue_overflows ();
+  overflows += __atomic_load_n (&graph->primary_rejected, __ATOMIC_RELAXED);
+#endif
+  uint8_t ct_degraded =
+    __atomic_load_n (&graph->root_ct_fastpath_degraded, __ATOMIC_ACQUIRE);
+  uint8_t ob_fc =
+    __atomic_load_n (&graph->over_budget_fail_closed, __ATOMIC_ACQUIRE);
+  uint32_t flags = 0U;
+  if (overflows > 0ULL)
+    flags |= SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED
+             | SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED;
+  if (ct_degraded != 0U)
+    flags |= SAKAMOTO_PRODUCT_STATUS_FLAG_CT_FASTPATH_DEGRADED
+             | SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED;
+  if (ob_fc != 0U)
+    flags |= SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED;
+  if (flags_out)
+    *flags_out = flags;
+  if (queue_overflows_out)
+    *queue_overflows_out = overflows;
+}
+
+void
+product_packet_graph_invalidate_flow_plan_slot (uint32_t worker, uint32_t slot)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  if (worker >= PRODUCT_GRAPH_WORKERS || !graph->flow_plans[worker]
+      || slot >= graph->flow_capacity)
+    return;
+  graph->flow_plans[worker][slot].dir[0].valid = 0;
+  graph->flow_plans[worker][slot].dir[1].valid = 0;
+}
+
+void
+product_packet_graph_on_linux_exe_map_refresh (void)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+  __atomic_store_n (&graph->linux_exe_map_refresh_pending, 1U, __ATOMIC_RELEASE);
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SAKAMOTO_PRODUCT_HOST_EVIDENCE)
+  /* Never call vlib_* / clib_* from a non-VPP pthread (its TLS __os_thread_index
+   * is 0, so vlib_process_signal_event_mt would unsafely mutate main-thread
+   * pools without locking). Signal VPP main thread exclusively via eventfd. */
+  int efd = __atomic_load_n (&graph->linux_exe_map_refresh_efd, __ATOMIC_ACQUIRE);
+  if (efd >= 0 && clib_atomic_load_acq_n (&graph->enabled) != 0)
+    {
+      uint64_t one = 1;
+      ssize_t wn;
+      do
+        wn = write (efd, &one, sizeof (one));
+      while (wn < 0 && errno == EINTR);
+      (void) wn;
+    }
+#endif
+}
+
+int
+product_packet_graph_consume_linux_exe_map_refresh (void)
+{
+  product_packet_graph_main_t *graph = &product_packet_graph_main;
+#ifndef SAKAMOTO_PRODUCT_HOST_EVIDENCE
+  if (vlib_get_thread_index () != 0U)
+    return 0;
+#endif
+  if (clib_atomic_load_acq_n (&graph->enabled) == 0)
+    {
+      __atomic_store_n (&graph->linux_exe_map_refresh_pending, 0U, __ATOMIC_RELEASE);
+      return 0;
+    }
+  if (__atomic_exchange_n (&graph->linux_exe_map_refresh_pending, 0U, __ATOMIC_ACQ_REL) == 0U)
+    return 0;
+  product_packet_graph_dns_assoc_toggle_invalidate (graph, 1);
+  return 1;
 }

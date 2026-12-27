@@ -1401,7 +1401,7 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
     ++stats->local_captures;
     if (policy_drop) {
       stats->policy_drops++;
-      if (policy_reject)
+      if (policy_reject && !(frame->flags & PRODUCT_COMPLETION_FRAGMENT_MEMBER))
         tun_emit_local_reject_reply(lane, stats, vm, bi);
     }
     else if (frame->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME) stats->runtime_drops++;
@@ -1446,7 +1446,7 @@ int product_vpn_tun_complete_from_graph (vlib_main_t *vm, u32 bi,
   int write_error = 0;
   if (policy_drop) {
     stats->policy_drops++;
-    if (policy_reject && !returned)
+    if (policy_reject && !returned && !(frame->flags & PRODUCT_COMPLETION_FRAGMENT_MEMBER))
       tun_emit_local_reject_reply(lane, stats, vm, bi);
   }
   else if (frame->terminal_intent == PRODUCT_PACKET_INTENT_DROP_RUNTIME) stats->runtime_drops++;

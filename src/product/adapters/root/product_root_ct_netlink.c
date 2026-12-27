@@ -138,6 +138,9 @@ ctnl_send_all (int fd, const void *buf, size_t len)
     {
       ssize_t n = sendto (fd, buf, len, 0, (struct sockaddr *) &dst,
                           sizeof (dst));
+      if (n < 0 && (errno == EISCONN || errno == EAFNOSUPPORT
+                    || errno == EOPNOTSUPP || errno == EINVAL))
+        n = send (fd, buf, len, 0);
       if (n < 0)
         {
           if (errno == EINTR)
@@ -153,15 +156,48 @@ ctnl_send_all (int fd, const void *buf, size_t len)
 static ssize_t
 ctnl_recv_msg (int fd, void *buf, size_t cap)
 {
+  struct sockaddr_storage local_sa;
+  socklen_t local_len = sizeof (local_sa);
+  int is_netlink =
+    (getsockname (fd, (struct sockaddr *) &local_sa, &local_len) == 0
+     && local_len >= (socklen_t) sizeof (sa_family_t)
+     && local_sa.ss_family == AF_NETLINK);
+  unsigned ignored = 0U;
+
   for (;;)
     {
-      ssize_t n = recv (fd, buf, cap, 0);
+      struct sockaddr_nl sender;
+      memset (&sender, 0, sizeof (sender));
+      struct iovec iov = { .iov_base = buf, .iov_len = cap };
+      struct msghdr msg;
+      memset (&msg, 0, sizeof (msg));
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1U;
+      if (is_netlink)
+        {
+          msg.msg_name = &sender;
+          msg.msg_namelen = sizeof (sender);
+        }
+      ssize_t n = recvmsg (fd, &msg, 0);
       if (n < 0)
         {
           if (errno == EINTR)
             continue;
           return -errno;
         }
+      if (n == 0)
+        return -EPROTO;
+      if (is_netlink
+          && (msg.msg_namelen != sizeof (sender)
+              || sender.nl_family != AF_NETLINK
+              || sender.nl_pid != 0U))
+        {
+          if (++ignored >= 64U)
+            return -EPROTO;
+          continue;
+        }
+      if ((msg.msg_flags & MSG_TRUNC) != 0)
+        return -EPROTO;
       return n;
     }
 }
@@ -262,34 +298,43 @@ ctnl_clear_single_entry (int upd_fd, uint32_t *seq_io, uint8_t family,
       ssize_t n = ctnl_recv_msg (upd_fd, ack_buf, sizeof (ack_buf));
       if (n < 0)
         return (int) n;
-      size_t rem = (size_t) n;
-      for (const struct nlmsghdr *h = (const struct nlmsghdr *) ack_buf;
-           NLMSG_OK (h, rem); h = NLMSG_NEXT (h, rem))
+      if (n < (ssize_t) sizeof (struct nlmsghdr))
+        return -EPROTO;
+      ssize_t rem = n;
+      const uint8_t *cur = ack_buf;
+      while (rem >= (ssize_t) sizeof (struct nlmsghdr))
         {
-          if (h->nlmsg_seq != seq)
-            continue;
-          if (h->nlmsg_type == NLMSG_ERROR)
+          const struct nlmsghdr *h = (const struct nlmsghdr *) cur;
+          unsigned int urem = (unsigned int) rem;
+          if (!NLMSG_OK (h, urem))
+            return -EPROTO;
+          size_t step = NLMSG_ALIGN (h->nlmsg_len);
+          if (step == 0U || (ssize_t) step > rem)
+            return -EPROTO;
+          if (h->nlmsg_seq == seq && h->nlmsg_type == NLMSG_ERROR)
             {
               if (h->nlmsg_len < NLMSG_LENGTH (sizeof (struct nlmsgerr)))
                 return -EPROTO;
               const struct nlmsgerr *err =
                 (const struct nlmsgerr *) NLMSG_DATA (h);
-              if (err->error == 0)
+              if (err->error == 0 || err->error == -ENOENT)
                 {
+                  cur += step;
+                  rem -= (ssize_t) step;
+                  if (rem != 0)
+                    return -EPROTO;
+                  /* Entry naturally expired between dump and update -> already gone. */
                   if (cleared_out)
-                    *cleared_out = 1;
-                  return 0;
-                }
-              /* Entry naturally expired between dump and update -> already gone. */
-              if (err->error == -ENOENT)
-                {
-                  if (cleared_out)
-                    *cleared_out = 0;
+                    *cleared_out = (err->error == 0) ? 1 : 0;
                   return 0;
                 }
               return err->error < 0 ? err->error : -err->error;
             }
+          cur += step;
+          rem -= (ssize_t) step;
         }
+      if (rem != 0)
+        return -EPROTO;
     }
 }
 
@@ -328,95 +373,122 @@ ctnl_clear_family (int dump_fd, int upd_fd, uint32_t *dump_seq_io,
           ssize_t n = ctnl_recv_msg (dump_fd, dump_buf, dump_buf_cap);
           if (n < 0)
             return (int) n;
-          size_t rem = (size_t) n;
-          for (const struct nlmsghdr *h = (const struct nlmsghdr *) dump_buf;
-               NLMSG_OK (h, rem); h = NLMSG_NEXT (h, rem))
+          if (n < (ssize_t) sizeof (struct nlmsghdr))
+            return -EPROTO;
+          ssize_t rem = n;
+          const uint8_t *cur = dump_buf;
+          while (rem >= (ssize_t) sizeof (struct nlmsghdr))
             {
-              if (h->nlmsg_seq != seq)
-                continue;
-              if ((h->nlmsg_flags & NLM_F_DUMP_INTR) != 0U)
-                interrupted = 1;
-              if (h->nlmsg_type == NLMSG_DONE)
+              const struct nlmsghdr *h = (const struct nlmsghdr *) cur;
+              unsigned int urem = (unsigned int) rem;
+              if (!NLMSG_OK (h, urem))
+                return -EPROTO;
+              size_t msg_step = NLMSG_ALIGN (h->nlmsg_len);
+              if (h->nlmsg_seq == seq)
                 {
-                  done = 1;
-                  break;
-                }
-              if (h->nlmsg_type == NLMSG_ERROR)
-                {
-                  if (h->nlmsg_len < NLMSG_LENGTH (sizeof (struct nlmsgerr)))
-                    return -EPROTO;
-                  const struct nlmsgerr *err =
-                    (const struct nlmsgerr *) NLMSG_DATA (h);
-                  if (err->error == 0)
+                  if ((h->nlmsg_flags & NLM_F_DUMP_INTR) != 0U)
+                    interrupted = 1;
+                  if (h->nlmsg_type == NLMSG_DONE)
                     {
+                      if (h->nlmsg_len < NLMSG_LENGTH (sizeof (int)))
+                        return -EPROTO;
+                      if (msg_step == 0U || (ssize_t) msg_step > rem)
+                        return -EPROTO;
+                      int done_err = 0;
+                      memcpy (&done_err, NLMSG_DATA (h), sizeof (done_err));
+                      if (done_err < 0)
+                        return done_err;
+                      cur += msg_step;
+                      rem -= (ssize_t) msg_step;
                       done = 1;
                       break;
                     }
-                  return err->error < 0 ? err->error : -err->error;
-                }
-              uint16_t expected_type =
-                (uint16_t) ((PRODUCT_NFNL_SUBSYS_CTNETLINK << 8)
-                            | PRODUCT_IPCTNL_MSG_CT_NEW);
-              if (h->nlmsg_type != expected_type)
-                continue;
-              if (h->nlmsg_len < NLMSG_LENGTH (sizeof (product_nfgenmsg_t)))
-                continue;
-
-              const uint8_t *payload = (const uint8_t *) NLMSG_DATA (h);
-              size_t payload_len = h->nlmsg_len - NLMSG_HDRLEN;
-              size_t attr_off = NLMSG_ALIGN (sizeof (product_nfgenmsg_t));
-              if (attr_off > payload_len)
-                continue;
-
-              const product_nlattr_t *tuple_orig = NULL;
-              const product_nlattr_t *zone_attr = NULL;
-              int has_mark = 0;
-              uint32_t mark_host = 0U;
-
-              while (attr_off + sizeof (product_nlattr_t) <= payload_len)
-                {
-                  const product_nlattr_t *a =
-                    (const product_nlattr_t *) (payload + attr_off);
-                  if (a->nla_len < sizeof (product_nlattr_t)
-                      || attr_off + a->nla_len > payload_len)
-                    break;
-                  uint16_t atype = (uint16_t) (a->nla_type & NLA_TYPE_MASK);
-                  if (atype == PRODUCT_CTA_TUPLE_ORIG)
+                  if (h->nlmsg_type == NLMSG_ERROR)
                     {
-                      tuple_orig = a;
+                      if (h->nlmsg_len < NLMSG_LENGTH (sizeof (struct nlmsgerr)))
+                        return -EPROTO;
+                      if (msg_step == 0U || (ssize_t) msg_step > rem)
+                        return -EPROTO;
+                      const struct nlmsgerr *err =
+                        (const struct nlmsgerr *) NLMSG_DATA (h);
+                      if (err->error == 0)
+                        {
+                          cur += msg_step;
+                          rem -= (ssize_t) msg_step;
+                          done = 1;
+                          break;
+                        }
+                      return err->error < 0 ? err->error : -err->error;
                     }
-                  else if (atype == PRODUCT_CTA_ZONE)
+                  uint16_t expected_type =
+                    (uint16_t) ((PRODUCT_NFNL_SUBSYS_CTNETLINK << 8)
+                                | PRODUCT_IPCTNL_MSG_CT_NEW);
+                  if (h->nlmsg_type == expected_type
+                      && h->nlmsg_len >= NLMSG_LENGTH (sizeof (product_nfgenmsg_t)))
                     {
-                      zone_attr = a;
-                    }
-                  else if (atype == PRODUCT_CTA_MARK
-                           && a->nla_len
-                                >= sizeof (product_nlattr_t) + sizeof (uint32_t))
-                    {
-                      uint32_t mark_be = 0U;
-                      memcpy (&mark_be, (const uint8_t *) a + sizeof (*a),
-                              sizeof (mark_be));
-                      mark_host = ntohl (mark_be);
-                      has_mark = 1;
-                    }
-                  size_t step = NLA_ALIGN (a->nla_len);
-                  if (step == 0U || step > payload_len - attr_off)
-                    break;
-                  attr_off += step;
-                }
+                      const uint8_t *payload = (const uint8_t *) NLMSG_DATA (h);
+                      size_t payload_len = h->nlmsg_len - NLMSG_HDRLEN;
+                      size_t attr_off = NLMSG_ALIGN (sizeof (product_nfgenmsg_t));
+                      if (attr_off <= payload_len)
+                        {
+                          const product_nlattr_t *tuple_orig = NULL;
+                          const product_nlattr_t *zone_attr = NULL;
+                          int has_mark = 0;
+                          uint32_t mark_host = 0U;
 
-              if (has_mark && (mark_host & slot_mask) != 0U && tuple_orig)
-                {
-                  int cleared = 0;
-                  int urc = ctnl_clear_single_entry (
-                    upd_fd, upd_seq_io, family, tuple_orig, zone_attr,
-                    slot_mask, &cleared);
-                  if (urc < 0)
-                    return urc;
-                  if (cleared && flushed_io)
-                    (*flushed_io)++;
+                          while (attr_off + sizeof (product_nlattr_t) <= payload_len)
+                            {
+                              const product_nlattr_t *a =
+                                (const product_nlattr_t *) (payload + attr_off);
+                              if (a->nla_len < sizeof (product_nlattr_t)
+                                  || attr_off + a->nla_len > payload_len)
+                                break;
+                              uint16_t atype = (uint16_t) (a->nla_type & NLA_TYPE_MASK);
+                              if (atype == PRODUCT_CTA_TUPLE_ORIG)
+                                {
+                                  tuple_orig = a;
+                                }
+                              else if (atype == PRODUCT_CTA_ZONE)
+                                {
+                                  zone_attr = a;
+                                }
+                              else if (atype == PRODUCT_CTA_MARK
+                                       && a->nla_len
+                                            >= sizeof (product_nlattr_t) + sizeof (uint32_t))
+                                {
+                                  uint32_t mark_be = 0U;
+                                  memcpy (&mark_be, (const uint8_t *) a + sizeof (*a),
+                                          sizeof (mark_be));
+                                  mark_host = ntohl (mark_be);
+                                  has_mark = 1;
+                                }
+                              size_t step = NLA_ALIGN (a->nla_len);
+                              if (step == 0U || step > payload_len - attr_off)
+                                break;
+                              attr_off += step;
+                            }
+
+                          if (has_mark && (mark_host & slot_mask) != 0U && tuple_orig)
+                            {
+                              int cleared = 0;
+                              int urc = ctnl_clear_single_entry (
+                                upd_fd, upd_seq_io, family, tuple_orig, zone_attr,
+                                slot_mask, &cleared);
+                              if (urc < 0)
+                                return urc;
+                              if (cleared && flushed_io)
+                                (*flushed_io)++;
+                            }
+                        }
+                    }
                 }
+              if (msg_step == 0U || (ssize_t) msg_step > rem)
+                return -EPROTO;
+              cur += msg_step;
+              rem -= (ssize_t) msg_step;
             }
+          if (rem != 0)
+            return -EPROTO;
         }
 
       if (!interrupted)
@@ -424,6 +496,33 @@ ctnl_clear_family (int dump_fd, int upd_fd, uint32_t *dump_seq_io,
     }
 
   return -EAGAIN;
+}
+
+int
+product_root_ct_netlink_clear_family_on_fds (int dump_fd, int upd_fd,
+                                             uint8_t family,
+                                             uint32_t slot_mask,
+                                             uint32_t *flushed_entries_out)
+{
+  if (flushed_entries_out)
+    *flushed_entries_out = 0U;
+  if (slot_mask == 0U)
+    return 0;
+  if (dump_fd < 0 || upd_fd < 0)
+    return -EBADF;
+  uint8_t *dump_buf = (uint8_t *) malloc (PRODUCT_CTNL_DUMP_BUF_BYTES);
+  if (!dump_buf)
+    return -ENOMEM;
+  uint32_t dump_seq = 1U;
+  uint32_t upd_seq = 1U;
+  uint32_t flushed = 0U;
+  int rc = ctnl_clear_family (dump_fd, upd_fd, &dump_seq, &upd_seq, family,
+                              slot_mask, dump_buf, PRODUCT_CTNL_DUMP_BUF_BYTES,
+                              &flushed);
+  free (dump_buf);
+  if (flushed_entries_out)
+    *flushed_entries_out = flushed;
+  return rc;
 }
 
 int
@@ -483,6 +582,21 @@ product_root_ct_netlink_clear_slot_mask (uint32_t slot_mask,
 #else
 
 #include <errno.h>
+
+int
+product_root_ct_netlink_clear_family_on_fds (int dump_fd, int upd_fd,
+                                             uint8_t family,
+                                             uint32_t slot_mask,
+                                             uint32_t *flushed_entries_out)
+{
+  (void) dump_fd;
+  (void) upd_fd;
+  (void) family;
+  (void) slot_mask;
+  if (flushed_entries_out)
+    *flushed_entries_out = 0U;
+  return -EOPNOTSUPP;
+}
 
 int
 product_root_ct_netlink_clear_slot_mask (uint32_t slot_mask,

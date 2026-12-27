@@ -27,13 +27,22 @@
  *
  * Eligible packets:
  *   - Complete IPv4/IPv6 header, non-multicast/broadcast/unspecified src & dst
- *   - First/unfragmented packet (IPv4 frag_off == 0, IPv6 Fragment offset == 0)
+ *   - Unfragmented packet (IPv4 frag_off == 0 && MF == 0, IPv6 Fragment offset == 0 && M == 0)
  *   - TCP (unfragmented, complete header, RST flag NOT set)
- *   - UDP (first fragment / unfragmented, complete 8-byte header)
+ *   - UDP (unfragmented, complete 8-byte header; fragmented UDP including first fragment MF=1 is rejected)
  *   - ICMPv4 Echo Request (type 8) / ICMPv6 Echo Request (type 128)
  */
 int product_reject_should_emit_for_root (const uint8_t *orig_ip,
                                          size_t orig_len);
+
+/*
+ * Extended Root NFQUEUE REJECT eligibility check supporting bounded GSO prefix
+ * views (where IP total_len may be 0 or larger than the captured readable
+ * prefix, provided the complete L3 + L4 header is present within readable_len).
+ */
+int product_reject_should_emit_for_root_ex (const uint8_t *orig_ip,
+                                            size_t readable_len,
+                                            int allow_gso_prefix);
 
 /*
  * Synthesizes a reverse local REJECT IP packet into `out_buf` (capacity
@@ -43,7 +52,7 @@ int product_reject_should_emit_for_root (const uint8_t *orig_ip,
  *   - TCP (unfragmented, non-RST):
  *       IPv4 -> 40B IPv4 + TCP RST (if orig ACK) or RST|ACK (if no orig ACK)
  *       IPv6 -> 60B IPv6 + TCP RST (if orig ACK) or RST|ACK (if no orig ACK)
- *   - UDP (first fragment / unfragmented):
+ *   - UDP (unfragmented; fragmented UDP including first fragment MF=1 is rejected):
  *       IPv4 -> IPv4 + ICMPv4 Dest Unreachable / Port Unreachable (type 3, code 3)
  *               quoting original IPv4 header + first 8 bytes of UDP header
  *       IPv6 -> IPv6 + ICMPv6 Dest Unreachable / Admin Prohibited (type 1, code 1)

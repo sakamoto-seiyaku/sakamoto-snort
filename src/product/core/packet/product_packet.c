@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
 
 #include "product_packet.h"
+#include "product_fragment.h"
 
 #include <limits.h>
 #include <string.h>
@@ -402,6 +403,13 @@ parse_ipv4 (const uint8_t *packet, size_t readable_length, size_t wire_length,
                           header_length, facts);
 }
 
+static int
+ipv6_is_v4_mapped (const uint8_t address[16])
+{
+  static const uint8_t prefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+  return memcmp (address, prefix, sizeof (prefix)) == 0;
+}
+
 static product_packet_result_t
 parse_ipv6 (const uint8_t *packet, size_t readable_length, size_t wire_length,
             int gso, product_packet_facts_t *facts)
@@ -410,6 +418,10 @@ parse_ipv6 (const uint8_t *packet, size_t readable_length, size_t wire_length,
 
   if (readable_length < 40)
     return PRODUCT_PACKET_TRUNCATED_ENVELOPE;
+  /* RFC 4291 IPv4-mapped IPv6 addresses (::ffff:0:0/96) must never appear on
+   * the wire; rejecting them prevents bypassing IPv4 policy rules via IPv6. */
+  if (ipv6_is_v4_mapped (packet + 8) || ipv6_is_v4_mapped (packet + 24))
+    return PRODUCT_PACKET_INVALID_L3;
   packet_length = 40U + read_be16 (packet + 4);
   if (gso && packet_length == 40)
     packet_length = wire_length;
@@ -437,12 +449,12 @@ parse_ipv6 (const uint8_t *packet, size_t readable_length, size_t wire_length,
       facts->l3_header_length = (uint16_t) offset;
       facts->transport_offset = (uint16_t) offset;
       facts->transport_length = (uint16_t) (packet_length - offset);
-      if (headers == 8 || bounded_readable - offset < 2)
+      if (headers == PRODUCT_IPV6_MAX_EXT_HEADERS || bounded_readable - offset < 2)
         return PRODUCT_PACKET_OK;
       size_t bytes = facts->protocol == 51
         ? ((size_t) packet[offset + 1] + 2) * 4
         : ((size_t) packet[offset + 1] + 1) * 8;
-      if (bytes > bounded_readable - offset || bytes > 256 - walked)
+      if (bytes > bounded_readable - offset || bytes > PRODUCT_IPV6_MAX_EXT_BYTES - walked)
         return PRODUCT_PACKET_OK;
       facts->protocol = packet[offset];
       offset += bytes;

@@ -108,6 +108,7 @@ files = [
   { path = "tests/host/product_http_target_test.c", kind = "executable", entrypoint = "sakamoto-product-http-target-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_l4_match_evidence_test.py", kind = "executable", entrypoint = "sakamoto-product-l4-match-evidence-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_linux_network_test.c", kind = "executable", entrypoint = "sakamoto-product-linux-network-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
+  { path = "tests/host/product_root_ct_netlink_test.c", kind = "executable", entrypoint = "sakamoto-product-root-ct-netlink-test", owner = "F", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_nfqueue_verdict_batch_test.py", kind = "executable", entrypoint = "sakamoto-product-nfqueue-verdict-batch-test", owner = "G", required_inputs = ["root-build"], gate = "root" },
   { path = "tests/host/product_observation_handshake_test.c", kind = "evidence", entrypoint = "tests/evidence/t22_native.py", owner = "F", required_inputs = ["T22"], gate = "qualification" },
   { path = "tests/host/product_observation_producer.c", kind = "evidence", entrypoint = "tests/evidence/t22_native.py", owner = "F", required_inputs = ["T22"], gate = "qualification" },
@@ -401,6 +402,7 @@ sakamoto-product-ct-policy-test = "tests/host/product_ct_policy_test.c"
 sakamoto-vpn-packet-profile-test = "tests/host/vpn_packet_profile_test.py"
 sakamoto-vpp-virtual-buffer-test = "tests/host/vpp_virtual_buffer_test.py"
 sakamoto-product-linux-network-test = "tests/host/product_linux_network_test.c"
+sakamoto-product-root-ct-netlink-test = "tests/host/product_root_ct_netlink_test.c"
 sakamoto-product-flow-icmp-test = "tests/host/product_flow_icmp_test.c"
 sakamoto-product-flow-timeout-test = "tests/host/product_flow_timeout_test.c"
 sakamoto-product-flow-fast-aging-prod-test = "tests/host/product_flow_fast_aging_test.c"

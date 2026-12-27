@@ -454,6 +454,30 @@ append_subject_unique (product_resolved_subjects_t *out, uint32_t kind, uint64_t
   out->subject_count++;
 }
 
+static int
+ip_is_private_lan (uint8_t ip_family, const uint8_t *addr)
+{
+  if (!addr)
+    return 0;
+  if (ip_family == 4U)
+    {
+      uint8_t a = addr[0], b = addr[1];
+      if (a == 10U) return 1;                             /* 10.0.0.0/8 */
+      if (a == 172U && b >= 16U && b <= 31U) return 1;    /* 172.16.0.0/12 */
+      if (a == 192U && b == 168U) return 1;               /* 192.168.0.0/16 */
+      if (a == 100U && (b & 0xC0U) == 0x40U) return 1;    /* 100.64.0.0/10 */
+      if (a == 169U && b == 254U) return 1;               /* 169.254.0.0/16 */
+      return 0;
+    }
+  if (ip_family == 6U)
+    {
+      if ((addr[0] & 0xFEU) == 0xFCU) return 1;           /* fc00::/7 ULA */
+      if (addr[0] == 0xFEU && (addr[1] & 0xC0U) == 0x80U) return 1; /* fe80::/10 */
+      return 0;
+    }
+  return 0;
+}
+
 void
 product_subject_resolve_packet (
   const product_subject_map_t *map,
@@ -478,10 +502,25 @@ product_subject_resolve_packet (
 
   if (device_direction == PRODUCT_L4_POLICY_DIRECTION_FORWARD)
     {
-      const uint8_t *client_ip =
-        (flow_direction_known && flow_direction == PRODUCT_FLOW_DIRECTION_REPLY)
-          ? dst_addr
-          : src_addr;
+      const uint8_t *client_ip = NULL;
+      if (flow_direction_known && flow_direction == PRODUCT_FLOW_DIRECTION_REPLY)
+        {
+          client_ip = dst_addr;
+          /* Symmetric handling if a WAN->LAN unsolicited ORIG flow's REPLY
+           * has a LAN source and WAN destination: attribute to the LAN host. */
+          if (!ip_is_private_lan (ip_family, dst_addr)
+              && ip_is_private_lan (ip_family, src_addr))
+            client_ip = src_addr;
+        }
+      else
+        {
+          client_ip = src_addr;
+          /* WAN->LAN unsolicited ORIG packet: attribute to the internal LAN
+           * destination device rather than the external WAN source IP. */
+          if (!ip_is_private_lan (ip_family, src_addr)
+              && ip_is_private_lan (ip_family, dst_addr))
+            client_ip = dst_addr;
+        }
       uint64_t dev_id = client_ip
         ? sakamoto_subject_id_device_ip (ip_family, client_ip)
         : SAKAMOTO_SUBJECT_ID_UNRESOLVED;

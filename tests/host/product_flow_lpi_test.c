@@ -1502,9 +1502,65 @@ static void realtime_cost (void)
   }
 }
 
+static void svi_pending_does_not_mask_match (void)
+{
+  /* C-P1-04: verify_slots must scan full candidate set so an earlier SVI_PENDING
+   * never masks a deterministic SVI_MATCH (IMAP 2017, NTP 2007), while FTP 230
+   * Login reply must NOT false-match IMAP. */
+  product_worker_layout_t layout = { 1, 1 };
+  product_owner_assignment_t a;
+  product_flow_entry_observation_t o;
+
+  /* 1. IMAP CAPABILITY on TCP/143 -> deterministic MATCH (protocol 2017). */
+  {
+    product_flow_runtime_t *pool = NULL;
+    assert (product_flow_runtime_create (&pool, 0, 1, 7, 1) == 0);
+    const uint8_t imap_cap[] = "a001 CAPABILITY\r\n";
+    product_packet_facts_t f = {
+      .l3_status = PRODUCT_PACKET_L3_COMPLETE, .l4_status = PRODUCT_PACKET_L4_COMPLETE,
+      .ip_family = 4, .protocol = 6, .source_port = 54321, .destination_port = 143,
+      .packet_length = (uint16_t) (40 + sizeof (imap_cap) - 1),
+      .transport_length = (uint16_t) (20 + sizeof (imap_cap) - 1), .l4_header_length = 20,
+      .tcp_flags = 0x18,
+    };
+    f.source_address[0] = 10; f.destination_address[0] = 11;
+    assert (product_owner_assign (&layout, &f, &a) == 0);
+    product_flow_entry_packet_t p = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 1 };
+    assert (product_flow_entry_observe (pool, &a, &p, 0, &o) == 0);
+    assert (product_flow_entry_identify (pool, o.slot, 7, o.entry->incarnation, &f,
+                                         imap_cap, (uint16_t) (sizeof (imap_cap) - 1)) == 0);
+    assert ((product_flow_lpi (o.entry)->protocols & product_protocol_bit (2017)) != 0U);
+    product_flow_runtime_destroy (pool);
+  }
+
+  /* 2. NTP v4 client request (48B) on UDP/123 -> deterministic MATCH (protocol 2007). */
+  {
+    product_flow_runtime_t *pool = NULL;
+    assert (product_flow_runtime_create (&pool, 0, 1, 7, 1) == 0);
+    uint8_t ntp[48] = {0};
+    ntp[0] = 0x23;
+    ntp[40] = 0xe9; ntp[41] = 0x10;
+    product_packet_facts_t f = {
+      .l3_status = PRODUCT_PACKET_L3_COMPLETE, .l4_status = PRODUCT_PACKET_L4_COMPLETE,
+      .ip_family = 4, .protocol = 17, .source_port = 51234, .destination_port = 123,
+      .packet_length = 20 + 8 + sizeof (ntp), .transport_length = 8 + sizeof (ntp),
+      .l4_header_length = 8,
+    };
+    f.source_address[0] = 10; f.destination_address[0] = 12;
+    assert (product_owner_assign (&layout, &f, &a) == 0);
+    product_flow_entry_packet_t p = { .facts = &f, .policy = { 7, 1, 1 }, .uid = 17, .timestamp = 1 };
+    assert (product_flow_entry_observe (pool, &a, &p, 0, &o) == 0);
+    assert (product_flow_entry_identify (pool, o.slot, 7, o.entry->incarnation, &f,
+                                         ntp, sizeof (ntp)) == 0);
+    assert ((product_flow_lpi (o.entry)->protocols & product_protocol_bit (2007)) != 0U);
+    product_flow_runtime_destroy (pool);
+  }
+}
+
 int main (void)
 {
   assert (product_lpi_init () == 0);
+  svi_pending_does_not_mask_match ();
   if(getenv("R4_COST")) {realtime_cost();return 0;}
   if(getenv("R3_COST")) {tunnel_cost();return 0;}
   if(getenv("R2_COST")) {mail_cost();return 0;}

@@ -26,6 +26,7 @@ uint64_t product_root_nfqueue_adapter_verdict_failed_definite (void);
 uint64_t product_root_nfqueue_adapter_verdict_outcome_unknown (void);
 uint64_t product_root_nfqueue_adapter_ingress_identity_missing (void);
 uint64_t product_root_nfqueue_adapter_graph_submit_fail_opens (void);
+uint64_t product_root_nfqueue_adapter_queue_overflows (void);
 uint64_t product_root_nfqueue_adapter_non_owner_bypasses (void);
 uint64_t product_root_nfqueue_adapter_duplicate_completion_drops (void);
 uint64_t product_root_nfqueue_adapter_stale_completion_drops (void);

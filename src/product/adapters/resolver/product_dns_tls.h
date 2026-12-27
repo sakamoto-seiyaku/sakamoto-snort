@@ -8,16 +8,16 @@
 
 /* Private transport implementation. No TLS object crosses the DNS Core's
  * message/context/event boundary or survives its owning Adapter. */
-#define PRODUCT_DNS_TLS_TRUST_BYTES (1024U*1024U)
-#define PRODUCT_DNS_TLS_OWNER_BYTES (1024U*1024U)
+#define PRODUCT_DNS_TLS_TRUST_BYTES (2U*1024U*1024U)
+/* Owner budget covers trust store plus >=5 concurrent TLS connections. */
+#define PRODUCT_DNS_TLS_OWNER_BYTES (3670016U)
 #define PRODUCT_DNS_TLS_CONNECTION_BYTES (256U*1024U)
 #define PRODUCT_DNS_TLS_CERTIFICATE_BYTES 16384U
 /* Android Conscrypt APEX cacerts (~150 .0 files with OpenSSL text dumps)
- * already exceed 770 KiB on Android 15/16; keep 2 MiB input cap while
- * parsed heap remains bounded by PRODUCT_DNS_TLS_TRUST_BYTES (1 MiB) and
- * PRODUCT_DNS_TLS_TRUST_CERTIFICATES (256). */
+ * and desktop Linux CA bundles exceed 770 KiB and may carry >256 anchors
+ * (including unsupported curves that are skipped individually). */
 #define PRODUCT_DNS_TLS_TRUST_INPUT_BYTES (2048U*1024U)
-#define PRODUCT_DNS_TLS_TRUST_CERTIFICATES 256U
+#define PRODUCT_DNS_TLS_TRUST_CERTIFICATES 1536U
 typedef struct product_dns_tls_owner product_dns_tls_owner_t;
 typedef struct product_dns_tls product_dns_tls_t;
 typedef struct {

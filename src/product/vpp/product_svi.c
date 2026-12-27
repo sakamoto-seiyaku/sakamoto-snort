@@ -262,6 +262,7 @@ verify_slots (sk_verify_job_t base, mask_t candidates)
   sk_verify_job_t jobs[4];
   sk_verify_result_t results[4];
   unsigned n = 0;
+  sk_verify_result_t pending = {0};
   for (unsigned i = 0; i < (SLOTS + 63) / 64; ++i) {
     uint64_t bits = candidates.lane[i];
     while (bits) {
@@ -272,17 +273,26 @@ verify_slots (sk_verify_job_t base, mask_t candidates)
       jobs[n++].candidate_id |= rule->id;
       if (n == 4) {
         svi_verify_batch (jobs, results, n);
-        for (unsigned j = 0; j < n; ++j)
-          if (results[j].status) return results[j];
+        for (unsigned j = 0; j < n; ++j) {
+          if (results[j].status == 1) return results[j];
+          if (results[j].status == 2 && !pending.status) pending = results[j];
+        }
         n = 0;
       }
     }
   }
-  if (n == 1) return svi_verify_one (jobs);
+  if (n == 1) {
+    sk_verify_result_t r = svi_verify_one (jobs);
+    if (r.status == 1) return r;
+    if (r.status == 2 && !pending.status) pending = r;
+    return pending;
+  }
   if (n) svi_verify_batch (jobs, results, n);
-  for (unsigned i = 0; i < n; ++i)
-    if (results[i].status) return results[i];
-  return (sk_verify_result_t){0};
+  for (unsigned i = 0; i < n; ++i) {
+    if (results[i].status == 1) return results[i];
+    if (results[i].status == 2 && !pending.status) pending = results[i];
+  }
+  return pending;
 }
 
 sk_verify_result_t

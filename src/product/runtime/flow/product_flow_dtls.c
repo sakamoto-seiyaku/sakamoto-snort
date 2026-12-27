@@ -112,6 +112,8 @@ void product_flow_dtls_observe(product_flow_entry_t *entry,const uint8_t *payloa
 {
   product_sni_state_t *s=&product_flow_recog_acquire(entry)->sni;
   if(s->attempts && entry->last_seen-s->started_us>=PRODUCT_SNI_TIMEOUT_US) {
+    if(length && product_sni_udp_is_handshake_magic(payload,length))
+      s->handshake_seen=1;
     product_flow_sni_stop(entry,PRODUCT_SNI_TIMEOUT);return;
   }
   if(!length) return;
@@ -119,11 +121,11 @@ void product_flow_dtls_observe(product_flow_entry_t *entry,const uint8_t *payloa
   product_quic_crypto_t *q=&entry->cold->quic_crypto;
   /* Server flights (HelloVerifyRequest, ServerHello) carry no client SNI. */
   if(q->direction && q->direction!=entry->last_flow_direction) return;
+  if(!q->direction) q->direction=entry->last_flow_direction;
   if(!s->attempts) {
     s->started_us=entry->last_seen;
     s->deadline_us=entry->last_seen>UINT64_MAX-PRODUCT_SNI_TIMEOUT_US
       ? UINT64_MAX : entry->last_seen+PRODUCT_SNI_TIMEOUT_US;
-    q->direction=entry->last_flow_direction;
   }
   ++s->attempts;
   if(length>DTLS_WORK_LIMIT-s->work) {product_flow_sni_stop(entry,PRODUCT_SNI_BYTE_BUDGET);return;}

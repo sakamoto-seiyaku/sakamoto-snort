@@ -157,7 +157,12 @@ production = ''.join(function(name) for name in (
     'product_root_input_batch_flush', 'product_root_nfqueue_capture_complete',
     'product_root_nfqueue_read_dispatch',
     'product_root_nfqueue_read_ready', 'product_root_nfqueue_read_rcvbuf',
-    'product_root_nfqueue_apply_io_tuning'))
+    'product_root_nfqueue_apply_io_tuning',
+    'product_root_nfqueue_adapter_verdict_failed_definite',
+    'product_root_nfqueue_adapter_verdict_outcome_unknown',
+    'product_root_nfqueue_adapter_ingress_identity_missing',
+    'product_root_nfqueue_adapter_graph_submit_fail_opens',
+    'product_root_nfqueue_adapter_queue_overflows'))
 suffix = r'''
 static clib_file_t file;
 static product_root_nfqueue_lane_t *lane;
@@ -211,7 +216,24 @@ int main(void){
  reset();fail_get=2;assert(!product_root_nfqueue_apply_io_tuning(lane,32,65536));assert(sets==1 && !lane->rcvbuf_effective && lane->rcvbuf_requested==65536 && lane->read_budget==64);
  reset();malformed_get=1;assert(!product_root_nfqueue_apply_io_tuning(lane,32,0));assert(errno==EIO && lane->read_budget==64);
  reset();lane->draining=1;assert(!product_root_nfqueue_apply_io_tuning(lane,32,65536));assert(!gets && !sets);
- puts("Root IO: bounded 64/32/1 callbacks, partial flush, transient/paused/fault paths, pool conservation, capped socket tuning and failed-state visibility PASS");
+ /* R4-P2: cross-lane atomic aggregation in product_root_nfqueue_adapter_queue_overflows()
+  * and relaxed-atomic getters for root NFQUEUE failure counters. */
+ reset();
+ product_root_nfqueue_main.lane_count = 2;
+ product_root_nfqueue_main.graph_submit_fail_opens = 3;
+ product_root_nfqueue_main.verdict_failed_definite = 17;
+ product_root_nfqueue_main.verdict_outcome_unknown = 19;
+ product_root_nfqueue_main.ingress_identity_missing = 23;
+ product_root_nfqueue_main.lanes[0].receive_overruns = 5;
+ product_root_nfqueue_main.lanes[0].reserve_losses = 7;
+ product_root_nfqueue_main.lanes[1].receive_overruns = 11;
+ product_root_nfqueue_main.lanes[1].reserve_losses = 13;
+ assert(product_root_nfqueue_adapter_queue_overflows() == (3ULL + 5ULL + 7ULL + 11ULL + 13ULL));
+ assert(product_root_nfqueue_adapter_graph_submit_fail_opens() == 3ULL);
+ assert(product_root_nfqueue_adapter_verdict_failed_definite() == 17ULL);
+ assert(product_root_nfqueue_adapter_verdict_outcome_unknown() == 19ULL);
+ assert(product_root_nfqueue_adapter_ingress_identity_missing() == 23ULL);
+ puts("Root IO: bounded 64/32/1 callbacks, partial flush, transient/paused/fault paths, pool conservation, capped socket tuning, failed-state visibility and cross-lane atomic overflow aggregation PASS");
 }
 '''
 

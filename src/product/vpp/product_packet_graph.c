@@ -995,6 +995,14 @@ VLIB_NODE_FN (product_packet_policy_node)
                 uid_hint))
             product_packet_graph_set_platform_facts(buffer, &lease.platform,
                                                     mp->generation);
+          else if (lease.platform.provenance == PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN &&
+                   lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE &&
+                   product_vpn_uid_resolver_hydrate_return_uid (vm,
+                     graph->flow_pools[vlib_get_worker_index (vm->thread_index)],
+                     &lease.assignment, &lease.platform, mp->generation,
+                     uid_hint))
+            product_packet_graph_set_platform_facts (buffer, &lease.platform,
+                                                     mp->generation);
           if (lease.terminal_intent == PRODUCT_PACKET_INTENT_NONE)
             {
               lease.policy_owner_ready = 1;

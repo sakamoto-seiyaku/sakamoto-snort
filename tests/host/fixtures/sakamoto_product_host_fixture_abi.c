@@ -106,6 +106,23 @@ sakamoto_product_session_ct_fastpath_config (
 }
 
 uint32_t
+sakamoto_product_session_fail_closed_config (
+  sakamoto_product_session_t *session, uint64_t expected_generation,
+  uint8_t enable, uint8_t *out_active_enabled)
+{
+  if (out_active_enabled) *out_active_enabled = enable ? 1U : 0U;
+  if (!session)
+    return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  if (pthread_mutex_lock (&session->mutex) != 0)
+    return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  uint32_t code = session->connected
+    && (expected_generation == 0 || expected_generation == session->generation)
+    ? SAKAMOTO_PRODUCT_API_UNAVAILABLE : SAKAMOTO_PRODUCT_STALE_HANDLE;
+  (void) pthread_mutex_unlock (&session->mutex);
+  return code;
+}
+
+uint32_t
 sakamoto_product_session_publish_subject_map (
   sakamoto_product_session_t *session, uint64_t expected_generation,
   uint64_t revision, uint8_t platform,

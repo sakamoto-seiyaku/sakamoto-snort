@@ -125,18 +125,13 @@ product_packet_graph_flow_observe (
   u32 pkt_uid = (lease->platform.availability & PRODUCT_PLATFORM_UID_KNOWN)
     ? lease->platform.uid : PRODUCT_FLOW_ENTRY_UID_UNKNOWN;
   u8 subj_flags = 0U;
+  /* Lock flow subject ONLY on verified Linux sock_diag socket-level hits.
+   * Never lock UID subject_map mappings (e.g. Android VPN), so UDP 2s TTL
+   * expiry and port-reuse UID transitions remain effective. */
   if (flow_subjects.primary_kind == SKIMG2_SUBJECT_APP
-      && flow_subjects.primary_id != 0ULL)
-    {
-      uint64_t uid_fallback = pkt_uid != PRODUCT_FLOW_ENTRY_UID_UNKNOWN
-        ? sakamoto_subject_id_uid (
-            product_subject_map_platform (&product_packet_graph_main.subject_map),
-            pkt_uid)
-        : 0ULL;
-      if (sd_st == PRODUCT_LINUX_SOCK_DIAG_RESOLVED
-          || (uid_fallback != 0ULL && flow_subjects.primary_id != uid_fallback))
-        subj_flags |= PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
-    }
+      && flow_subjects.primary_id != 0ULL
+      && sd_st == PRODUCT_LINUX_SOCK_DIAG_RESOLVED)
+    subj_flags |= PRODUCT_FLOW_SUBJECT_FLAG_LOCKED;
   product_flow_entry_packet_t packet = {
     .facts = &lease->facts,
     .policy = { evaluation->generation, evaluation->revision, evaluation->snapshot_hash },
@@ -209,7 +204,18 @@ product_packet_graph_flow_observe (
   if (status == PRODUCT_FLOW_ENTRY_STATUS_OK && entry
       && observation.tracker.facts.state != PRODUCT_CT_INVALID)
     {
-      if (!product_flow_entry_is_identify_done (entry))
+      int need_identify = !product_flow_entry_is_identify_done (entry);
+      int need_late_udp_check = 0;
+      if (!need_identify && lease->facts.protocol == 17)
+        {
+          const product_sni_state_t *late_sni = product_flow_sni (entry);
+          if (late_sni->handshake_seen == 0U
+              && late_sni->stop != PRODUCT_SNI_RUNNING
+              && late_sni->stop != PRODUCT_SNI_COMPLETE
+              && late_sni->stop != PRODUCT_SNI_FLOW_END)
+            need_late_udp_check = 1;
+        }
+      if (need_identify || need_late_udp_check)
         {
           vlib_buffer_t *buffer = vlib_get_buffer (vm, buffer_index);
           u32 offset = lease->facts.transport_offset + lease->facts.l4_header_length;
@@ -224,8 +230,24 @@ product_packet_graph_flow_observe (
             }
           const u8 *payload = product_packet_slice (buffer, &lease->platform, offset, length);
           if (payload)
-            status = product_flow_entry_identify (pool, observation.slot,
-              packet.policy.generation, entry->incarnation, &lease->facts, payload, length);
+            {
+              if (need_identify)
+                {
+                  u8 prev_hs = lease->facts.protocol == 17
+                    ? product_flow_sni (entry)->handshake_seen : 1U;
+                  status = product_flow_entry_identify (pool, observation.slot,
+                    packet.policy.generation, entry->incarnation, &lease->facts, payload, length);
+                  if (lease->facts.protocol == 17 && prev_hs == 0U
+                      && product_sni_is_over_budget_failure (product_flow_sni (entry)))
+                    product_packet_graph_invalidate_flow_plan_slot (worker, observation.slot);
+                }
+              else if (length >= 5U && product_sni_udp_is_handshake_magic (payload, length))
+                {
+                  if (product_flow_entry_latch_late_udp_handshake (
+                        pool, observation.slot, packet.policy.generation, entry->incarnation))
+                    product_packet_graph_invalidate_flow_plan_slot (worker, observation.slot);
+                }
+            }
         }
       /* identify already updates the heap. The enclosing owner policy
        * call schedules once after observation and DNS consume this packet. */
@@ -596,6 +618,7 @@ product_packet_graph_skimg2_evaluate_raw (
     ? (sk_res.evaluated_rules ? sk_res.evaluated_rules : 1U) : 0U;
   match->skimg2_scope_id = 0;
   match->skimg2_deferred_to_post = sk_res.deferred_to_post ? 1 : 0;
+  match->skimg2_domain_unknown_before_winner = sk_res.domain_unknown_before_winner ? 1 : 0;
   match->skimg2_shadow_count = sk_res.shadow_count;
   if (sk_res.shadow_count)
     {
@@ -780,6 +803,7 @@ product_packet_graph_skimg2_dns_response_evaluate (
   int have_shadow = 0;
   int any_deferred = 0;
   int any_shadow_deferred = 0;
+  int any_domain_unknown = 0;
   u32 total_shadows = 0;
   product_skimg2_eval_result_t best_explicit;
   product_skimg2_eval_result_t best_shadow;
@@ -813,6 +837,8 @@ product_packet_graph_skimg2_dns_response_evaluate (
         any_deferred = 1;
       if (sk_res.shadow_deferred)
         any_shadow_deferred = 1;
+      if (sk_res.domain_unknown_before_winner)
+        any_domain_unknown = 1;
       if (sk_res.shadow_count)
         {
           total_shadows = product_policy_sat_add_u32 (total_shadows, sk_res.shadow_count);
@@ -835,6 +861,9 @@ product_packet_graph_skimg2_dns_response_evaluate (
   result->candidate_count = product_skimg2_rule_count (snapshot->skimg2) ? 1 : 0;
   result->skimg2_scope_id = 0;
   result->skimg2_deferred_to_post = any_deferred ? 1 : 0;
+  result->skimg2_domain_unknown_before_winner =
+    have_explicit ? (best_explicit.domain_unknown_before_winner ? 1 : 0)
+                  : (any_domain_unknown ? 1 : 0);
   result->skimg2_shadow_count = total_shadows;
   if (have_shadow)
     {
@@ -1959,7 +1988,12 @@ product_packet_graph_policy_on_owner (
             snapshot.identity.generation, cur_us, owner_hint_slot, &pre_cslot);
           pre_ce_checked = 1;
         }
+      int tcp_replacing_closed = pre_ce && lease->facts.protocol == 6U
+        && (lease->facts.tcp_flags & 0x12U) == 0x02U
+        && pre_ce->protocol_state.tcp.peer[0].phase >= PRODUCT_TCP_FIN_WAIT_2
+        && pre_ce->protocol_state.tcp.peer[1].phase >= PRODUCT_TCP_FIN_WAIT_2;
       if (pre_ce && pre_ce->in_use && pre_ce->linked
+          && !tcp_replacing_closed
           && (pre_ce->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U
           && pre_ce->subject_id != 0ULL)
         {
@@ -2125,6 +2159,8 @@ product_packet_graph_policy_on_owner (
               graph->policy_workers[tel_worker].verified_incarnation = 0U;
               plan_flow_observed = 1;
               if (observation.entry && !observation.created
+                  && plan->valid
+                  && !observation.subject_upgraded
                   && observation.slot == pre_cslot
                   && observation.entry->incarnation == plan->incarnation
                   && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE
@@ -2160,6 +2196,10 @@ product_packet_graph_policy_on_owner (
             }
         }
     }
+  if (plan_flow_observed && !plan_hit && observation.entry
+      && (observation.entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) != 0U
+      && observation.entry->subject_id != 0ULL)
+    snapshot.locked_app_subject_id = observation.entry->subject_id;
   u64 eval_subject_map_version = product_subject_map_version (&graph->subject_map);
   if (eligible && !plan_hit)
     {
@@ -2206,6 +2246,7 @@ product_packet_graph_policy_on_owner (
       http_decided = product_packet_graph_http_targets (
         vm, buffer_index, lease, &snapshot, &observation, &http_verdict, &http_scopes, &http_fresh_target);
       if (assoc_enforced && !http_decided && !snapshot.domain_available
+          && lease->platform.direction != PRODUCT_PACKET_DIRECTION_FORWARD
           && !is_dns_tcp && !tcp.dns_endpoint && !dns_observed && !dns_response_observed
           && !snapshot.dns_response
           && lease->platform.provenance != PRODUCT_PACKET_PROVENANCE_ROOT_DNS_RETURN
@@ -2375,6 +2416,66 @@ product_packet_graph_policy_on_owner (
             }
         }
 
+      /* 2B over-budget TLS/DTLS/QUIC ClientHello safety: only flows that actually
+       * exhibited a TLS/DTLS/QUIC handshake header (handshake_seen != 0) can enter
+       * over-budget handling; ordinary non-QUIC UDP and non-TLS TCP flows never
+       * trigger sni_over_budget. Evaluate BEFORE scope enforcement so scope slots
+       * and quotas never leak, only fire when an ENFORCE domain/SNI rule actually
+       * returned TRI_UNKNOWN before the winning rule or default fallback
+       * (preserving any higher-priority PRE/POST/FORWARD explicit ALLOW, even if
+       * deferred by SHADOW), and clear all stale attribution fields on drop. */
+      int sni_over_budget = 0;
+      if (observation.entry && observation.entry->linked)
+        sni_over_budget =
+          product_sni_is_over_budget_failure (product_flow_sni (observation.entry));
+      if (sni_over_budget
+          && !scope_rejected
+          && !evaluation->terminal_preserved
+          && deferred_l4_match.skimg2_domain_unknown_before_winner != 0U
+          && evaluation->verdict == PRODUCT_PACKET_GRAPH_POLICY_VERDICT_PASS_NEXT
+          && lease->terminal_intent == PRODUCT_PACKET_INTENT_NONE
+          && !snapshot.domain_available
+          && !http_decided
+          && __atomic_load_n (&graph->over_budget_fail_closed, __ATOMIC_ACQUIRE) != 0U)
+        {
+          evaluation->verdict = PRODUCT_PACKET_GRAPH_POLICY_VERDICT_DROP;
+          evaluation->matched = 0;
+          evaluation->rule_id = 0;
+          evaluation->rule_index = UINT32_MAX;
+          evaluation->mode = 0;
+          evaluation->winner = 0;
+          evaluation->reason_id = 0;
+          evaluation->scope_id = 0;
+          evaluation->declared_action = PRODUCT_L4_POLICY_ACTION_DROP;
+          evaluation->actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+          policy_scope_id = 0;
+          lease->terminal_intent = PRODUCT_PACKET_INTENT_DROP_RUNTIME;
+          lease->terminal_count = 1;
+          lease->runtime_drop_reason = PRODUCT_PACKET_DROP_POLICY_L4;
+          deferred_l4_matched = 0;
+          deferred_l4_match.evaluation = PRODUCT_L4_POLICY_EVALUATION_NO_MATCH;
+          deferred_l4_match.rule_id = 0;
+          deferred_l4_match.rule_index = UINT32_MAX;
+          deferred_l4_match.mode = 0;
+          deferred_l4_match.winner_rank = 0;
+          deferred_l4_match.reason_id = 0;
+          deferred_l4_match.skimg2_scope_id = 0;
+          deferred_l4_match.action = PRODUCT_L4_POLICY_ACTION_DROP;
+          deferred_l4_match.actual_action = PRODUCT_L4_POLICY_ACTION_DROP;
+          deferred_l4_match.stage_verdict = PRODUCT_L4_POLICY_VERDICT_DROP;
+          clib_atomic_fetch_add_relax (&graph->sni_over_budget_drops, 1);
+          if (snapshot.frame_tel)
+            {
+              snapshot.frame_tel->skimg2_drops++;
+              snapshot.frame_tel->policy_stage_drops++;
+            }
+          else
+            {
+              clib_atomic_fetch_add_relax (&graph->skimg2_drops, 1);
+              clib_atomic_fetch_add_relax (&graph->policy_stage_drops, 1);
+            }
+        }
+
       flow_cap_bypass =
         lease->terminal_intent == PRODUCT_PACKET_INTENT_PROCESSING_CAPACITY_BYPASS
         && lease->processing_bypass_reason == PRODUCT_PACKET_BYPASS_FLOW_CAPACITY;
@@ -2487,7 +2588,7 @@ product_packet_graph_policy_on_owner (
             }
         }
       /* Populate per-direction steady-state SKIMG002 ALLOW plan on miss. */
-      if (!plan_hit && !scope_rejected && snapshot.skimg2 && plan_source_kind != 0
+      if (!plan_hit && !scope_rejected && !sni_over_budget && snapshot.skimg2 && plan_source_kind != 0
           && !assoc_enforced
           && linux_sd_state != PRODUCT_LINUX_SOCK_DIAG_PENDING
           && !is_dns_tcp && !dns_observed && !dns_response_observed
@@ -2824,11 +2925,78 @@ product_packet_graph_policy_on_owner (
       && observation.entry
       && (observation.entry->subject_flags & PRODUCT_FLOW_SUBJECT_FLAG_LOCKED) == 0U
       && (linux_sd_state == PRODUCT_LINUX_SOCK_DIAG_MISS
-          || linux_sd_state == PRODUCT_LINUX_SOCK_DIAG_PENDING))
+          || linux_sd_state == PRODUCT_LINUX_SOCK_DIAG_PENDING
+          || linux_sd_state == PRODUCT_LINUX_SOCK_DIAG_NEGATIVE))
     linux_sock_diag_defer_ct = 1;
 #endif
+  int sni_defer_ct = 0;
+  if (observation.entry && observation.entry->linked)
+    {
+      const product_sni_state_t *ct_sni = product_flow_sni (observation.entry);
+      sni_defer_ct = product_sni_is_over_budget_failure (ct_sni);
+      if (!sni_defer_ct
+          && lease->facts.protocol == PRODUCT_L4_POLICY_PROTOCOL_UDP
+          && ct_sni->result == PRODUCT_SNI_UNAVAILABLE
+          && ct_sni->handshake_seen == 0U)
+        {
+          u8 cur_dom_unk = plan_hit
+            ? plan_winner.skimg2_domain_unknown_before_winner
+            : deferred_l4_match.skimg2_domain_unknown_before_winner;
+          if (cur_dom_unk != 0U)
+            sni_defer_ct = 1;
+          else if (snapshot.skimg2
+                   && product_skimg2_has_domain_or_sni_rules (snapshot.skimg2))
+            {
+              /* ct-fastpath offloads the ENTIRE bidirectional 5-tuple into kernel
+               * conntrack. When active policy has ENFORCE domain/SNI rules, do NOT
+               * promote a handshake_seen==0 UDP flow on a single-direction REPLY
+               * packet unless BOTH dir[0] and dir[1] flow_plans are valid for this
+               * exact incarnation/policy/names/subject_map revision AND both have
+               * skimg2_domain_unknown_before_winner == 0. */
+              u32 ct_worker = vm->thread_index > 0
+                ? vlib_get_worker_index (vm->thread_index) : PRODUCT_GRAPH_WORKERS;
+              int both_dirs_safe = 0;
+              if (ct_worker < PRODUCT_GRAPH_WORKERS
+                  && graph->flow_plans[ct_worker]
+                  && observation.slot < graph->flow_capacity)
+                {
+                  const product_flow_skimg2_plan_t *fp =
+                    &graph->flow_plans[ct_worker][observation.slot];
+                  const product_skimg2_dir_plan_t *d0 = &fp->dir[0];
+                  const product_skimg2_dir_plan_t *d1 = &fp->dir[1];
+                  if (d0->valid && d1->valid
+                      && d0->skimg2 == snapshot.skimg2
+                      && d1->skimg2 == snapshot.skimg2
+                      && d0->incarnation == observation.entry->incarnation
+                      && d1->incarnation == observation.entry->incarnation
+                      && d0->generation == snapshot.identity.generation
+                      && d1->generation == snapshot.identity.generation
+                      && d0->revision == snapshot.identity.revision
+                      && d1->revision == snapshot.identity.revision
+                      && d0->snapshot_hash == snapshot.identity.snapshot_hash
+                      && d1->snapshot_hash == snapshot.identity.snapshot_hash
+                      && d0->subject_map_version == eval_subject_map_version
+                      && d1->subject_map_version == eval_subject_map_version
+                      && d0->names_revision == observation.entry->names_revision
+                      && d1->names_revision == observation.entry->names_revision
+                      && d0->policy_recog_rev == observation.entry->policy_recog_rev
+                      && d1->policy_recog_rev == observation.entry->policy_recog_rev
+                      && d0->ct_state == PRODUCT_CT_ESTABLISHED
+                      && d1->ct_state == PRODUCT_CT_ESTABLISHED
+                      && d0->shadow_count == 0U
+                      && d1->shadow_count == 0U
+                      && d0->match.skimg2_domain_unknown_before_winner == 0U
+                      && d1->match.skimg2_domain_unknown_before_winner == 0U)
+                    both_dirs_safe = 1;
+                }
+              if (!both_dirs_safe)
+                sni_defer_ct = 1;
+            }
+        }
+    }
   if (PREDICT_FALSE (__atomic_load_n (&graph->root_ct_fastpath_enabled, __ATOMIC_ACQUIRE))
       && !linux_sock_diag_defer_ct
+      && !sni_defer_ct
       && result == PRODUCT_PACKET_OK
       && !trace
       && !assoc_enforced

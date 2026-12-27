@@ -97,11 +97,33 @@ const product_flow_entry_t *product_flow_entry_current_hinted(product_flow_runti
   ++current_entry_calls;
   return stub_flow_entry_active ? &stub_flow_entry : NULL;
 }
+static unsigned flow_plan_invalidations = 0;
+static unsigned clear_uid_calls = 0;
+void product_packet_graph_invalidate_flow_plan_slot(uint32_t worker, uint32_t slot) {
+  (void)worker; (void)slot;
+  ++flow_plan_invalidations;
+}
 int product_flow_entry_enrich_uid(product_flow_runtime_t *pool,
   const product_owner_assignment_t *assignment, u64 generation, u64 flow,
   u32 uid, u64 now) {
   assert(pool && assignment->valid && generation==live_generation && flow==incarnation && now && uid!=UINT32_MAX);
   ++enrichments; return uid==20000 ? 2 : 1;   /* 20000: the tuple now belongs to another App */
+}
+int product_flow_entry_enrich_uid_ex(product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment, u64 generation, u64 flow,
+  u32 uid, u64 now, u32 *out_slot) {
+  if (out_slot) *out_slot = 0U;
+  return product_flow_entry_enrich_uid(pool, assignment, generation, flow, uid, now);
+}
+int product_flow_entry_clear_uid_ex(product_flow_runtime_t *pool,
+  const product_owner_assignment_t *assignment, u64 generation, u64 flow,
+  u64 now, u32 *out_slot) {
+  assert(pool && assignment->valid && generation==live_generation && now);
+  if (out_slot) *out_slot = 0U;
+  ++clear_uid_calls;
+  if (stub_flow_entry_active && stub_flow_entry.incarnation == flow)
+    stub_flow_entry.uid = PRODUCT_FLOW_ENTRY_UID_UNKNOWN;
+  return 1;
 }
 '''
 
@@ -220,17 +242,21 @@ int main(void) {
   assert(app.availability & PRODUCT_PLATFORM_DNS_APP_RELIABLE);
   assert(!cold.availability);
 
-  /* System / delegated / invalid UIDs keep DNS_APP_RELIABLE clear. */
+  /* System / delegated / invalid UIDs keep DNS_APP_RELIABLE clear.
+   * C-P1-02: during the 250ms async refresh window inside the 2s UDP TTL, the
+   * previously resolved valid UID must stay visible (no identity blackout). */
+  u32 prev_uid = 10123;
   for (unsigned i = 0; i < 7; ++i) {
     const u32 system[] = {1000, 1051, 2000, 9999, 90000, 99000, UINT32_MAX};
     timestamp += UINT64_C(300000000);
     processed(&vm, &pool, &assignment, &facts, incarnation);
     req = receive_single(channels[0][1], &gen_be);
-    assert(!lookup(&vm, &pool, &assignment, &facts).availability);
+    product_platform_packet_facts_t during_refresh = lookup(&vm, &pool, &assignment, &facts);
+    assert((during_refresh.availability & PRODUCT_PLATFORM_UID_KNOWN) && during_refresh.uid == prev_uid);
     respond_single(channels[0][1], gen_be, req, system[i]);
     product_platform_packet_facts_t delegated = lookup(&vm, &pool, &assignment, &facts);
     assert(((delegated.availability & PRODUCT_PLATFORM_UID_KNOWN) != 0) == (system[i] != UINT32_MAX));
-    if (system[i] != UINT32_MAX) assert(delegated.uid == system[i]);
+    if (system[i] != UINT32_MAX) { assert(delegated.uid == system[i]); prev_uid = system[i]; }
     assert(!(delegated.availability & PRODUCT_PLATFORM_DNS_APP_RELIABLE));
   }
 
@@ -629,6 +655,75 @@ int main(void) {
     uid_tuple_t rbk = tuple_for(&t_rb);
     assert(find_slot_in_set(&owners[0], slot_index(&rbk), &rbk, NULL) == NULL);
     assert(!lookup(&vm, &pool, &assignment, &t_rb).availability);
+
+    /* (e) M-P1-5: hydrate_return_uid enforces deadline_us, UDP 2s TTL, and
+     * broker UINT32_MAX negative resolution clears flow UID & invalidates flow_plans. */
+    u64 inc_ret = saved_inc + 505U;
+    timestamp += UINT64_C(300000000);
+    product_packet_facts_t u_ret = facts;
+    u_ret.protocol = 17;
+    u_ret.source_port = 41414;
+    u_ret.destination_port = 5353;
+    incarnation = inc_ret;
+    memset(&stub_flow_entry, 0, sizeof(stub_flow_entry));
+    stub_flow_entry.in_use = 1;
+    stub_flow_entry.linked = 1;
+    stub_flow_entry.incarnation = inc_ret;
+    stub_flow_entry.policy_generation = live_generation;
+    stub_flow_entry.uid = 10444;
+    stub_flow_entry.origin_is_endpoint_a = 1;
+    stub_flow_entry.deadline_us = (timestamp / 1000ULL) + 10000000ULL;
+    stub_flow_entry.key.kind = PRODUCT_OWNER_KEY_L4_PORTS;
+    stub_flow_entry.key.ip_family = u_ret.ip_family;
+    stub_flow_entry.key.protocol = 17;
+    memcpy(stub_flow_entry.key.address_a, u_ret.source_address, 16);
+    memcpy(stub_flow_entry.key.address_b, u_ret.destination_address, 16);
+    stub_flow_entry.key.transport.ports.a = u_ret.source_port;
+    stub_flow_entry.key.transport.ports.b = u_ret.destination_port;
+    stub_flow_entry_active = 1;
+    processed(&vm, &pool, &assignment, &u_ret, inc_ret);
+    req = receive_single(channels[0][1], &gen_be);
+    respond_single(channels[0][1], gen_be, req, 10444);
+    /* Within UDP 2s TTL: return hydration succeeds with UID 10444. */
+    product_platform_packet_facts_t ret_plat = {
+      .provenance = PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN,
+      .direction = PRODUCT_PACKET_DIRECTION_INPUT,
+    };
+    assert(product_vpn_uid_resolver_hydrate_return_uid(
+      &vm, &pool, &assignment, &ret_plat, live_generation, UINT32_MAX) == 1);
+    assert((ret_plat.availability & PRODUCT_PLATFORM_UID_KNOWN) != 0 && ret_plat.uid == 10444);
+    /* Past flow deadline_us: return hydration MUST refuse. */
+    stub_flow_entry.deadline_us = (timestamp / 1000ULL) - 10ULL;
+    memset(&ret_plat, 0, sizeof(ret_plat));
+    ret_plat.provenance = PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN;
+    ret_plat.direction = PRODUCT_PACKET_DIRECTION_INPUT;
+    assert(product_vpn_uid_resolver_hydrate_return_uid(
+      &vm, &pool, &assignment, &ret_plat, live_generation, UINT32_MAX) == 0);
+    assert((ret_plat.availability & PRODUCT_PLATFORM_UID_KNOWN) == 0);
+    stub_flow_entry.deadline_us = (timestamp / 1000ULL) + 10000000ULL;
+    /* Broker negative response (UINT32_MAX) during refresh clears flow UID & invalidates flow_plans. */
+    timestamp += UINT64_C(300000000);
+    unsigned clears_before = clear_uid_calls;
+    unsigned inv_before = flow_plan_invalidations;
+    processed(&vm, &pool, &assignment, &u_ret, inc_ret);
+    req = receive_single(channels[0][1], &gen_be);
+    respond_single(channels[0][1], gen_be, req, UINT32_MAX);
+    assert(clear_uid_calls == clears_before + 1);
+    assert(flow_plan_invalidations == inv_before + 1);
+    assert(stub_flow_entry.uid == PRODUCT_FLOW_ENTRY_UID_UNKNOWN);
+    assert(product_vpn_uid_resolver_hydrate_return_uid(
+      &vm, &pool, &assignment, &ret_plat, live_generation, UINT32_MAX) == 0);
+    /* Re-resolve UID 10445, then advance past UDP 2s TTL: return hydration MUST refuse. */
+    timestamp += UINT64_C(300000000);
+    stub_flow_entry.uid = 10445;
+    stub_flow_entry.deadline_us = (timestamp / 1000ULL) + 10000000ULL;
+    processed(&vm, &pool, &assignment, &u_ret, inc_ret);
+    req = receive_single(channels[0][1], &gen_be);
+    respond_single(channels[0][1], gen_be, req, 10445);
+    timestamp += UINT64_C(2100000000);
+    assert(product_vpn_uid_resolver_hydrate_return_uid(
+      &vm, &pool, &assignment, &ret_plat, live_generation, UINT32_MAX) == 0);
+    assert((ret_plat.availability & PRODUCT_PLATFORM_UID_KNOWN) == 0);
 
     incarnation = saved_inc;
     stub_flow_entry_active = 0;

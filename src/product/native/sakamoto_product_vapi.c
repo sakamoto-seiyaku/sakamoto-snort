@@ -69,6 +69,8 @@ sakamoto_product_vapi_reply_size (vapi_msg_id_t id)
     return sizeof (vapi_msg_product_core_ct_fastpath_config_reply);
   if (id == vapi_msg_id_product_core_subject_map_publish_reply)
     return sizeof (vapi_msg_product_core_subject_map_publish_reply);
+  if (id == vapi_msg_id_product_core_fail_closed_config_reply)
+    return sizeof (vapi_msg_product_core_fail_closed_config_reply);
   return 0;
 }
 
@@ -854,6 +856,79 @@ done:
 
 typedef struct {
   bool called;
+  uint8_t active_enabled;
+  uint32_t code;
+} fail_closed_config_call_t;
+
+static vapi_error_e
+fail_closed_config_reply (
+  vapi_ctx_t context, void *opaque, vapi_error_e rv, bool is_last,
+  vapi_payload_product_core_fail_closed_config_reply *reply)
+{
+  (void) context;
+  (void) is_last;
+  fail_closed_config_call_t *call = opaque;
+  call->called = true;
+  if (rv != VAPI_OK || !reply)
+    call->code = SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  else if (reply->retval != 0)
+    {
+      call->active_enabled = reply->active_enabled;
+      call->code = reply->retval == -ESTALE
+        ? SAKAMOTO_PRODUCT_STALE_HANDLE
+        : SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+    }
+  else
+    {
+      call->active_enabled = reply->active_enabled;
+      call->code = SAKAMOTO_PRODUCT_OK;
+    }
+  return VAPI_OK;
+}
+
+uint32_t
+sakamoto_product_session_fail_closed_config (
+  sakamoto_product_session_t *session, uint64_t expected_generation,
+  uint8_t enable, uint8_t *out_active_enabled)
+{
+  if (out_active_enabled) *out_active_enabled = 0U;
+  if (!session)
+    return SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+  if (session_lock (session) != 0)
+    return SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  uint32_t code = SAKAMOTO_PRODUCT_STALE_HANDLE;
+  if (!session->connected
+      || (expected_generation != 0 && expected_generation != session->generation))
+    goto done;
+  code = SAKAMOTO_PRODUCT_API_UNAVAILABLE;
+  if (!vapi_is_msg_available (session->context,
+                              vapi_msg_id_product_core_fail_closed_config)
+      || !vapi_is_msg_available (
+           session->context,
+           vapi_msg_id_product_core_fail_closed_config_reply))
+    goto done;
+  vapi_msg_product_core_fail_closed_config *message =
+    vapi_alloc_product_core_fail_closed_config (session->context);
+  code = SAKAMOTO_PRODUCT_ALLOCATION_FAILED;
+  if (!message) goto done;
+  message->payload.expected_generation = expected_generation;
+  message->payload.enable = enable ? 1U : 0U;
+  fail_closed_config_call_t call = {
+    .code = SAKAMOTO_PRODUCT_INTERNAL_ERROR,
+  };
+  vapi_error_e rv = vapi_product_core_fail_closed_config (
+    session->context, message, fail_closed_config_reply, &call);
+  release_unsent_request (session, rv, call.called, message);
+  if (rv != VAPI_OK || !call.called) session->connected = 0;
+  code = rv == VAPI_OK && call.called ? call.code : SAKAMOTO_PRODUCT_INTERNAL_ERROR;
+  if (out_active_enabled) *out_active_enabled = call.active_enabled;
+done:
+  (void) session_unlock (session);
+  return code;
+}
+
+typedef struct {
+  bool called;
   uint64_t active_revision;
   uint64_t active_version;
   uint32_t entry_count;
@@ -1060,6 +1135,9 @@ status_reply (vapi_ctx_t context, void *callback_context, vapi_error_e rv,
   call->status->plugin_loaded = 1U;
   call->status->vapi_handle_live = 1U;
   call->status->generation_live = 1U;
+  call->status->reserved_flags = reply->runtime_health_flags;
+  call->status->reserved_tail = reply->queue_overflow_count > UINT32_MAX
+    ? UINT32_MAX : (uint32_t) reply->queue_overflow_count;
   sakamoto_product_status_copy_text (
     call->status->artifact_id, sizeof (call->status->artifact_id),
     reply->artifact_id, sizeof (reply->artifact_id));
@@ -1250,6 +1328,9 @@ diagnostics_reply (vapi_ctx_t context, void *callback_context, vapi_error_e rv,
     reply->policy_l4_typed_match_probe_key;
   out->policy_l4_last_evaluation_probe_key =
     reply->policy_l4_last_evaluation_probe_key;
+  out->reserved = reply->runtime_health_flags;
+  out->reserved_tail = reply->queue_overflow_count > UINT32_MAX
+    ? UINT32_MAX : (uint32_t) reply->queue_overflow_count;
   if (reply->retval != 0)
     {
       char detail[SAKAMOTO_PRODUCT_ERROR_DETAIL_MAX];

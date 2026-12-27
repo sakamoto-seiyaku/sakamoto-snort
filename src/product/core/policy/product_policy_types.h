@@ -141,6 +141,9 @@ typedef struct
   uint8_t skimg2_default_drop;
   /* 1 when SKIMG002 evaluation produced an explicit rule match (for plan cache replay). */
   uint8_t skimg2_matched_rule;
+  /* 1 when an ENFORCE rule evaluated before the winning rule (or default action)
+   * returned TRI_UNKNOWN due to unavailable domain / SNI. */
+  uint8_t skimg2_domain_unknown_before_winner;
   /* First SKIMG2_MODE_SHADOW (observe) hit details for Activity Store attribution. */
   uint32_t skimg2_shadow_count;
   uint64_t skimg2_shadow_rule_id;

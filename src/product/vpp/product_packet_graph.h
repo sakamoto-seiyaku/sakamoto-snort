@@ -349,4 +349,22 @@ int product_packet_graph_subject_map_publish (
   uint64_t *active_revision_out, uint64_t *active_version_out,
   uint32_t *entry_count_out);
 
+/* 2B over-budget fail-closed control (default enabled = 1) and runtime health
+ * degradation summary (queue overflow + ct-fastpath degraded latch). */
+int product_packet_graph_fail_closed_config (uint8_t enable,
+                                             uint64_t expected_generation,
+                                             uint8_t *active_enabled_out);
+uint8_t product_packet_graph_over_budget_fail_closed_enabled (void);
+void product_packet_graph_runtime_health_summary (uint32_t *flags_out,
+                                                  uint64_t *queue_overflows_out);
+
+/* Owner-local invalidation of cached per-flow SKIMG002 plan after UID enrichment. */
+void product_packet_graph_invalidate_flow_plan_slot (uint32_t worker, uint32_t slot);
+
+/* Schedule/consume asynchronous ct-fastpath swap/reset when Linux sock_diag
+ * exe_map refreshes (producer may run on a non-VPP pthread; consumer runs on
+ * VPP main thread only). */
+void product_packet_graph_on_linux_exe_map_refresh (void);
+int product_packet_graph_consume_linux_exe_map_refresh (void);
+
 #endif

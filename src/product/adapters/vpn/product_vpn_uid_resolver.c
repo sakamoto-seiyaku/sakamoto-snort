@@ -436,14 +436,26 @@ static clib_error_t *read_ready (clib_file_t *file)
       slot->last_use_ns = now;
       slot->expires_ns = now + (slot->state == 2 ? UID_KNOWN_NS : UID_RETRY_NS);
       if (slot->state == 2) {
-        int enrichment = product_flow_entry_enrich_uid(owner->pool, &slot->assignment,
-            owner->generation, slot->incarnation, uid, timestamp_us);
+        u32 enriched_slot = UINT32_MAX;
+        int enrichment = product_flow_entry_enrich_uid_ex(owner->pool, &slot->assignment,
+            owner->generation, slot->incarnation, uid, timestamp_us, &enriched_slot);
+        if ((enrichment == 1 || enrichment == 2) && enriched_slot != UINT32_MAX)
+          product_packet_graph_invalidate_flow_plan_slot(index, enriched_slot);
         if (enrichment == 2 || enrichment < 0) {
           /* This tuple now belongs to a different app. The old admitted flow
            * and its cached verdict end before any future packet can use it. */
           memset(slot, 0, sizeof(*slot));
           retired = 1;
         }
+      } else {
+        /* Broker definitively returned UINT32_MAX (unknown): clear any stale
+         * UID cached on the live flow entry and invalidate flow_plans so
+         * return-path hydration never resurrects an expired/unknown UID. */
+        u32 cleared_slot = UINT32_MAX;
+        if (product_flow_entry_clear_uid_ex(owner->pool, &slot->assignment,
+                owner->generation, slot->incarnation, timestamp_us, &cleared_slot) > 0
+            && cleared_slot != UINT32_MAX)
+          product_packet_graph_invalidate_flow_plan_slot(index, cleared_slot);
       }
       owner->completions++;
       if (resolved_known) owner->known++; else owner->unknown++;
@@ -678,7 +690,9 @@ static u64 read_identity (vlib_main_t *vm,
   }
   if (slot->state == 2) {
     int valid = (facts->protocol == 6);
-    if (!valid && !slot->request_pending) {
+    if (!valid) {
+      /* Preserve known UDP UID throughout its 2s TTL even while an async
+       * 250ms background refresh request is in flight (no identity blackout). */
       if (!now) now = now_ns_for(owner);
       valid = (now < slot->expires_ns);
     }
@@ -843,8 +857,12 @@ int product_vpn_uid_resolver_identify_hinted (vlib_main_t *vm,
       incarnation = product_flow_entry_current_incarnation_hinted(pool,
           assignment, generation, now_us, hint_slot, NULL);
     }
-    int enrichment = product_flow_entry_enrich_uid(pool, assignment, generation,
-      incarnation, platform->uid, now_us);
+    u32 enriched_slot = UINT32_MAX;
+    int enrichment = product_flow_entry_enrich_uid_ex(pool, assignment, generation,
+      incarnation, platform->uid, now_us, &enriched_slot);
+    if ((enrichment == 1 || enrichment == 2) && enriched_slot != UINT32_MAX)
+      product_packet_graph_invalidate_flow_plan_slot(
+        assignment->execution_owner, enriched_slot);
     if (slot && (enrichment == 0 || enrichment == 1))
       slot->enriched = 1;
   }
@@ -858,6 +876,73 @@ int product_vpn_uid_resolver_identify (vlib_main_t *vm,
 {
   return product_vpn_uid_resolver_identify_hinted(vm, pool, assignment, facts,
       platform, generation, UINT32_MAX);
+}
+
+int product_vpn_uid_resolver_hydrate_return_uid (vlib_main_t *vm,
+  product_flow_runtime_t *pool, const product_owner_assignment_t *assignment,
+  product_platform_packet_facts_t *platform, u64 generation, u32 hint_slot)
+{
+  if (!vm || !pool || !assignment || !assignment->valid || !platform
+      || !generation || vm->thread_index == 0)
+    return 0;
+  if (platform->provenance != PRODUCT_PACKET_PROVENANCE_FLOW_STACK_RETURN
+      || (platform->availability & PRODUCT_PLATFORM_UID_KNOWN) != 0U)
+    return 0;
+  u32 index = vlib_get_worker_index(vm->thread_index);
+  if (index >= active_owner_count() || assignment->execution_owner != index)
+    return 0;
+  uid_owner_t *owner = &owners[index];
+  if (owner->generation != generation)
+    return 0;
+  u64 now_us = flow_us_for(vm, owner);
+  const product_flow_entry_t *entry = product_flow_entry_current_hinted(
+    pool, assignment, generation, now_us, hint_slot, NULL);
+  if (!entry || !entry->in_use || !entry->linked
+      || !entry->incarnation
+      || entry->policy_generation != generation
+      || (entry->deadline_us && entry->deadline_us <= now_us)
+      || entry->uid == PRODUCT_FLOW_ENTRY_UID_UNKNOWN
+      || is_incarnation_timed_out(owner, entry->incarnation))
+    return 0;
+  if (entry->key.protocol == 17) {
+    /* UDP has no SYN reuse signal: return-path hydration must obey the same
+     * 2s cache TTL and negative-resolution gate as forward identification. */
+    u16 local_port = 0;
+    u16 remote_port = 0;
+    if (entry->key.kind == PRODUCT_OWNER_KEY_L4_PORTS) {
+      local_port = entry->origin_is_endpoint_a
+        ? entry->key.transport.ports.a : entry->key.transport.ports.b;
+      remote_port = entry->origin_is_endpoint_a
+        ? entry->key.transport.ports.b : entry->key.transport.ports.a;
+    }
+    uid_tuple_t key = {
+      .family = entry->key.ip_family,
+      .protocol = entry->key.protocol,
+      .local_port = local_port,
+      .remote_port = remote_port,
+    };
+    memcpy(key.local, entry->origin_is_endpoint_a
+        ? entry->key.address_a : entry->key.address_b, 16);
+    memcpy(key.remote, entry->origin_is_endpoint_a
+        ? entry->key.address_b : entry->key.address_a, 16);
+    u32 set = slot_index(&key);
+    uid_cache_slot_t *slot = find_slot_in_set(owner, set, &key, NULL);
+    if (!slot || slot->incarnation != entry->incarnation || slot->state != 2)
+      return 0;
+    u64 now = now_ns_for(owner);
+    if (now >= slot->expires_ns || slot->uid == UINT32_MAX)
+      return 0;
+    platform->uid = slot->uid;
+    platform->availability |= PRODUCT_PLATFORM_UID_KNOWN;
+    if (is_reliable_app_uid(slot->uid))
+      platform->availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
+    return 1;
+  }
+  platform->uid = entry->uid;
+  platform->availability |= PRODUCT_PLATFORM_UID_KNOWN;
+  if (is_reliable_app_uid(entry->uid))
+    platform->availability |= PRODUCT_PLATFORM_DNS_APP_RELIABLE;
+  return 1;
 }
 
 void product_vpn_uid_resolver_query (vlib_main_t *vm,
