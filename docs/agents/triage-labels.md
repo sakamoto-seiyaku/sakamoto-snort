@@ -1,13 +1,22 @@
-# Triage Labels
+# Triage & Workflow Labels
 
-The skills use five canonical triage roles. Map them to Plane labels with the same strings in the default `Sakamoto` project. Label IDs live in the global `plane-ops` skill defaults, not in repo docs.
+Sakamoto uses the workspace label groups defined in Cartographer (`cg` / vault `main`). Label UUIDs are resolved dynamically via `cartographer-ops label list`; do not hardcode UUIDs in repo docs.
 
-| Label in mattpocock/skills | Label in Plane | Meaning |
-| -------------------------- | -------------- | ------- |
+## Canonical triage roles (`交接`, single-select)
+
+| Label in skills | Label in Cartographer | Meaning |
+| --- | --- | --- |
 | `needs-triage` | `needs-triage` | Maintainer needs to evaluate this item |
-| `needs-info` | `needs-info` | Waiting on reporter for more information |
-| `ready-for-agent` | `ready-for-agent` | Fully specified, ready for an AFK agent |
-| `ready-for-human` | `ready-for-human` | Requires human implementation or judgment |
+| `needs-info` | `needs-info` | Waiting on reporter or human decision for more information |
+| `ready-for-agent` | `ready-for-agent` | Fully specified, ready for an agent to execute |
+| `ready-for-human` | `ready-for-human` | Requires human implementation, review, or judgment |
 | `wontfix` | `wontfix` | Will not be actioned |
 
-When a skill mentions a role, use the corresponding Plane label. If a different Plane project is selected for a task, first list that project's labels and create any missing labels with the same strings.
+## Additional workspace label groups
+
+- **`类型` (single-select)**: `bug`, `enhancement`, `maintenance`
+- **`探索` (single-select)**: `wayfinder:map`, `wayfinder:grilling`, `wayfinder:prototype`, `wayfinder:research`, `wayfinder:task`
+- **`自动化` (multi-select)**: `afk`, `external-pr`, `runner-error`
+- **`实测` (multi-select)**: `device-required` (e.g., Pixel 6a / OnePlus 13 L3), `cdp-required`
+
+When a skill mentions a triage role, apply the matching `交接` label in Cartographer.

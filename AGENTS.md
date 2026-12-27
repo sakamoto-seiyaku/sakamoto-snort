@@ -25,11 +25,11 @@
 
 ### Issue tracker
 
-Issues, `/to-spec` specs, and `/to-tickets` tasks are tracked exclusively in Plane (`SAKAMOTO`) via the global `plane-ops` skill; do not use Plane MCP, maintain repo TODO ledgers, or dual-write specs into `docs/`. See [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md).
+Issues, Projects/Milestones, `/to-spec` specs, and `/to-tickets` tasks are tracked exclusively in Cartographer (`SKM` team) via the global `cartographer-ops` skill; do not use Plane, maintain repo TODO ledgers, or dual-write specs into `docs/`. Historical Plane `SAKAMOTO-1..380` records and pages are archived read-only under `docs/archived/plane-sakamoto-export/`. See [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md).
 
 ### Triage labels
 
-Use the default five-role triage vocabulary in Plane. See [docs/agents/triage-labels.md](docs/agents/triage-labels.md).
+Use the canonical triage and workflow label groups in Cartographer (`SKM` / workspace labels). See [docs/agents/triage-labels.md](docs/agents/triage-labels.md).
 
 ### Domain docs
 

@@ -2,7 +2,7 @@
 
 Code map: 2026-12-19. Earlier V1 binary qualification (2026-12-05): commit `6a901f7205ee143b9efbaee67523a0b9a3a86d98` (aligned with `SAKAMOTO-339` joint acceptance and `SAKAMOTO-340` preview release docs at `a5f4c2bd282f4fc4da9c81690ffbffc4dba6613e`); V3 datapath & control foundations ([ADR-0009](../adr/0009-datapath-vpp2610-svi-rust-batch-and-4slab.md), [ADR-0010](../adr/0010-control-immutable-skimg-mmap-and-resource-scope.md)) are now landed on `master`.
 This is an implementation map. Dated reports retain their own source/artifact identities;
-Plane owns active work state.
+Cartographer (`SKM` team) owns active work state.
 
 ## Capabilities and evidence
 
@@ -87,7 +87,7 @@ TCP batch/readiness experiments remain opt-in; dated throughput results do not p
 
 ## Work and further reading
 
-Active work items, `/to-spec` specifications, priorities and acceptance decisions are tracked exclusively in Plane (`SAKAMOTO`)—see the [issue tracker guide](../agents/issue-tracker.md).
+Active work items, `/to-spec` specifications, priorities and acceptance decisions are tracked exclusively in Cartographer (`SKM` team)—see the [issue tracker guide](../agents/issue-tracker.md).
 
 Read the [documentation map](../README.md), [domain glossary](../../GLOSSARY.md), [accepted ADRs](../adr/),
 [typed interfaces](../INTERFACE_SPECIFICATION.md), [product overview](../product/README.md)

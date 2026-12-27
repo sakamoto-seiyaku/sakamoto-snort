@@ -16,7 +16,7 @@ Sakamoto 是面向 **Linux 与 Android** 双端同等推进的个人本机防火
 - **Android v1 发布门禁**：[ANDROID_V1_RELEASE_GATE.md](ANDROID_V1_RELEASE_GATE.md) —— Android v1 零调试后门构建与签名门禁、Pixel 6a 双模式真机验收记录、生产 keystore 注入步骤与已知 v1 边界。
 - **领域统一词汇**：[../../GLOSSARY.md](../../GLOSSARY.md) —— 项目核心领域概念定义及避免用来指代对应概念的混淆词（`_Avoid_`）。
 - **不可逆架构决策**：[../adr/](../adr/) —— 数据面、控制面、DNS 过滤、平台边界与原生 UI 架构决策记录。
-- **阶段规格与工单跟踪**：所有阶段性功能与性能构建规格（`/to-spec`）及拆票（`/to-tickets`）统一发布并托管于 Plane（`SAKAMOTO` 项目，见 [../agents/issue-tracker.md](../agents/issue-tracker.md)），不再落盘至本目录。
+- **阶段规格与工单跟踪**：所有阶段性功能与性能构建规格（`/to-spec`）及拆票（`/to-tickets`）统一发布并托管于 Cartographer（`SKM` 团队，见 [../agents/issue-tracker.md](../agents/issue-tracker.md)），不再落盘至本目录。
 
 ## 历史资料归档
 

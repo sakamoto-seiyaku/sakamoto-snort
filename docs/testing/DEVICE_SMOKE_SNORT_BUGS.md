@@ -5,22 +5,22 @@
 目的：
 - 只记录在执行 `docs/testing/DEVICE_SMOKE_CASEBOOK.md` / `dx-smoke*` / `dx-diagnostics*` 过程中发现的 **sucre-snort 本体**问题（daemon 行为/契约/热路径/控制面）。
 - **不记录**测试脚本/文档本身的问题（脚本 bug 另开 PR/commit 修；或在变更说明里记录）。
-- 本文件不是 issue tracker。开放问题、状态与分派以 Plane project `Sakamoto`（`SAKAMOTO`）为准；本文只保留复现、环境和证据摘录。
+- 本文件不是 issue tracker。开放问题、状态与分派以 Cartographer `SKM` 团队（Sakamoto）为准；本文只保留复现、环境和证据摘录。
 
-使用规则（每条新问题必须先创建 Plane work item）：
-- 在 Plane `Sakamoto` 创建 work item，并用 `needs-triage` 标记未复现项。
+使用规则（每条新问题必须先创建 Cartographer Issue）：
+- 在 Cartographer `SKM` 团队创建 Issue，并用 `needs-triage` 标记未复现项。
 - 关联到具体 Case：用「模块 / Case N」或脚本 check id（例如 `VNT-01`、`VNXDP-05c`）。
 - 给出最小复现命令（尽量 `bash tests/integration/...` 或 `ctest -R ...`）。
 - 贴关键输出（最多 20 行）+ 指向更完整日志路径（例如 `/data/local/tmp/sucre-snort-dev.log`）。
 - 写清楚期望/实际、影响面、临时 workaround（如果有）。
 
-证据模板（Plane item 创建后再追加）：
+证据模板（Issue 创建后再追加）：
 ```md
-### SAKAMOTO-N：一句话描述（影响：smoke fail / wrong output / crash）
+### SKM-N：一句话描述（影响：smoke fail / wrong output / crash）
 **发现时间**：YYYY-MM-DD
 **关联 Case**：<Platform/Domain/IP/... / Case N>；<check id>
 **环境**：<设备/ROM>；<root 方案>；<是否 --skip-deploy>；<commit/branch>
-**Plane**：SAKAMOTO-N
+**Tracker**：SKM-N
 
 **复现步骤**
 1) ...

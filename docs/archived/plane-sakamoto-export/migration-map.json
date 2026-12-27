@@ -1,0 +1,81 @@
+{
+  "migrated_at": "2026-12-27",
+  "target_server": "https://cg.hive.jasper1024.com",
+  "vault": "main",
+  "team": {
+    "id": "06b90481-2c62-4177-8869-7ff8994c612e",
+    "key": "SKM",
+    "name": "Sakamoto"
+  },
+  "project": {
+    "id": "23fa74da-071c-4de9-9a5b-f91f8074471d",
+    "name": "v0.1 技术预览发售"
+  },
+  "milestones": [
+    {
+      "id": "650b721b-737b-45d1-a403-a80e7779cb13",
+      "name": "V3 安全与稳定性加固"
+    },
+    {
+      "id": "2c687033-4eb0-4e80-84cc-964a9d82bec3",
+      "name": "首批试用与反馈收敛"
+    }
+  ],
+  "issues": {
+    "SAKAMOTO-381": {
+      "id": "0fd7e891-0b99-44e0-b508-51b6265abb9a",
+      "identifier": "SKM-33",
+      "title": "V3 全仓深度审查安全与稳定性加固总纲（12 项 P0 + 13 组 P1）"
+    },
+    "SAKAMOTO-382": {
+      "id": "e4731ef9-1389-4d76-a812-38152e1fc73e",
+      "identifier": "SKM-34",
+      "title": "H1：C 数据面安全、分片/TLS/SVI、流表归属与加密 DNS 引擎加固"
+    },
+    "SAKAMOTO-383": {
+      "id": "c1e56994-0fbb-4dbb-91c1-93f4a69c959b",
+      "identifier": "SKM-35",
+      "title": "H2：Rust 策略/观测存储/控制面 IPC 与 Linux 打包/钩子安全加固"
+    },
+    "SAKAMOTO-385": {
+      "id": "d38aba20-1ab6-48ab-8998-33e281ea53f9",
+      "identifier": "SKM-36",
+      "title": "H3：Android RuntimeService、Root 全机应用拦截与免 Root VPN 加固"
+    },
+    "SAKAMOTO-384": {
+      "id": "65190706-d9fd-48d3-8fc7-cd16b7819964",
+      "identifier": "SKM-37",
+      "title": "H4：4-Tab NSH UI 与托盘加固 + 双端全链路 L2/L3 复验与 Release Bundle 刷新"
+    },
+    "SAKAMOTO-337": {
+      "id": "01154f0a-811a-428d-bc87-2d3ccbb13620",
+      "identifier": "SKM-38",
+      "title": "首批目标用户与试用渠道探索"
+    },
+    "SAKAMOTO-341": {
+      "id": "d7047bf9-caf6-4d02-8114-73fc3f81b604",
+      "identifier": "SKM-39",
+      "title": "技术预览试用与首轮反馈收敛"
+    },
+    "SAKAMOTO-248": {
+      "id": "6aad7342-b944-4a4e-bcc0-8b00666112f2",
+      "identifier": "SKM-40",
+      "title": "VPP worker 通知协议的正式 CPU/p99 对比验收"
+    },
+    "SAKAMOTO-291": {
+      "id": "d744ca23-da06-4258-8260-885114bed245",
+      "identifier": "SKM-41",
+      "title": "PRD: Root 整链 VPP 批量执行与预取优化"
+    },
+    "SAKAMOTO-292": {
+      "id": "4370f2cb-8188-4327-9f3a-e73c6174e8e1",
+      "identifier": "SKM-42",
+      "title": "诊断 MTU10000 VPN owner 推进与 primary 拒绝成本"
+    },
+    "SAKAMOTO-335": {
+      "id": "db0e50b9-6ea2-4c44-af50-45d26ecdc9c4",
+      "identifier": "SKM-43",
+      "title": "v2+ 双端产品 UI 深度设计重构（v1 仅用 NSH 4-Tab 最简功能界面）"
+    }
+  }
+}

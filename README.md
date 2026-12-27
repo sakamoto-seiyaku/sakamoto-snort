@@ -8,10 +8,10 @@ The former Snort C++ implementation and compatibility paths were permanently rem
 
 - [Agent & engineering rules](AGENTS.md): execution boundaries, build-cache discipline, and skill routing.
 - [Domain glossary](GLOSSARY.md): canonical project vocabulary and terms to avoid using for each concept.
-- [Architecture Decision Records](docs/adr/): accepted `0001–0012` baseline decisions across architecture, control, datapath, DNS, and platform layers.
+- [Architecture Decision Records](docs/adr/): accepted `0001–0014` baseline decisions across architecture, control, datapath, DNS, and platform layers.
 - [Product constraints](docs/product/PRODUCT_CONSTRAINTS.md) and [product overview](docs/product/README.md): durable product principles and protection-mode boundaries.
 - [Current mainline map](docs/current/README.md): implemented capabilities, source responsibilities, runtime defaults, and qualified evidence.
 - [V1 Preview Release Notes](docs/release/RELEASE_NOTES_v0.1.0-preview.md) and [S339 V1 Joint Acceptance Report](docs/testing/2026-12-05_S339_V1_JOINT_ACCEPTANCE.md): cross-platform `v0.1.0-preview` deliverables, checksums, qualification evidence, and explicit limits.
 - [Documentation map](docs/README.md), [typed interfaces](docs/INTERFACE_SPECIFICATION.md), [tests](tests/README.md), [tooling](docs/tooling/README.md), and [Android device wrapper](dev/README.md).
 
-Open work, `/to-spec` build specifications, and acceptance tracking live in Plane (`SAKAMOTO`)—see [issue tracker guide](docs/agents/issue-tracker.md).
+Open work, `/to-spec` build specifications, and acceptance tracking live in Cartographer (`SKM` team)—see [issue tracker guide](docs/agents/issue-tracker.md).

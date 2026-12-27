@@ -161,4 +161,4 @@ Older unnumbered DX/IP casebooks and surveys may describe the removed daemon.
 Use them as dated history, not commands to run. Their isolated scripts are in
 [the test archive](../../tests/archive/README.md). Do not import C++ or POC code.
 Current numbered collectors and verifier dependencies keep their original paths;
-not every older filename is obsolete. Open work and deferred gates live in Plane.
+not every older filename is obsolete. Open work and deferred gates live in Cartographer (`SKM`).
