@@ -52,6 +52,7 @@ typedef struct {
   uint8_t policy_snapshot_identity[96];
   uint32_t runtime_health_flags;
   uint64_t queue_overflow_count;
+  uint64_t reassembly_fail_closed_drops;
 } vapi_payload_product_core_status_reply;
 typedef struct {
   struct {
@@ -174,6 +175,7 @@ typedef struct {
   uint64_t policy_l4_last_evaluation_probe_key;
   uint32_t runtime_health_flags;
   uint64_t queue_overflow_count;
+  uint64_t reassembly_fail_closed_drops;
 } vapi_payload_product_core_diagnostics_reply;
 typedef struct {
   struct {

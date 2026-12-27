@@ -25,6 +25,46 @@ type ControlCall = unsafe extern "C" fn(
     *mut std::ffi::c_void,
 );
 
+/// Cached Android application catalog state with explicit failure/invalidation
+/// tracking so empty/failed/stale catalogs automatically trigger refetch before
+/// publishing `subject_map` to VPP (C-P0-04).
+#[derive(Clone, Debug)]
+struct CatalogCache {
+    items: Vec<ipc::AppCatalogItem>,
+    dirty: bool,
+    last_error: Option<String>,
+}
+
+impl CatalogCache {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            dirty: true,
+            last_error: None,
+        }
+    }
+
+    fn needs_refetch(&self) -> bool {
+        self.dirty || self.items.is_empty() || self.last_error.is_some()
+    }
+
+    fn mark_loaded(&mut self, items: Vec<ipc::AppCatalogItem>) {
+        let empty = items.is_empty();
+        self.items = items;
+        self.dirty = empty;
+        self.last_error = None;
+    }
+
+    fn mark_failed(&mut self, err: String) {
+        self.dirty = true;
+        self.last_error = Some(err);
+    }
+
+    fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+}
+
 pub struct ProductControlServer {
     owner: *mut std::ffi::c_void,
     call: ControlCall,
@@ -32,7 +72,7 @@ pub struct ProductControlServer {
     slot: Arc<ActiveSessionSlot<ProductCore>>,
     policy: Arc<Mutex<PolicyAuthority>>,
     ct_fastpath: Arc<Mutex<Option<CtFastpathCoordinator>>>,
-    cached_catalog: Arc<Mutex<Vec<ipc::AppCatalogItem>>>,
+    cached_catalog: Arc<Mutex<CatalogCache>>,
     forward_hook_state: Arc<Mutex<String>>,
     forward_hook_lock: Arc<Mutex<()>>,
 }
@@ -43,7 +83,7 @@ struct ForeignControl {
     slot: Arc<ActiveSessionSlot<ProductCore>>,
     policy: Arc<Mutex<PolicyAuthority>>,
     ct_fastpath: Arc<Mutex<Option<CtFastpathCoordinator>>>,
-    cached_catalog: Arc<Mutex<Vec<ipc::AppCatalogItem>>>,
+    cached_catalog: Arc<Mutex<CatalogCache>>,
     forward_hook_state: Arc<Mutex<String>>,
     forward_hook_lock: Arc<Mutex<()>>,
 }
@@ -153,17 +193,27 @@ fn enrich_android_status_forward(
     forward_hook_state: &Arc<Mutex<String>>,
 ) {
     use ipc::{RuntimeProfile, RuntimeState};
-    let enabled = policy
+    let (enabled, fail_closed) = policy
         .lock()
         .ok()
-        .map(|guard| guard.forward_protection_enabled());
+        .map(|guard| {
+            (
+                Some(guard.forward_protection_enabled()),
+                Some(guard.over_budget_fail_closed()),
+            )
+        })
+        .unwrap_or((None, None));
     status.forward_protection_enabled = enabled;
+    if status.over_budget_fail_closed.is_none() {
+        status.over_budget_fail_closed = fail_closed;
+    }
     if status.profile == RuntimeProfile::Vpn {
         status.forward_hook_state = Some("not_applicable_in_vpn_mode".into());
     } else if status.state != RuntimeState::Running || status.generation == 0 {
         status.forward_hook_state = Some("inactive".into());
     } else if let Ok(guard) = forward_hook_state.lock() {
         status.forward_hook_state = Some(guard.clone());
+        ipc::recompute_protection_degraded(status, false);
     }
 }
 
@@ -306,6 +356,71 @@ fn fetch_android_catalog(
     }
 }
 
+impl ForeignControl {
+    fn prefetch_catalog_outside_locks(&self) -> Result<Vec<ipc::AppCatalogItem>, ipc::ControlError> {
+        let (needs_refetch, existing_items) = self
+            .cached_catalog
+            .lock()
+            .map(|g| (g.needs_refetch(), g.items.clone()))
+            .unwrap_or((true, Vec::new()));
+        if !needs_refetch {
+            return Ok(existing_items);
+        }
+        match fetch_android_catalog(self.owner, self.call, true) {
+            Ok(snapshot) => {
+                if let Ok(mut cached) = self.cached_catalog.lock() {
+                    cached.mark_loaded(snapshot.items.clone());
+                }
+                Ok(snapshot.items)
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Android catalog refetch failed before policy commit ({}): {}",
+                    err.code, err.message
+                );
+                eprintln!("control IPC: {msg}");
+                if let Ok(mut cached) = self.cached_catalog.lock() {
+                    cached.mark_failed(msg.clone());
+                }
+                Err(ipc::ControlError::new("catalog_sync_failed", msg))
+            }
+        }
+    }
+
+    fn acquire_slot_with_catalog_sync(
+        &self,
+        mut cached_items: Option<Vec<ipc::AppCatalogItem>>,
+        needs_subject_map_sync: bool,
+    ) -> Result<(crate::active_session::SessionLease<ProductCore>, Option<Vec<ipc::AppCatalogItem>>), ipc::ControlError> {
+        const MAX_ATTACH_RACE_RETRIES: usize = 2;
+        let mut attach_race_attempts: usize = 0;
+        loop {
+            let lease = self.slot.acquire();
+            if needs_subject_map_sync && lease.core().is_some() && cached_items.is_none() {
+                let cached_fresh = self
+                    .cached_catalog
+                    .lock()
+                    .ok()
+                    .and_then(|g| (!g.needs_refetch()).then(|| g.items.clone()));
+                if let Some(items) = cached_fresh {
+                    cached_items = Some(items);
+                } else {
+                    drop(lease);
+                    if attach_race_attempts >= MAX_ATTACH_RACE_RETRIES {
+                        let msg = "Android catalog could not be synchronized across concurrent session attach".to_string();
+                        eprintln!("control IPC: {msg}");
+                        return Err(ipc::ControlError::new("catalog_sync_failed", msg));
+                    }
+                    attach_race_attempts += 1;
+                    cached_items = Some(self.prefetch_catalog_outside_locks()?);
+                    continue;
+                }
+            }
+            return Ok((lease, cached_items));
+        }
+    }
+}
+
 impl RequestDispatcher for &ForeignControl {
     fn dispatch(&mut self, request: ipc::ControlRequest) -> product_core::control::ControlResult {
         use ipc::{ControlError, ControlRequest, ControlResponse, RuntimeProfile};
@@ -341,51 +456,92 @@ impl RequestDispatcher for &ForeignControl {
                         ));
                     }
                 }
-                let snapshot = fetch_android_catalog(self.owner, self.call, params.refresh)?;
-                if let Ok(mut cached) = self.cached_catalog.lock() {
-                    *cached = snapshot.items.clone();
-                }
+                let force_refresh = params.refresh
+                    || self
+                        .cached_catalog
+                        .lock()
+                        .map(|c| c.needs_refetch())
+                        .unwrap_or(true);
+                let snapshot = match fetch_android_catalog(self.owner, self.call, force_refresh) {
+                    Ok(snapshot) => {
+                        if let Ok(mut cached) = self.cached_catalog.lock() {
+                            cached.mark_loaded(snapshot.items.clone());
+                        }
+                        snapshot
+                    }
+                    Err(err) => {
+                        if let Ok(mut cached) = self.cached_catalog.lock() {
+                            cached.mark_failed(format!("{}: {}", err.code, err.message));
+                        }
+                        return Err(err);
+                    }
+                };
                 let lease = self.slot.acquire();
                 if let Some(core) = lease.core() {
                     // Canonical lock order: policy -> ct_fastpath -> core.
                     // Hold `policy` lock across `publish_subject_map_entries` so concurrent
                     // policy mutations cannot reorder priority sets (no TOCTOU overwrite).
-                    let policy_guard = self.policy.lock().ok();
-                    let policy_subjects: std::collections::HashSet<u64> = policy_guard
-                        .as_ref()
-                        .map(|p| p.known_subject_map().into_keys().collect())
-                        .unwrap_or_default();
+                    // Poisoned locks MUST fail loudly instead of silently bypassing
+                    // `coord.with_policy_swap` or publishing with an empty priority set.
+                    let policy_guard = self.policy.lock().map_err(|_| {
+                        if let Ok(mut cached) = self.cached_catalog.lock() {
+                            cached.mark_failed("policy authority lock poisoned".into());
+                        }
+                        ControlError::new("internal_error", "Policy authority lock poisoned")
+                    })?;
+                    let policy_subjects: std::collections::HashSet<u64> =
+                        policy_guard.known_subject_map().into_keys().collect();
                     let (entries, subjects, uid_subjects, digest) =
                         product_core::vapi::build_subject_map_entries(
                             &snapshot.items,
                             &policy_subjects,
                         );
-                    let mut ct_guard = self.ct_fastpath.lock().ok();
-                    if let Ok(mut guard) = core.lock() {
-                        guard.register_observation_subjects(subjects, uid_subjects);
-                        if guard.subject_map_digest_changed(digest) {
-                            let res = if let Some(coord) =
-                                ct_guard.as_mut().and_then(|g| g.as_mut())
-                            {
-                                let mut apply_epoch =
-                                    android_epoch_callback(self.owner, self.call);
-                                coord.with_policy_swap(
-                                    &mut *guard,
-                                    &mut apply_epoch,
-                                    |vpp| vpp.publish_subject_map_entries(&entries, digest),
-                                )
-                            } else {
-                                guard.publish_subject_map_entries(&entries, digest)
-                            };
-                            if let Err(err) = res {
-                                eprintln!(
-                                    "control IPC: AppsCatalog subject_map publish failed: {err:?}"
-                                );
-                            }
+                    let mut ct_guard = self.ct_fastpath.lock().map_err(|_| {
+                        if let Ok(mut cached) = self.cached_catalog.lock() {
+                            cached.mark_failed("CT fastpath coordinator lock poisoned".into());
                         }
-                    }
+                        ControlError::new(
+                            "internal_error",
+                            "CT fastpath coordinator lock poisoned",
+                        )
+                    })?;
+                    let mut guard = core.lock().map_err(|_| {
+                        if let Ok(mut cached) = self.cached_catalog.lock() {
+                            cached.mark_failed("Product Core session lock poisoned".into());
+                        }
+                        ControlError::new(
+                            "internal_error",
+                            "Product Core session lock poisoned",
+                        )
+                    })?;
+                    guard.register_observation_subjects(subjects, uid_subjects);
+                    let publish_err = if guard.subject_map_digest_changed(digest) {
+                        let res = if let Some(coord) = ct_guard.as_mut() {
+                            let mut apply_epoch =
+                                android_epoch_callback(self.owner, self.call);
+                            coord.with_policy_swap(
+                                &mut *guard,
+                                &mut apply_epoch,
+                                |vpp| vpp.publish_subject_map_entries(&entries, digest),
+                            )
+                        } else {
+                            guard.publish_subject_map_entries(&entries, digest)
+                        };
+                        res.err()
+                    } else {
+                        None
+                    };
+                    drop(guard);
                     drop(ct_guard);
                     drop(policy_guard);
+                    if let Some(err) = publish_err {
+                        let msg = format!("AppsCatalog subject_map publish failed: {err:?}");
+                        eprintln!("control IPC: {msg}");
+                        if let Ok(mut cached) = self.cached_catalog.lock() {
+                            cached.mark_failed(msg.clone());
+                        }
+                        return Err(ControlError::new("subject_map_publish_failed", msg));
+                    }
                 }
                 let filtered = ipc::filter_and_page_catalog(snapshot, &params)?;
                 return serde_json::to_value(filtered)
@@ -398,33 +554,66 @@ impl RequestDispatcher for &ForeignControl {
                 let policy_mutating = matches!(
                     request,
                     ControlRequest::RulesImport { .. }
+                        | ControlRequest::RulesClear { .. }
                         | ControlRequest::RulesSetNetworkGate { .. }
                         | ControlRequest::RulesSetForwardProtection { .. }
+                        | ControlRequest::RulesSetOverBudgetFailClosed { .. }
                 );
-                let cached_items = if policy_mutating {
-                    self.cached_catalog
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let needs_subject_map_sync = matches!(
+                    request,
+                    ControlRequest::RulesImport { .. }
+                        | ControlRequest::RulesClear { .. }
+                        | ControlRequest::RulesSetNetworkGate { .. }
+                );
+                let live_attached = self.slot.acquire().core().is_some();
+                // For mutations that depend on subject_map, refetch the Android catalog
+                // BEFORE committing the policy to disk/VPP so a catalog fetch failure
+                // rejects cleanly without splitting disk, VPP, subject_map, and FORWARD hooks.
+                // Represent prefetched catalog as `Option` so a concurrent `detached -> attached`
+                // transition between the initial probe and `self.slot.acquire()` NEVER publishes
+                // an empty `Vec` over a live VPP `subject_map`.
+                let cached_items: Option<Vec<ipc::AppCatalogItem>> =
+                    if needs_subject_map_sync && live_attached {
+                        Some(self.prefetch_catalog_outside_locks()?)
+                    } else {
+                        None
+                    };
                 let is_explicit_forward_toggle =
                     matches!(request, ControlRequest::RulesSetForwardProtection { .. });
+                let (lease, cached_items) = self
+                    .acquire_slot_with_catalog_sync(cached_items, needs_subject_map_sync)?;
                 let (res, forward_sync) = {
-                    let lease = self.slot.acquire();
                     let store = lease.observation_store().to_path_buf();
                     let mut policy = self.policy.lock().map_err(|_| {
                         ControlError::new("internal_error", "Policy authority lock poisoned")
                     })?;
                     let prev_forward = policy.forward_protection_enabled();
+                    let prev_saved_revision = policy.saved_revision();
                     let mut ct_guard = self.ct_fastpath.lock().map_err(|_| {
                         ControlError::new(
                             "internal_error",
                             "CT fastpath coordinator lock poisoned",
                         )
                     })?;
-                    let res = match lease.core() {
+                    let is_committed = |reply: &Result<serde_json::Value, ControlError>,
+                                        saved_rev: u64| {
+                        reply.as_ref().ok().is_some_and(|v| {
+                            !matches!(
+                                v.get("stage").and_then(|s| s.as_str()),
+                                Some("prepare" | "transport")
+                            ) && v.get("result").and_then(|r| r.as_i64()) == Some(0)
+                                && v.get("save_error")
+                                    .and_then(|e| e.as_i64())
+                                    .unwrap_or(0)
+                                    == 0
+                                && v.get("compile_error")
+                                    .and_then(|e| e.as_i64())
+                                    .unwrap_or(0)
+                                    == 0
+                                && saved_rev != prev_saved_revision
+                        })
+                    };
+                    let (res, policy_committed) = match lease.core() {
                         Some(core) => {
                             let mut guard = core.lock().map_err(|_| {
                                 ControlError::new(
@@ -434,7 +623,7 @@ impl RequestDispatcher for &ForeignControl {
                             })?;
                             let mut apply_android_epoch =
                                 android_epoch_callback(self.owner, self.call);
-                            let res = {
+                            let mut res = {
                                 let apply_android_epoch_dyn: &mut dyn FnMut(u32) -> Result<(), String> =
                                     &mut apply_android_epoch;
                                 dispatch_management_with_ct_fastpath(
@@ -447,54 +636,67 @@ impl RequestDispatcher for &ForeignControl {
                                         .map(|coord| (coord, apply_android_epoch_dyn)),
                                 )
                             };
-                            let mutation_committed = res.as_ref().ok().is_some_and(|v| {
-                                !matches!(
-                                    v.get("stage").and_then(|s| s.as_str()),
-                                    Some("prepare" | "transport")
-                                ) && v.get("result").and_then(|r| r.as_i64()) == Some(0)
-                            });
-                            if policy_mutating && mutation_committed {
-                                let policy_known = policy.known_subject_map();
-                                let prioritized: std::collections::HashSet<u64> =
-                                    policy_known.keys().copied().collect();
-                                let (entries, mut subjects, uid_subjects, digest) =
-                                    product_core::vapi::build_subject_map_entries(
-                                        &cached_items,
-                                        &prioritized,
-                                    );
-                                subjects.extend(policy_known);
-                                guard.register_observation_subjects(subjects, uid_subjects);
-                                if !cached_items.is_empty()
-                                    && guard.subject_map_digest_changed(digest)
-                                {
-                                    let pub_res = if let Some(coord) = ct_guard.as_mut() {
-                                        coord.with_policy_swap(
-                                            &mut *guard,
-                                            &mut apply_android_epoch,
-                                            |vpp| {
-                                                vpp.publish_subject_map_entries(&entries, digest)
-                                            },
-                                        )
-                                    } else {
-                                        guard.publish_subject_map_entries(&entries, digest)
-                                    };
-                                    if let Err(err) = pub_res {
-                                        eprintln!(
-                                            "control IPC: policy-mutation subject_map republish failed: {err:?}"
+                            let committed = is_committed(&res, policy.saved_revision());
+                            if needs_subject_map_sync && committed {
+                                let items = match cached_items.as_deref() {
+                                    Some(items) => items,
+                                    None => {
+                                        let msg = "refusing to publish empty subject_map without synchronized Android catalog".to_string();
+                                        eprintln!("control IPC: {msg}");
+                                        if let Ok(mut cached) = self.cached_catalog.lock() {
+                                            cached.mark_failed(msg.clone());
+                                        }
+                                        res = Err(ControlError::new("catalog_sync_failed", msg));
+                                        &[]
+                                    }
+                                };
+                                if res.is_ok() {
+                                    let policy_known = policy.known_subject_map();
+                                    let prioritized: std::collections::HashSet<u64> =
+                                        policy_known.keys().copied().collect();
+                                    let (entries, mut subjects, uid_subjects, digest) =
+                                        product_core::vapi::build_subject_map_entries(
+                                            items,
+                                            &prioritized,
                                         );
+                                    subjects.extend(policy_known);
+                                    guard.register_observation_subjects(subjects, uid_subjects);
+                                    if guard.subject_map_digest_changed(digest) {
+                                        let pub_res = if let Some(coord) = ct_guard.as_mut() {
+                                            coord.with_policy_swap(
+                                                &mut *guard,
+                                                &mut apply_android_epoch,
+                                                |vpp| {
+                                                    vpp.publish_subject_map_entries(&entries, digest)
+                                                },
+                                            )
+                                        } else {
+                                            guard.publish_subject_map_entries(&entries, digest)
+                                        };
+                                        if let Err(err) = pub_res {
+                                            let msg = format!(
+                                                "policy-mutation subject_map republish failed: {err:?}"
+                                            );
+                                            eprintln!("control IPC: {msg}");
+                                            if let Ok(mut cached) = self.cached_catalog.lock() {
+                                                cached.mark_failed(msg.clone());
+                                            }
+                                            res = Err(ControlError::new(
+                                                "subject_map_publish_failed",
+                                                msg,
+                                            ));
+                                        }
                                     }
                                 }
                             }
-                            res
+                            (res, committed)
                         }
-                        None => dispatch_management(request, None, &mut policy, &store),
+                        None => {
+                            let res = dispatch_management(request, None, &mut policy, &store);
+                            let committed = is_committed(&res, policy.saved_revision());
+                            (res, committed)
+                        }
                     };
-                    let mutation_committed = res.as_ref().ok().is_some_and(|v| {
-                        !matches!(
-                            v.get("stage").and_then(|s| s.as_str()),
-                            Some("prepare" | "transport")
-                        ) && v.get("result").and_then(|r| r.as_i64()) == Some(0)
-                    });
                     let new_forward = policy.forward_protection_enabled();
                     let committed_rev = policy.saved_revision();
                     let cur_hook_state = self
@@ -503,7 +705,7 @@ impl RequestDispatcher for &ForeignControl {
                         .map(|g| g.clone())
                         .unwrap_or_default();
                     let expected_state = if new_forward { "active" } else { "disabled" };
-                    let needs_sync = mutation_committed
+                    let needs_sync = policy_committed
                         && (new_forward != prev_forward
                             || is_explicit_forward_toggle
                             || (policy_mutating
@@ -516,6 +718,7 @@ impl RequestDispatcher for &ForeignControl {
                     };
                     (res, sync_target)
                 };
+                drop(lease);
                 // All Rust locks (`policy`, `ct_fastpath`, `core`, `ActiveSessionSlot`) are
                 // released before acquiring `forward_hook_lock` and calling into Java
                 // `RuntimeService.dispatchControl`. Inside `forward_hook_lock`, always drive
@@ -729,7 +932,7 @@ pub unsafe extern "C" fn sakamoto_product_control_start(
         };
         let slot = ActiveSessionSlot::new(store_path);
         let ct_fastpath = Arc::new(Mutex::new(None));
-        let cached_catalog = Arc::new(Mutex::new(Vec::new()));
+        let cached_catalog = Arc::new(Mutex::new(CatalogCache::new()));
         let forward_hook_state = Arc::new(Mutex::new("inactive".to_string()));
         let forward_hook_lock = Arc::new(Mutex::new(()));
         let foreign = ForeignControl {
@@ -787,20 +990,30 @@ pub unsafe extern "C" fn sakamoto_product_control_server_prepare_session(
         }
         // Fetch installed Android app catalog BEFORE packet capture or
         // ObservationStore start so the very first packet has full subject_id
-        // resolution in both VPP and ObservationStore.
-        let initial_catalog = match fetch_android_catalog(server.owner, server.call, false) {
+        // resolution in both VPP and ObservationStore. Never swallow fetch
+        // or subject_map publish errors (C-P0-04).
+        let force_refresh = server
+            .cached_catalog
+            .lock()
+            .map(|c| c.needs_refetch())
+            .unwrap_or(true);
+        let initial_catalog = match fetch_android_catalog(server.owner, server.call, force_refresh) {
             Ok(snapshot) => {
                 if let Ok(mut cached) = server.cached_catalog.lock() {
-                    *cached = snapshot.items.clone();
+                    cached.mark_loaded(snapshot.items.clone());
                 }
-                Some(snapshot)
+                snapshot
             }
             Err(err) => {
-                eprintln!(
-                    "control IPC: pre-capture Android catalog fetch failed ({}): {}",
+                let msg = format!(
+                    "pre-capture Android catalog fetch failed ({}): {}",
                     err.code, err.message
                 );
-                None
+                eprintln!("control IPC: {msg}");
+                if let Ok(mut cached) = server.cached_catalog.lock() {
+                    cached.mark_failed(msg);
+                }
+                return ErrorCode::PolicyApplyFailed.raw();
             }
         };
         let forward_enabled = {
@@ -821,15 +1034,16 @@ pub unsafe extern "C" fn sakamoto_product_control_server_prepare_session(
             let prioritized: std::collections::HashSet<u64> =
                 policy_known.keys().copied().collect();
             core.register_observation_subjects(policy_known.into_iter().collect(), Vec::new());
-            if let Some(snapshot) = initial_catalog.as_ref() {
-                if let Err(err) = core.publish_subject_map_from_catalog_with_priority(
-                    &snapshot.items,
-                    &prioritized,
-                ) {
-                    eprintln!(
-                        "control IPC: pre-capture subject_map publish failed: {err:?}"
-                    );
+            if let Err(err) = core.publish_subject_map_from_catalog_with_priority(
+                &initial_catalog.items,
+                &prioritized,
+            ) {
+                let msg = format!("pre-capture subject_map publish failed: {err:?}");
+                eprintln!("control IPC: {msg}");
+                if let Ok(mut cached) = server.cached_catalog.lock() {
+                    cached.mark_failed(msg);
                 }
+                return err.raw();
             }
             policy.forward_protection_enabled()
         };
@@ -886,19 +1100,29 @@ pub unsafe extern "C" fn sakamoto_product_control_server_attach_session(
         };
         // Refresh cached installed Android catalog before acquiring server locks
         // (no-op publish if pre-capture prepare_session already published identical digest).
-        let initial_catalog = match fetch_android_catalog(server.owner, server.call, false) {
+        // Never swallow catalog fetch or subject_map publish failures (C-P0-04).
+        let force_refresh = server
+            .cached_catalog
+            .lock()
+            .map(|c| c.needs_refetch())
+            .unwrap_or(true);
+        let initial_catalog = match fetch_android_catalog(server.owner, server.call, force_refresh) {
             Ok(snapshot) => {
                 if let Ok(mut cached) = server.cached_catalog.lock() {
-                    *cached = snapshot.items.clone();
+                    cached.mark_loaded(snapshot.items.clone());
                 }
-                Some(snapshot)
+                snapshot
             }
             Err(err) => {
-                eprintln!(
-                    "control IPC: initial Android catalog fetch on attach failed ({}): {}",
+                let msg = format!(
+                    "initial Android catalog fetch on attach failed ({}): {}",
                     err.code, err.message
                 );
-                None
+                eprintln!("control IPC: {msg}");
+                if let Ok(mut cached) = server.cached_catalog.lock() {
+                    cached.mark_failed(msg);
+                }
+                return ErrorCode::PolicyApplyFailed.raw();
             }
         };
         // Synchronize canonical SKIMG002, subject_map, and DNS route config to
@@ -925,16 +1149,20 @@ pub unsafe extern "C" fn sakamoto_product_control_server_attach_session(
             let prioritized: std::collections::HashSet<u64> =
                 policy_known.keys().copied().collect();
             core.register_observation_subjects(policy_known.into_iter().collect(), Vec::new());
-            if let Some(snapshot) = initial_catalog.as_ref() {
-                let (entries, subjects, uid_subjects, digest) =
-                    product_core::vapi::build_subject_map_entries(&snapshot.items, &prioritized);
-                core.register_observation_subjects(subjects, uid_subjects);
-                if core.subject_map_digest_changed(digest) {
-                    if let Err(err) = core.publish_subject_map_entries(&entries, digest) {
-                        eprintln!(
-                            "control IPC: initial subject_map publish on attach failed: {err:?}"
-                        );
+            let (entries, subjects, uid_subjects, digest) =
+                product_core::vapi::build_subject_map_entries(
+                    &initial_catalog.items,
+                    &prioritized,
+                );
+            core.register_observation_subjects(subjects, uid_subjects);
+            if core.subject_map_digest_changed(digest) {
+                if let Err(err) = core.publish_subject_map_entries(&entries, digest) {
+                    let msg = format!("initial subject_map publish on attach failed: {err:?}");
+                    eprintln!("control IPC: {msg}");
+                    if let Ok(mut cached) = server.cached_catalog.lock() {
+                        cached.mark_failed(msg);
                     }
+                    return err.raw();
                 }
             }
             if let Some(coord) = ct_guard.as_mut() {
@@ -1011,6 +1239,114 @@ pub unsafe extern "C" fn sakamoto_product_control_server_detach_session(
             }
         }
     }));
+}
+
+/// Mark the cached Android application catalog stale (e.g. on
+/// `ACTION_PACKAGE_ADDED`/`REMOVED`/`REPLACED` broadcasts from SKM-36 Java
+/// `RuntimeService`). When `refresh_now != 0` and a live session is attached,
+/// synchronously refetches the catalog and republishes `subject_map` via
+/// `with_policy_swap`, returning any fetch or publish error instead of swallowing it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sakamoto_product_control_server_invalidate_app_catalog(
+    server: *mut ProductControlServer,
+    refresh_now: u8,
+) -> c_uint {
+    if server.is_null() {
+        return ErrorCode::InvalidArgument.raw();
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let server = unsafe { &*server };
+        if let Ok(mut cached) = server.cached_catalog.lock() {
+            cached.invalidate();
+        } else {
+            return ErrorCode::InternalError.raw();
+        }
+        if refresh_now == 0 || server.slot.acquire().core().is_none() {
+            return ErrorCode::Ok.raw();
+        }
+        let snapshot = match fetch_android_catalog(server.owner, server.call, true) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                let msg = format!(
+                    "package-change Android catalog refetch failed ({}): {}",
+                    err.code, err.message
+                );
+                eprintln!("control IPC: {msg}");
+                if let Ok(mut cached) = server.cached_catalog.lock() {
+                    cached.mark_failed(msg);
+                }
+                return ErrorCode::PolicyApplyFailed.raw();
+            }
+        };
+        let lease = server.slot.acquire();
+        let Some(core) = lease.core() else {
+            return ErrorCode::Ok.raw();
+        };
+        // Canonical lock order: policy -> ct_fastpath -> core.
+        // Mark cache loaded ONLY after all locks are acquired and subject_map is
+        // published (or digest confirmed unchanged); mark failed on any lock poison.
+        let policy_guard = match server.policy.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Ok(mut cached) = server.cached_catalog.lock() {
+                    cached.mark_failed("policy authority lock poisoned".into());
+                }
+                return ErrorCode::InternalError.raw();
+            }
+        };
+        let policy_known = policy_guard.known_subject_map();
+        let prioritized: std::collections::HashSet<u64> = policy_known.keys().copied().collect();
+        let (entries, mut subjects, uid_subjects, digest) =
+            product_core::vapi::build_subject_map_entries(&snapshot.items, &prioritized);
+        subjects.extend(policy_known);
+        let mut ct_guard = match server.ct_fastpath.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Ok(mut cached) = server.cached_catalog.lock() {
+                    cached.mark_failed("CT fastpath coordinator lock poisoned".into());
+                }
+                return ErrorCode::InternalError.raw();
+            }
+        };
+        let mut guard = match core.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Ok(mut cached) = server.cached_catalog.lock() {
+                    cached.mark_failed("Product Core session lock poisoned".into());
+                }
+                return ErrorCode::InternalError.raw();
+            }
+        };
+        guard.register_observation_subjects(subjects, uid_subjects);
+        if guard.subject_map_digest_changed(digest) {
+            let res = if let Some(coord) = ct_guard.as_mut() {
+                let mut apply_epoch = android_epoch_callback(server.owner, server.call);
+                coord.with_policy_swap(&mut *guard, &mut apply_epoch, |vpp| {
+                    vpp.publish_subject_map_entries(&entries, digest)
+                })
+            } else {
+                guard.publish_subject_map_entries(&entries, digest)
+            };
+            if let Err(err) = res {
+                let msg = format!("package-change subject_map publish failed: {err:?}");
+                eprintln!("control IPC: {msg}");
+                if let Ok(mut cached) = server.cached_catalog.lock() {
+                    cached.mark_failed(msg);
+                }
+                return err.raw();
+            }
+        }
+        drop(guard);
+        drop(ct_guard);
+        drop(policy_guard);
+        if let Ok(mut cached) = server.cached_catalog.lock() {
+            cached.mark_loaded(snapshot.items);
+        }
+        ErrorCode::Ok.raw()
+    })) {
+        Ok(code) => code,
+        Err(_) => ErrorCode::InternalError.raw(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1206,6 +1542,13 @@ fn project_android_status(
         ct_fastpath: None,
         forward_protection_enabled: None,
         forward_hook_state: None,
+        over_budget_fail_closed: None,
+        protection_degraded: None,
+        protection_degraded_summary: None,
+        queue_overflow_observed: None,
+        queue_overflow_count: None,
+        ct_fastpath_degraded: None,
+        reassembly_fail_closed_drops: None,
     };
     if let Some(live) = core_status {
         product_core::control::update_core_status(&mut target, live);
@@ -1793,6 +2136,13 @@ mod control_status_tests {
             ct_fastpath: None,
             forward_protection_enabled: None,
             forward_hook_state: None,
+            over_budget_fail_closed: None,
+            protection_degraded: None,
+            protection_degraded_summary: None,
+            queue_overflow_observed: None,
+            queue_overflow_count: None,
+            ct_fastpath_degraded: None,
+            reassembly_fail_closed_drops: None,
             error_code: None,
             error_message: None,
         };
@@ -1941,6 +2291,13 @@ mod control_status_tests {
             ct_fastpath: None,
             forward_protection_enabled: None,
             forward_hook_state: None,
+            over_budget_fail_closed: None,
+            protection_degraded: None,
+            protection_degraded_summary: None,
+            queue_overflow_observed: None,
+            queue_overflow_count: None,
+            ct_fastpath_degraded: None,
+            reassembly_fail_closed_drops: None,
             error_code: None,
             error_message: None,
         };
@@ -1967,7 +2324,7 @@ mod control_status_tests {
             slot: Arc::clone(&slot),
             policy: Arc::clone(&policy),
             ct_fastpath: Arc::new(Mutex::new(None)),
-            cached_catalog: Arc::new(Mutex::new(Vec::new())),
+            cached_catalog: Arc::new(Mutex::new(CatalogCache::new())),
             forward_hook_state: Arc::new(Mutex::new("inactive".into())),
             forward_hook_lock: Arc::new(Mutex::new(())),
         };
@@ -1989,7 +2346,7 @@ mod control_status_tests {
             slot: Arc::clone(&slot),
             policy: Arc::clone(&policy),
             ct_fastpath: Arc::new(Mutex::new(None)),
-            cached_catalog: Arc::new(Mutex::new(Vec::new())),
+            cached_catalog: Arc::new(Mutex::new(CatalogCache::new())),
             forward_hook_state: Arc::new(Mutex::new("inactive".into())),
             forward_hook_lock: Arc::new(Mutex::new(())),
         };
@@ -2073,6 +2430,13 @@ mod control_status_tests {
             ct_fastpath: None,
             forward_protection_enabled: None,
             forward_hook_state: None,
+            over_budget_fail_closed: None,
+            protection_degraded: None,
+            protection_degraded_summary: None,
+            queue_overflow_observed: None,
+            queue_overflow_count: None,
+            ct_fastpath_degraded: None,
+            reassembly_fail_closed_drops: None,
             error_code: None,
             error_message: None,
         };
@@ -2094,7 +2458,7 @@ mod control_status_tests {
             slot: Arc::clone(&slot),
             policy: Arc::clone(&policy),
             ct_fastpath: Arc::new(Mutex::new(None)),
-            cached_catalog: Arc::new(Mutex::new(Vec::new())),
+            cached_catalog: Arc::new(Mutex::new(CatalogCache::new())),
             forward_hook_state: Arc::new(Mutex::new("inactive".into())),
             forward_hook_lock: Arc::new(Mutex::new(())),
         };
@@ -2260,5 +2624,294 @@ mod control_status_tests {
         assert_eq!(entries_after[0].subject_ids[0], target_sid);
 
         let _ = std::fs::remove_dir_all(&policy_root);
+    }
+
+    #[test]
+    fn android_catalog_timeout_invalidation_and_subject_map_errors_never_swallowed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct MockCat {
+            catalog_calls: AtomicUsize,
+            last_refresh: AtomicBool,
+            fail_catalog: AtomicBool,
+        }
+
+        unsafe extern "C" fn mock_cat_cb(
+            owner: *mut std::ffi::c_void,
+            action: u32,
+            arg: u32,
+            _payload: ProductBytes,
+            reply: ControlReplySink,
+            sink_context: *mut std::ffi::c_void,
+        ) {
+            let st = unsafe { &*(owner as *const MockCat) };
+            let body = if action == 7 {
+                st.catalog_calls.fetch_add(1, Ordering::SeqCst);
+                st.last_refresh.store(arg != 0, Ordering::SeqCst);
+                if st.fail_catalog.load(Ordering::SeqCst) {
+                    r#"{"outcome":"error","error":{"code":"catalog_timeout","message":"PackageManager timed out"}}"#
+                        .to_string()
+                } else {
+                    let reply_obj = ipc::AppsCatalogReply {
+                        platform: ipc::Platform::Android,
+                        source: ipc::AppCatalogSource::PackageManager,
+                        revision: 1,
+                        generated_at_us: 1,
+                        stale: false,
+                        truncated: false,
+                        total: 1,
+                        items: vec![ipc::AppCatalogItem {
+                            subject: "android.app:com.example.chat".into(),
+                            subject_id: ipc::subject_id("android.app:com.example.chat"),
+                            kind: ipc::AppCatalogKind::App,
+                            label: "Chat".into(),
+                            package: Some("com.example.chat".into()),
+                            uid: 10123,
+                            user_id: Some(0),
+                            profile: None,
+                            available: true,
+                        }],
+                    };
+                    serde_json::json!({
+                        "outcome": "ok",
+                        "result": reply_obj,
+                    })
+                    .to_string()
+                }
+            } else {
+                r#"{"outcome":"ok","result":{"forward_hook_state":"disabled"}}"#.to_string()
+            };
+            unsafe {
+                reply(
+                    sink_context,
+                    ProductBytes {
+                        data: body.as_ptr(),
+                        length: body.len() as u32,
+                    },
+                );
+            }
+        }
+
+        // 1. Null-handle guard on invalidate_app_catalog FFI
+        let null_rc = unsafe {
+            sakamoto_product_control_server_invalidate_app_catalog(std::ptr::null_mut(), 1)
+        };
+        assert_eq!(null_rc, ErrorCode::InvalidArgument.raw());
+
+        // 2. Real ProductControlServer + disconnected ProductCoreHandle
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("skm35-cat-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = root.join("control.sock");
+        let obs_path = root.join("obs.json");
+
+        let mock = Box::new(MockCat {
+            catalog_calls: AtomicUsize::new(0),
+            last_refresh: AtomicBool::new(false),
+            fail_catalog: AtomicBool::new(true),
+        });
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let obs_str = obs_path.to_string_lossy().into_owned();
+        let server_ptr = unsafe {
+            sakamoto_product_control_start(
+                ProductBytes {
+                    data: sock_str.as_ptr(),
+                    length: sock_str.len() as u32,
+                },
+                ProductBytes {
+                    data: obs_str.as_ptr(),
+                    length: obs_str.len() as u32,
+                },
+                (&*mock as *const MockCat as *mut MockCat).cast(),
+                mock_cat_cb,
+            )
+        };
+        assert!(!server_ptr.is_null(), "control server must start");
+
+        let handle = Box::into_raw(Box::new(ProductCoreHandle {
+            generation: 5,
+            core: Arc::new(Mutex::new(ProductCore::disconnected_for_test(5))),
+        }));
+
+        // 2a. prepare_session MUST NOT swallow catalog timeout -> PolicyApplyFailed
+        let prep_rc = unsafe {
+            sakamoto_product_control_server_prepare_session(server_ptr, handle, 5)
+        };
+        assert_eq!(prep_rc, ErrorCode::PolicyApplyFailed.raw());
+        assert_eq!(mock.catalog_calls.load(Ordering::SeqCst), 1);
+
+        // 2b. attach_session MUST NOT swallow catalog timeout -> PolicyApplyFailed
+        let attach_rc = unsafe {
+            sakamoto_product_control_server_attach_session(
+                server_ptr,
+                handle,
+                5,
+                ProductBytes {
+                    data: std::ptr::null(),
+                    length: 0,
+                },
+            )
+        };
+        assert_eq!(attach_rc, ErrorCode::PolicyApplyFailed.raw());
+        assert_eq!(mock.catalog_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            mock.last_refresh.load(Ordering::SeqCst),
+            "retry after failed catalog fetch must pass refresh=true"
+        );
+
+        // 2c. invalidate_app_catalog(refresh_now=0) marks dirty & returns Ok
+        let inv_rc = unsafe {
+            sakamoto_product_control_server_invalidate_app_catalog(server_ptr, 0)
+        };
+        assert_eq!(inv_rc, ErrorCode::Ok.raw());
+
+        // 2d. Attach disconnected live core into slot and verify:
+        //     - invalidate_app_catalog(refresh_now=1) refetches catalog & fails on publish (never swallows!)
+        {
+            let srv = unsafe { &*server_ptr };
+            let h = unsafe { &*handle };
+            srv.slot.attach(Arc::clone(&h.core), 5, None);
+        }
+        mock.fail_catalog.store(false, Ordering::SeqCst);
+        let refresh_rc = unsafe {
+            sakamoto_product_control_server_invalidate_app_catalog(server_ptr, 1)
+        };
+        assert_eq!(
+            refresh_rc,
+            ErrorCode::StaleHandle.raw(),
+            "subject_map publish failure on disconnected core MUST propagate"
+        );
+        assert_eq!(mock.catalog_calls.load(Ordering::SeqCst), 3);
+
+        // 2e. ForeignControl::dispatch(AppsCatalog) propagates subject_map_publish_failed
+        //     and leaves cache dirty so subsequent calls retry.
+        {
+            let srv = unsafe { &*server_ptr };
+            let foreign = ForeignControl {
+                owner: srv.owner,
+                call: srv.call,
+                slot: Arc::clone(&srv.slot),
+                policy: Arc::clone(&srv.policy),
+                ct_fastpath: Arc::clone(&srv.ct_fastpath),
+                cached_catalog: Arc::clone(&srv.cached_catalog),
+                forward_hook_state: Arc::clone(&srv.forward_hook_state),
+                forward_hook_lock: Arc::clone(&srv.forward_hook_lock),
+            };
+            let err = (&foreign)
+                .dispatch(ipc::ControlRequest::AppsCatalog(
+                    ipc::AppsCatalogParams::default(),
+                ))
+                .expect_err("AppsCatalog must propagate subject_map_publish_failed");
+            assert_eq!(err.code, "subject_map_publish_failed");
+            assert!(
+                srv.cached_catalog.lock().unwrap().needs_refetch(),
+                "failed subject_map publish must keep catalog cache dirty for self-healing retry"
+            );
+
+            // 2f. Policy mutation needing subject_map (RulesClear) with failing catalog
+            //     refetch MUST reject BEFORE committing policy to disk (no split state!).
+            mock.fail_catalog.store(true, Ordering::SeqCst);
+            let rev_before = srv.policy.lock().unwrap().saved_revision();
+            let calls_before = mock.catalog_calls.load(Ordering::SeqCst);
+            let err_sync = (&foreign)
+                .dispatch(ipc::ControlRequest::RulesClear {
+                    expected_saved_revision: rev_before,
+                })
+                .expect_err("RulesClear must fail before commit when catalog refetch fails");
+            assert_eq!(err_sync.code, "catalog_sync_failed");
+            assert_eq!(mock.catalog_calls.load(Ordering::SeqCst), calls_before + 1);
+            assert_eq!(
+                srv.policy.lock().unwrap().saved_revision(),
+                rev_before,
+                "failed pre-commit catalog refetch MUST NOT advance saved_revision on disk"
+            );
+
+            // 2g. Pure switch toggle (RulesSetOverBudgetFailClosed) MUST NOT trigger
+            //     an unnecessary Android catalog refetch even while catalog is dirty.
+            let calls_before_toggle = mock.catalog_calls.load(Ordering::SeqCst);
+            let _ = (&foreign).dispatch(ipc::ControlRequest::RulesSetOverBudgetFailClosed {
+                expected_saved_revision: rev_before,
+                enabled: false,
+            });
+            assert_eq!(
+                mock.catalog_calls.load(Ordering::SeqCst),
+                calls_before_toggle,
+                "pure switch toggle must not require Android catalog refetch"
+            );
+
+            // 2g-bis. Detached -> attached TOCTOU race guard: when initial pre-lock probe
+            //         observed detached (`cached_items == None`) and a live session attached
+            //         before `self.slot.acquire()`:
+            //         (a) if catalog is dirty and refetch fails, reject with catalog_sync_failed
+            //             (never returning Some(vec![]) to overwrite live VPP subject_map);
+            //         (b) if refetch succeeds, return the live fetched catalog items;
+            //         (c) if cache is already fresh, reuse cached items without extra Java IPC.
+            mock.fail_catalog.store(true, Ordering::SeqCst);
+            let race_calls_before = mock.catalog_calls.load(Ordering::SeqCst);
+            let race_err = foreign
+                .acquire_slot_with_catalog_sync(None, true)
+                .err()
+                .expect("detached->attached race with failing catalog must return catalog_sync_failed");
+            assert_eq!(race_err.code, "catalog_sync_failed");
+            assert_eq!(mock.catalog_calls.load(Ordering::SeqCst), race_calls_before + 1);
+
+            mock.fail_catalog.store(false, Ordering::SeqCst);
+            let (race_lease, race_items) = foreign
+                .acquire_slot_with_catalog_sync(None, true)
+                .expect("detached->attached race must refetch live catalog before commit");
+            assert!(race_lease.core().is_some());
+            let items = race_items.expect("synced catalog must be Some");
+            assert_eq!(items.len(), 1, "must carry real fetched Android app, never empty Vec");
+            assert_eq!(items[0].subject, "android.app:com.example.chat");
+            drop(race_lease);
+
+            let calls_after_sync = mock.catalog_calls.load(Ordering::SeqCst);
+            let (fresh_lease, fresh_items) = foreign
+                .acquire_slot_with_catalog_sync(None, true)
+                .expect("fresh catalog cache should be reused across attach race");
+            assert!(fresh_lease.core().is_some());
+            assert_eq!(fresh_items.unwrap().len(), 1);
+            assert_eq!(
+                mock.catalog_calls.load(Ordering::SeqCst),
+                calls_after_sync,
+                "fresh cache reuse must avoid redundant Java catalog call"
+            );
+            drop(fresh_lease);
+
+            // 2h. overlay_policy_runtime_fields preserves datapath_degraded and folds in
+            //     host ct_fastpath.degraded_reason alongside forward_hook_state="degraded:..."
+            *srv.forward_hook_state.lock().unwrap() = "degraded:rc_1".into();
+            let mut st = ipc::ControlRuntimeStatus::stopped(
+                ipc::Platform::Android,
+                ipc::RuntimeProfile::Root,
+                5,
+            );
+            st.state = ipc::RuntimeState::Running;
+            st.protection_degraded = Some(true);
+            st.protection_degraded_summary = Some("datapath_degraded".into());
+            st.ct_fastpath = Some(ipc::CtFastpathStatus {
+                enabled: false,
+                slot_mask: 0,
+                epoch: 0,
+                max_epoch: 0,
+                degraded_reason: Some("slot_exhausted".into()),
+            });
+            enrich_android_status_forward(&mut st, &srv.policy, &srv.forward_hook_state);
+            assert_eq!(st.protection_degraded, Some(true));
+            assert_eq!(st.ct_fastpath_degraded, Some(true));
+            let sum = st.protection_degraded_summary.as_deref().unwrap_or("");
+            assert!(sum.contains("datapath_degraded"), "must preserve datapath_degraded: {sum}");
+            assert!(sum.contains("forward_hook_degraded"), "must report forward_hook_degraded: {sum}");
+            assert!(sum.contains("ct_fastpath_degraded"), "must fold host ct_fastpath_degraded: {sum}");
+        }
+
+        unsafe {
+            sakamoto_product_control_server_detach_session(server_ptr);
+            sakamoto_product_control_shutdown(server_ptr);
+            drop(Box::from_raw(handle));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

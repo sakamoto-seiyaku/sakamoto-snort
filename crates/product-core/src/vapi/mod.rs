@@ -52,6 +52,27 @@ impl ProductCore {
         }
     }
 
+    pub fn fail_closed_config(&mut self, enable: bool) -> Result<bool, ErrorCode> {
+        let Some(session) = self.session else {
+            return Err(ErrorCode::StaleHandle);
+        };
+        let mut active_enabled: u8 = 0;
+        let code = unsafe {
+            sakamoto_product_session_fail_closed_config(
+                session.as_ptr(),
+                self.generation,
+                u8::from(enable),
+                &mut active_enabled,
+            )
+        };
+        let err = ErrorCode::from_raw(code);
+        if err == ErrorCode::Ok {
+            Ok(active_enabled != 0)
+        } else {
+            Err(err)
+        }
+    }
+
     /// Atomically publish a `uid -> subject_id[1..=6]` table snapshot to VPP
     /// over `sakamoto_product_session_publish_subject_map` (which chunks by 64
     /// with `BEGIN`..`COMMIT`).

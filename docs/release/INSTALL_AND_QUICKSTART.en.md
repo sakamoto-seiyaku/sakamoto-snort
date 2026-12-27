@@ -172,7 +172,7 @@ If the UI is unresponsive or you need guaranteed zero-residue cleanup:
      ```bash
      sudo apt purge sakamoto-firewall
      ```
-     Removes the package and **permanently deletes** `/etc/default/sakamoto`, `/etc/ld.so.conf.d/sakamoto.conf`, `/var/lib/sakamoto`, and `/run/sakamoto`.
+     Removes the package and **permanently deletes** `/etc/default/sakamoto`, `/var/lib/sakamoto`, and `/run/sakamoto`.
 
 ---
 

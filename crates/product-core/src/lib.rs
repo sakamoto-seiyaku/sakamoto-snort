@@ -109,4 +109,92 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn status_and_control_runtime_decode_degradation_flags_and_overflow_count() {
+        let mut raw = ProductStatus::zeroed();
+        raw.abi_version = ABI_VERSION;
+        raw.api_version = API_VERSION;
+        raw.reserved = 9;
+        raw.reserved_flags = sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED
+            | sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED
+            | sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED
+            | sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_CT_FASTPATH_DEGRADED;
+        raw.reserved_tail = 42;
+        let status = Status::from_ffi(raw);
+        assert!(status.protection_degraded);
+        assert!(status.queue_overflow_observed);
+        assert!(status.over_budget_fail_closed);
+        assert!(status.ct_fastpath_degraded);
+        assert_eq!(status.queue_overflow_count, 42);
+        assert_eq!(status.reassembly_fail_closed_drops, 9);
+
+        let mut rt = sakamoto_control_ipc::ControlRuntimeStatus::stopped(
+            sakamoto_control_ipc::Platform::Linux,
+            sakamoto_control_ipc::RuntimeProfile::Root,
+            1,
+        );
+        control::update_core_status(&mut rt, &status);
+        assert_eq!(rt.over_budget_fail_closed, Some(true));
+        assert_eq!(rt.protection_degraded, Some(true));
+        assert_eq!(rt.queue_overflow_observed, Some(true));
+        assert_eq!(rt.queue_overflow_count, Some(42));
+        assert_eq!(rt.ct_fastpath_degraded, Some(true));
+        assert_eq!(rt.reassembly_fail_closed_drops, Some(9));
+        let summary = rt.protection_degraded_summary.as_deref().unwrap_or("");
+        assert!(summary.contains("42"));
+        assert!(summary.contains("ct_fastpath_degraded"));
+    }
+
+    #[test]
+    fn update_core_status_preserves_datapath_degraded_and_aggregates_host_signals() {
+        // Case 1: datapath reports protection_degraded (unknown cause) while forward_hook_state
+        // carries a "degraded:<detail>" reason -> BOTH reasons must appear in summary.
+        let mut raw = ProductStatus::zeroed();
+        raw.abi_version = ABI_VERSION;
+        raw.api_version = API_VERSION;
+        raw.reserved_flags =
+            sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED;
+        let status = Status::from_ffi(raw);
+
+        let mut rt = sakamoto_control_ipc::ControlRuntimeStatus::stopped(
+            sakamoto_control_ipc::Platform::Linux,
+            sakamoto_control_ipc::RuntimeProfile::LinuxHost,
+            1,
+        );
+        rt.forward_hook_state = Some("degraded:hook_failed".into());
+        control::update_core_status(&mut rt, &status);
+        assert_eq!(rt.protection_degraded, Some(true));
+        let summary = rt.protection_degraded_summary.as_deref().unwrap_or("");
+        assert!(
+            summary.contains("datapath_degraded") && summary.contains("forward_hook_degraded"),
+            "expected both datapath_degraded and forward_hook_degraded in summary, got: {summary}"
+        );
+
+        // Case 2: healthy datapath status, but host-side CtFastpathStatus has degraded_reason ->
+        // must aggregate into ct_fastpath_degraded + protection_degraded + summary.
+        let mut raw_ok = ProductStatus::zeroed();
+        raw_ok.abi_version = ABI_VERSION;
+        raw_ok.api_version = API_VERSION;
+        let status_ok = Status::from_ffi(raw_ok);
+        let mut rt_ct = sakamoto_control_ipc::ControlRuntimeStatus::stopped(
+            sakamoto_control_ipc::Platform::Linux,
+            sakamoto_control_ipc::RuntimeProfile::LinuxHost,
+            2,
+        );
+        rt_ct.ct_fastpath = Some(sakamoto_control_ipc::CtFastpathStatus {
+            enabled: false,
+            slot_mask: 0,
+            epoch: 0,
+            max_epoch: 0,
+            degraded_reason: Some("slot_exhausted".into()),
+        });
+        control::update_core_status(&mut rt_ct, &status_ok);
+        assert_eq!(rt_ct.ct_fastpath_degraded, Some(true));
+        assert_eq!(rt_ct.protection_degraded, Some(true));
+        assert!(rt_ct
+            .protection_degraded_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("ct_fastpath_degraded")));
+    }
 }

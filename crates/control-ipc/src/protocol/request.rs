@@ -59,6 +59,11 @@ pub enum ControlRequest {
         expected_saved_revision: u64,
         enabled: bool,
     },
+    #[serde(rename = "rules.set_over_budget_fail_closed")]
+    RulesSetOverBudgetFailClosed {
+        expected_saved_revision: u64,
+        enabled: bool,
+    },
     #[serde(rename = "observations.query")]
     Observations(#[serde(default)] ObservationsQueryParams),
     #[serde(rename = "observations.activity_page")]

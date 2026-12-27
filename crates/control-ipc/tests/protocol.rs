@@ -301,6 +301,7 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
                 dns_spec_applied: false,
                 dns_spec_digest: None,
                 forward_protection_enabled: false,
+                over_budget_fail_closed: true,
                 active_dns: Some(DnsEndpointState {
                     enabled: false,
                     address: None,
@@ -340,6 +341,7 @@ fn typed_rules_client_roundtrips_all_five_endpoints_and_conflict_receipts() {
                 dns_spec_applied: false,
                 dns_spec_digest: None,
                 forward_protection_enabled: false,
+                over_budget_fail_closed: true,
                 active_dns: None,
                 configuration: Some(RuleDocumentV2::empty()),
                 export_error: None,

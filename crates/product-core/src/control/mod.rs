@@ -62,6 +62,19 @@ pub fn update_core_status(target: &mut ControlRuntimeStatus, status: &Status) {
     target.policy_effective_rules = Some(status.policy_l4_rule_count);
     target.logical_hits = Some(status.policy_l4_match_records);
     target.actual_drops = Some(status.policy_drop_records);
+    target.over_budget_fail_closed = Some(status.over_budget_fail_closed);
+    target.queue_overflow_observed = Some(status.queue_overflow_observed);
+    target.queue_overflow_count = Some(status.queue_overflow_count);
+    target.ct_fastpath_degraded = Some(status.ct_fastpath_degraded);
+    target.reassembly_fail_closed_drops = Some(status.reassembly_fail_closed_drops);
+    // Clear any stale summary before recomputing from the fresh datapath status
+    // plus current host-side ct_fastpath and forward_hook_state.
+    target.protection_degraded_summary = None;
+    let datapath_degraded_hint = status.protection_degraded
+        && !status.queue_overflow_observed
+        && status.queue_overflow_count == 0
+        && !status.ct_fastpath_degraded;
+    sakamoto_control_ipc::recompute_protection_degraded(target, datapath_degraded_hint);
 }
 
 struct BoundedCountingWriter {
@@ -247,6 +260,7 @@ pub fn dispatch_management_with_ct_fastpath(
             | RulesClear { .. }
             | RulesSetNetworkGate { .. }
             | RulesSetForwardProtection { .. }
+            | RulesSetOverBudgetFailClosed { .. }
             | RulesSetDns { .. }
             | RulesSetDnsSpec { .. }
     );
@@ -372,6 +386,18 @@ fn dispatch_policy_request(
             enabled,
         } => {
             let reply = policy.set_forward_protection(
+                expected_saved_revision,
+                enabled,
+                core.as_deref_mut(),
+            );
+            serde_json::to_value(reply)
+                .map_err(|error| ControlError::new("internal_error", error.to_string()))
+        }
+        RulesSetOverBudgetFailClosed {
+            expected_saved_revision,
+            enabled,
+        } => {
+            let reply = policy.set_over_budget_fail_closed(
                 expected_saved_revision,
                 enabled,
                 core.as_deref_mut(),

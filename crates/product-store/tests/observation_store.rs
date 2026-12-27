@@ -105,9 +105,11 @@ fn missing_protocol_boundary_counts_only_provable_tail_and_reports_gap() {
     let mut invalid = r.clone(); invalid.sequence = 5; invalid.last_seen = 5;
     invalid.packets[0] = 6; invalid.bytes[0] = 360;
     invalid.attribution[0].protocol_set = 1;
-    assert_eq!(store.consume(&[invalid], 61_000_002).unwrap_err(), "observation_inconsistent_segment");
+    assert!(store.consume(&[invalid], 61_000_002).is_ok());
     assert_eq!(store.query()["protocol_windows"], unchanged);
     assert_eq!(store.query()["packets"], q["packets"]);
+    assert_eq!(store.query()["rejected"], 1);
+    assert_eq!(store.query()["coverage"]["gaps"], 2);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1127,7 +1129,13 @@ fn segment_context_cannot_change_without_boundary_or_partially_advance_views() {
             2 => bad.attribution[0].name = "latest name".into(),
             _ => bad.attribution[0].mode = 2,
         }
-        assert!(store.consume(&[bad], 63_000_000).is_err());
+        let rejected_before = store.query()["rejected"].as_u64().unwrap();
+        store.consume(&[bad], 63_000_000).unwrap();
+        assert_eq!(
+            store.query()["rejected"].as_u64().unwrap(),
+            rejected_before + 1,
+            "mutation {mutation} must be rejected without aborting batch"
+        );
         for field in [
             "packets",
             "bytes",

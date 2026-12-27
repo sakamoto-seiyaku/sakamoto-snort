@@ -417,6 +417,22 @@ fn permits_peer(peer_uid: u32, owner_uid: u32, endpoint_uid: u32, allowed: &[u32
     allowed.contains(&peer_uid) && (peer_uid == owner_uid || peer_uid == endpoint_uid)
 }
 
+fn encode_static_rejection_frame(code: &str, message: &str) -> Vec<u8> {
+    let mut framed = Vec::new();
+    let _ = crate::protocol::write_frame(
+        &mut framed,
+        &envelope(Err(ControlError::new(code, message))),
+    );
+    framed
+}
+
+fn try_write_rejection_nonblocking(mut stream: UnixStream, framed: &[u8]) {
+    if stream.set_nonblocking(true).is_ok() {
+        let _ = io::Write::write(&mut stream, framed);
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
 fn accept_loop(
     listeners: Vec<BoundSocket>,
     owner: u32,
@@ -425,6 +441,18 @@ fn accept_loop(
     health: Health,
     dispatch: Arc<Dispatcher>,
 ) -> bool {
+    let stopping_frame = encode_static_rejection_frame(
+        "server_stopping",
+        "control server is stopping",
+    );
+    let busy_frame = encode_static_rejection_frame(
+        "server_busy",
+        "control server at maximum concurrent clients",
+    );
+    let unauthorized_frame = encode_static_rejection_frame(
+        "unauthorized",
+        "peer UID is not allowed",
+    );
     let mut workers = Workers::new(stopping.clone());
     while !stopping.load(Ordering::Acquire) {
         workers.reap();
@@ -460,7 +488,20 @@ fn accept_loop(
                     continue;
                 }
             };
-            if workers.handles.len() == MAX_CLIENTS || stopping.load(Ordering::Acquire) {
+            workers.reap();
+            if stopping.load(Ordering::Acquire) {
+                try_write_rejection_nonblocking(stream, &stopping_frame);
+                continue;
+            }
+            if workers.handles.len() >= MAX_CLIENTS {
+                // Gracefully reject with a single non-blocking write of a pre-serialized
+                // frame so a slow/stalled peer can never block accept_loop.
+                let frame = if authorized {
+                    &busy_frame
+                } else {
+                    &unauthorized_frame
+                };
+                try_write_rejection_nonblocking(stream, frame);
                 continue;
             }
             let watch = match stream.try_clone() {
@@ -709,5 +750,74 @@ mod tests {
         assert!(!shutdown.recv_timeout(IO_TIMEOUT).unwrap());
         join.join().unwrap();
         assert!(exited.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn max_clients_gracefully_rejects_with_server_busy_and_recovers() {
+        use crate::transport::ClientError;
+        use crate::ControlClient;
+        use std::sync::Barrier;
+
+        let dir = std::env::temp_dir().join(format!("skm-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("c.sock");
+
+        let entered = Arc::new(Barrier::new(MAX_CLIENTS + 1));
+        let release = Arc::new(Barrier::new(MAX_CLIENTS + 1));
+        let entered_cb = entered.clone();
+        let release_cb = release.clone();
+        let gate_active = Arc::new(AtomicBool::new(true));
+        let gate_cb = gate_active.clone();
+
+        let owner = unsafe { geteuid() };
+        let mut server = ControlServer::bind(
+            &sock,
+            "test-busy",
+            &[owner],
+            move |req| match req {
+                ControlRequest::RulesExport => {
+                    if gate_cb.load(Ordering::Acquire) {
+                        entered_cb.wait();
+                        release_cb.wait();
+                    }
+                    Ok(serde_json::json!({"ok": true}))
+                }
+                _ => Ok(serde_json::json!({"ok": true})),
+            },
+        )
+        .unwrap();
+
+        let mut holders = Vec::with_capacity(MAX_CLIENTS);
+        for _ in 0..MAX_CLIENTS {
+            let path = sock.clone();
+            holders.push(thread::spawn(move || {
+                let client = ControlClient::new(&path);
+                let _ = client.rules_export();
+            }));
+        }
+        // Wait until all MAX_CLIENTS worker slots are actively occupied.
+        entered.wait();
+
+        // Next client must receive an explicit remote `server_busy` error, not EOF.
+        let overflow_client = ControlClient::new(&sock);
+        let busy_err = overflow_client.ping().expect_err("expected server_busy");
+        match busy_err {
+            ClientError::Remote { code, .. } => assert_eq!(code, "server_busy"),
+            other => panic!("expected ClientError::Remote(server_busy), got {other:?}"),
+        }
+
+        // Release all blocked workers and verify subsequent clients succeed.
+        gate_active.store(false, Ordering::Release);
+        release.wait();
+        for h in holders {
+            h.join().unwrap();
+        }
+        let health = overflow_client.ping().expect("server recovers after slots free");
+        assert_eq!(health.backend, "test-busy");
+
+        assert!(server.shutdown());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

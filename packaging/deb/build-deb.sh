@@ -117,7 +117,6 @@ install -d -m 0755 \
   "${PKG_ROOT}/usr/lib/sakamoto/vpp/share/vpp/api/plugins" \
   "${PKG_ROOT}/usr/lib/systemd/system" \
   "${PKG_ROOT}/etc/default" \
-  "${PKG_ROOT}/etc/ld.so.conf.d" \
   "${PKG_ROOT}/usr/share/applications" \
   "${PKG_ROOT}/usr/share/doc/sakamoto-firewall"
 
@@ -150,7 +149,7 @@ install -m 0644 "${HOST_ARTIFACT}/.sakamoto-product-artifact" \
 # Verify packaged VPP library hashes match vpp-libraries.sha256 before building .deb.
 (cd "${PKG_ROOT}/usr/lib/sakamoto/vpp/lib" && sha256sum -c --quiet "${PKG_ROOT}/usr/lib/sakamoto/vpp/vpp-libraries.sha256")
 
-# 3. Linux systemd unit, runtime helpers, default config, ldconfig, and desktop entry.
+# 3. Linux systemd unit, runtime helpers, default config, and desktop entry.
 install -m 0755 "${LINUX_SRC_DIR}/sakamoto-control-launch" \
   "${PKG_ROOT}/usr/libexec/sakamoto/sakamoto-control-launch"
 install -m 0755 "${LINUX_SRC_DIR}/sakamoto-vpp-start" \
@@ -164,8 +163,6 @@ install -m 0644 "${SYSTEMD_SRC_DIR}/sakamoto-control.service" \
   "${PKG_ROOT}/usr/lib/systemd/system/sakamoto-control.service"
 install -m 0644 "${LINUX_SRC_DIR}/sakamoto.default" \
   "${PKG_ROOT}/etc/default/sakamoto"
-install -m 0644 "${DEB_SRC_DIR}/sakamoto.ld.so.conf" \
-  "${PKG_ROOT}/etc/ld.so.conf.d/sakamoto.conf"
 install -m 0644 "${DEB_SRC_DIR}/io.sakamoto.firewall.desktop" \
   "${PKG_ROOT}/usr/share/applications/io.sakamoto.firewall.desktop"
 install -m 0644 "${REPO_ROOT}/docs/interfaces/CONTROL_IPC_CONTRACT.md" \
@@ -207,6 +204,14 @@ for path in sorted(pkg_root.rglob("*")):
             offenders.append(f"{path.relative_to(pkg_root)}: NEEDED [{lib}]")
 if offenders:
     sys.exit("build-deb.sh: forbidden C++ runtime dependency detected:\n" + "\n".join(offenders))
+
+host_bin = pkg_root / "usr/bin/sakamoto-product-core-host"
+host_dyn = subprocess.check_output(["readelf", "-Wd", "--", str(host_bin)], env=env, text=True)
+if not re.search(r"\(RUNPATH\)[^\[\n]*\[[^\]]*/usr/lib/sakamoto/vpp/lib[^\]]*\]", host_dyn):
+    sys.exit(
+        "build-deb.sh: /usr/bin/sakamoto-product-core-host missing private DT_RUNPATH "
+        "containing /usr/lib/sakamoto/vpp/lib (C-P1-09)"
+    )
 PY
 
 # Compute exact minimum libc6 version from all packaged ELFs (never below LIBC_MIN_FLOOR).
@@ -252,6 +257,7 @@ PY
 chmod 0644 "${PKG_ROOT}/DEBIAN/control"
 
 install -m 0644 "${DEB_SRC_DIR}/conffiles" "${PKG_ROOT}/DEBIAN/conffiles"
+install -m 0755 "${DEB_SRC_DIR}/preinst" "${PKG_ROOT}/DEBIAN/preinst"
 install -m 0755 "${DEB_SRC_DIR}/postinst" "${PKG_ROOT}/DEBIAN/postinst"
 install -m 0755 "${DEB_SRC_DIR}/prerm" "${PKG_ROOT}/DEBIAN/prerm"
 install -m 0755 "${DEB_SRC_DIR}/postrm" "${PKG_ROOT}/DEBIAN/postrm"

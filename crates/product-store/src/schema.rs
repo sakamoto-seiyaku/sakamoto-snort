@@ -18,6 +18,14 @@ impl ObservationStore {
         Self::open_mode(path, boot_count, false, Some(uid_map))
     }
 
+    pub fn open_with_boot_count_and_subjects(
+        path: &Path,
+        boot_count: Option<u32>,
+        uid_map: &HashMap<u32, String>,
+    ) -> Result<Self, String> {
+        Self::open_with_subjects(path, boot_count, uid_map)
+    }
+
     #[cfg(feature = "test-fault-hooks")]
     pub fn open_with_clock_reconcile_for_test(
         path: &Path,
@@ -86,7 +94,14 @@ impl ObservationStore {
         } else if saved {
             Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         } else { Connection::open(&database) }.map_err(|e| e.to_string())?;
-        db.busy_timeout(Duration::ZERO).map_err(|e| e.to_string())?;
+        // Read-only views allow a brief busy timeout to absorb concurrent writer
+        // migration/checkpoint locks; live writers remain strictly non-blocking.
+        let busy_wait = if saved {
+            Duration::from_millis(100)
+        } else {
+            Duration::ZERO
+        };
+        db.busy_timeout(busy_wait).map_err(|e| e.to_string())?;
         if !saved || !database_exists { db.execute_batch(
             "PRAGMA page_size=4096; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;
             PRAGMA synchronous=FULL; PRAGMA auto_vacuum=FULL; PRAGMA cache_spill=OFF;
@@ -99,7 +114,13 @@ impl ObservationStore {
         let page_size: i64 = db
             .query_row("PRAGMA page_size", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
-        let oversized: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM observation WHERE length(key)>192 OR length(value)>4096)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let oversized: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM observation WHERE length(CAST(key AS BLOB))>192 OR (kind IN (1, 2) AND length(CAST(value AS BLOB))>8192) OR (kind NOT IN (1, 2) AND length(CAST(value AS BLOB))>4096))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         if page_size != 4096 || oversized {
             return Err("observation_store_bounds".into());
         }

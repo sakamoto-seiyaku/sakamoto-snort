@@ -507,7 +507,12 @@ export SAKAMOTO_PRODUCT_VAPI_LIBRARY_DIR="$vpp_lib"
 export SAKAMOTO_PRODUCT_VAPI_GENERATED_DIR="$generated_vapi_dir"
 export SAKAMOTO_PRODUCT_VAPI_REQUIRED=1
 export CARGO_TARGET_DIR="$host_cargo_target_dir"
-cargo build --locked --offline --release -p sakamoto-product-host --bin sakamoto-product-core-host
+# Embed private ELF DT_RUNPATH so /usr/bin/sakamoto-product-core-host and the
+# staged artifact resolve private VPP shared libraries without polluting global
+# /etc/ld.so.conf.d or requiring LD_LIBRARY_PATH (C-P1-09).
+env -u CARGO_ENCODED_RUSTFLAGS \
+  RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,--enable-new-dtags -C link-arg=-Wl,-rpath,\$ORIGIN/../lib:/usr/lib/sakamoto/vpp/lib" \
+  cargo build --locked --offline --release -p sakamoto-product-host --bin sakamoto-product-core-host
 install -m 0755 "$CARGO_TARGET_DIR/release/sakamoto-product-core-host" \
   "$staging_root/bin/sakamoto-product-core-host"
 

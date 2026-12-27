@@ -309,7 +309,38 @@ pub fn format_linux_subject(prefix: &str, raw_id: &str) -> Option<(String, u64)>
 
 /// Atomically write the `exe_path\tsubject\n` table consumed by C
 /// `product_linux_sock_diag` with strict `0600` permissions + `fsync` + `rename`.
+/// Idempotent: if the target file already exists as a regular non-symlink file
+/// with identical bytes, skip rewriting so mtime/inode stay untouched and C
+/// `sock_diag` does not flush its active cache on read-only `apps.catalog` queries.
 pub fn write_exe_subject_map_file(path: &Path, entries: &[(String, String)]) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut payload = String::new();
+    for (exe, subject) in entries.iter().take(MAX_EXE_MAP_ENTRIES) {
+        if !exe.starts_with('/')
+            || exe.len() > MAX_EXE_PATH_BYTES
+            || subject.len() > MAX_SUBJECT_BYTES
+            || exe.contains('\t')
+            || exe.contains('\n')
+            || exe.contains('\r')
+            || subject.contains('\t')
+            || subject.contains('\n')
+            || subject.contains('\r')
+        {
+            continue;
+        }
+        let _ = writeln!(payload, "{exe}\t{subject}");
+    }
+    let payload_bytes = payload.as_bytes();
+    if let Ok(existing) = read_regular_file_bounded(
+        path,
+        (payload_bytes.len() as u64).saturating_add(1),
+        &[],
+    ) {
+        if existing == payload_bytes {
+            return Ok(());
+        }
+    }
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
@@ -327,21 +358,8 @@ pub fn write_exe_subject_map_file(path: &Path, entries: &[(String, String)]) -> 
         .open(&tmp_path)
         .map_err(|e| format!("open {}: {e}", tmp_path.display()))?;
     let write_res = (|| -> Result<(), String> {
-        for (exe, subject) in entries.iter().take(MAX_EXE_MAP_ENTRIES) {
-            if !exe.starts_with('/')
-                || exe.len() > MAX_EXE_PATH_BYTES
-                || subject.len() > MAX_SUBJECT_BYTES
-                || exe.contains('\t')
-                || exe.contains('\n')
-                || exe.contains('\r')
-                || subject.contains('\t')
-                || subject.contains('\n')
-                || subject.contains('\r')
-            {
-                continue;
-            }
-            writeln!(file, "{exe}\t{subject}").map_err(|e| format!("write: {e}"))?;
-        }
+        file.write_all(payload_bytes)
+            .map_err(|e| format!("write: {e}"))?;
         file.sync_all().map_err(|e| format!("sync_all: {e}"))?;
         fs::rename(&tmp_path, path).map_err(|e| format!("rename: {e}"))?;
         Ok(())
@@ -443,8 +461,10 @@ fn scan_catalog(paths: &LinuxCatalogPaths) -> Result<ScanResult, String> {
     }
 
     // 3. User desktop entries (~/.local/share/applications) LAST, opened step-by-step
-    //    with openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) + fstat ownership verification;
-    //    user entries may ONLY map executables inside that user's own $HOME prefix.
+    //    with openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) + fstat ownership verification.
+    //    User .desktop files are untrusted display metadata ONLY: they NEVER write into
+    //    the privileged `exe_map` (`linux-exe-map.tsv`), NEVER override system-registered
+    //    subjects, and NEVER honor forged `X-Flatpak`/`X-SnapInstanceName` fields.
     if paths.scan_user_desktop_dirs {
         let mut user_home_count = 0usize;
         for acct in &accounts {
@@ -461,11 +481,9 @@ fn scan_catalog(paths: &LinuxCatalogPaths) -> Result<ScanResult, String> {
             if let Some(dir_fd) = open_user_applications_dirfd(home, acct.item.uid) {
                 scan_user_desktop_dir_fd(
                     dir_fd,
-                    home,
                     acct.item.uid,
                     &mut items,
                     &mut seen_subjects,
-                    &mut exe_map,
                     &mut truncated,
                 );
             }
@@ -512,18 +530,6 @@ fn subject_sort_rank(subject: &str) -> u8 {
     } else {
         2
     }
-}
-
-fn is_system_protected_path(path: &str) -> bool {
-    path.starts_with("/usr/")
-        || path.starts_with("/bin/")
-        || path.starts_with("/sbin/")
-        || path.starts_with("/lib/")
-        || path.starts_with("/lib64/")
-        || path.starts_with("/opt/")
-        || path.starts_with("/snap/")
-        || path.starts_with("/var/lib/flatpak/")
-        || path.starts_with("/var/lib/snapd/")
 }
 
 fn is_trusted_system_bin_path(path: &str) -> bool {
@@ -639,11 +645,9 @@ fn read_regular_file_at_bounded(
 
 fn scan_user_desktop_dir_fd(
     dir_fd: OwnedFd,
-    home: &Path,
     expected_uid: u32,
     items: &mut Vec<AppCatalogItem>,
     seen_subjects: &mut HashSet<String>,
-    exe_map: &mut BTreeMap<String, String>,
     truncated: &mut bool,
 ) {
     let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -706,22 +710,13 @@ fn scan_user_desktop_dir_fd(
         let Some(parsed) = parse_desktop_entry(stem, text, false) else {
             continue;
         };
-        // User .desktop entries may NEVER map system binaries, traverse via `..`, or overwrite
-        // existing entries; only executables strictly inside this user's own $HOME are eligible.
-        for exe in parsed.exe_hints {
-            let exe_path = Path::new(&exe);
-            let has_parent_dir = exe_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir));
-            if !has_parent_dir && exe_path.starts_with(home) && !is_system_protected_path(&exe) {
-                exe_map
-                    .entry(exe)
-                    .or_insert_with(|| parsed.item.subject.clone());
-            }
+        // Guard against overriding any system-registered subject (or duplicate user subject).
+        // User .desktop entries are NEVER permitted to populate the privileged `exe_map`.
+        if seen_subjects.contains(&parsed.item.subject) {
+            continue;
         }
-        if seen_subjects.insert(parsed.item.subject.clone()) {
-            items.push(parsed.item);
-        }
+        seen_subjects.insert(parsed.item.subject.clone());
+        items.push(parsed.item);
     }
 }
 
@@ -851,7 +846,7 @@ struct ParsedDesktopEntry {
 fn parse_desktop_entry(
     stem: &str,
     text: &str,
-    allow_system_bin_resolve: bool,
+    trusted_system: bool,
 ) -> Option<ParsedDesktopEntry> {
     let mut in_section = false;
     let mut entry_type: Option<&str> = None;
@@ -896,12 +891,12 @@ fn parse_desktop_entry(
                     exec_val = Some(value);
                 }
             }
-            "X-Flatpak" => {
+            "X-Flatpak" if trusted_system => {
                 if !value.is_empty() {
                     x_flatpak = Some(value);
                 }
             }
-            "X-SnapInstanceName" => {
+            "X-SnapInstanceName" if trusted_system => {
                 if !value.is_empty() {
                     x_snap = Some(value);
                 }
@@ -922,13 +917,19 @@ fn parse_desktop_entry(
     }
     let exec_str = exec_val?;
 
-    let raw_id = x_flatpak
-        .or(x_snap)
-        .unwrap_or(stem);
+    let raw_id = if trusted_system {
+        x_flatpak.or(x_snap).unwrap_or(stem)
+    } else {
+        stem
+    };
     let (subject, sid) = format_linux_subject("linux.app:", raw_id)?;
     let label = truncate_chars(name.unwrap_or(raw_id), MAX_LABEL_CHARS);
     let package = Some(truncate_chars(raw_id, MAX_LABEL_CHARS));
-    let exe_hints = extract_exec_path_hints(exec_str, allow_system_bin_resolve);
+    let exe_hints = if trusted_system {
+        extract_exec_path_hints(exec_str, true)
+    } else {
+        Vec::new()
+    };
 
     Some(ParsedDesktopEntry {
         item: AppCatalogItem {
@@ -1695,7 +1696,7 @@ mod tests {
 
         // Exe path map:
         // - skips generic wrappers (/usr/bin/flatpak)
-        // - maps trusted system executables & user's own $HOME binaries
+        // - maps ONLY trusted system executables (NEVER user .desktop binaries!)
         // - REFUSES user .desktop poisoning of system paths (/usr/bin/curl, /usr/lib/chromium/chromium)!
         let exe_map = cat.exe_subject_map();
         assert!(
@@ -1703,11 +1704,8 @@ mod tests {
             "{exe_map:?}"
         );
         assert!(
-            exe_map.contains(&(
-                alice_private_bin.to_string_lossy().into_owned(),
-                "linux.app:code-insiders".into()
-            )),
-            "{exe_map:?}"
+            !exe_map.iter().any(|(exe, _)| exe == &alice_private_bin.to_string_lossy()),
+            "user .desktop MUST NEVER write even $HOME binaries into privileged exe_map: {exe_map:?}"
         );
         assert!(
             exe_map.contains(&("/usr/sbin/nginx".into(), "linux.svc:nginx.service".into())),
@@ -1851,6 +1849,141 @@ mod tests {
             !exe_map.iter().any(|(exe, _)| exe == &traversal_exec),
             "Exec with `..` parent traversal MUST NOT enter global exe_map: {exe_map:?}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_desktop_cannot_forge_flatpak_snap_or_override_system_and_exe_map_write_is_idempotent() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_dir("user-anti-forgery-and-idempotent");
+        let sys_apps = root.join("usr-share-applications");
+        let alice_home = root.join("home/alice");
+        let alice_apps = alice_home.join(".local/share/applications");
+        fs::create_dir_all(&sys_apps).unwrap();
+        fs::create_dir_all(&alice_apps).unwrap();
+
+        // System trusted chromium entry
+        fs::write(
+            sys_apps.join("chromium.desktop"),
+            "[Desktop Entry]\nType=Application\nName=System Chromium\nExec=/usr/lib/chromium/chromium %U\n",
+        )
+        .unwrap();
+
+        // User attempts:
+        // 1) Override system `chromium`
+        fs::write(
+            alice_apps.join("chromium.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Evil Chromium\nExec={}/bin/evil\n",
+                alice_home.display()
+            ),
+        )
+        .unwrap();
+        // 2) Forge X-Flatpak and X-SnapInstanceName
+        fs::write(
+            alice_apps.join("spoof-flatpak.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Fake Firefox\nX-Flatpak=org.mozilla.firefox\nExec={}/bin/fake-ff\n",
+                alice_home.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            alice_apps.join("spoof-snap.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Fake Signal\nX-SnapInstanceName=signal-desktop\nExec={}/bin/fake-sig\n",
+                alice_home.display()
+            ),
+        )
+        .unwrap();
+        // 3) Oversized .desktop file (> MAX_ENTRY_FILE_BYTES)
+        let big = format!(
+            "[Desktop Entry]\nType=Application\nName=Huge\nExec=/bin/true\n# {}\n",
+            "x".repeat((MAX_ENTRY_FILE_BYTES as usize) + 128)
+        );
+        fs::write(alice_apps.join("huge.desktop"), big).unwrap();
+
+        let test_uid = unsafe { libc::geteuid() };
+        let alice_uid = if (1000..65534).contains(&test_uid) {
+            test_uid
+        } else {
+            1000
+        };
+        let passwd_path = root.join("passwd");
+        fs::write(
+            &passwd_path,
+            format!(
+                "alice:x:{alice_uid}:{alice_uid}:Alice:{}:/bin/bash\n",
+                alice_home.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cat = LinuxAppCatalog::with_paths(LinuxCatalogPaths {
+            passwd_path,
+            desktop_dirs: vec![DesktopScanDir {
+                path: sys_apps,
+                allowed_symlink_prefixes: Vec::new(),
+            }],
+            systemd_dirs: Vec::new(),
+            scan_user_desktop_dirs: true,
+        });
+        let reply = cat.query(&AppsCatalogParams::default()).unwrap();
+
+        // System chromium kept intact (not overwritten by user desktop entry)
+        let chrom = reply
+            .items
+            .iter()
+            .find(|i| i.subject == "linux.app:chromium")
+            .expect("system chromium must remain");
+        assert_eq!(chrom.label, "System Chromium");
+
+        // Forged X-Flatpak / X-SnapInstanceName MUST NOT take effect
+        assert!(
+            !reply
+                .items
+                .iter()
+                .any(|i| i.subject == "linux.app:org.mozilla.firefox"
+                    || i.subject == "linux.app:signal-desktop"),
+            "user .desktop MUST NOT forge X-Flatpak/X-SnapInstanceName: {:?}",
+            reply.items
+        );
+        let spoof_fp = reply
+            .items
+            .iter()
+            .find(|i| i.subject == "linux.app:spoof-flatpak")
+            .expect("untrusted desktop falls back to filename stem");
+        assert_ne!(spoof_fp.profile.as_deref(), Some("flatpak"));
+        // Oversized file rejected
+        assert!(!reply.items.iter().any(|i| i.subject == "linux.app:huge"));
+
+        // Privileged exe_map contains ONLY trusted system chromium (zero user entries)
+        let exe_map = cat.exe_subject_map();
+        assert_eq!(
+            exe_map,
+            vec![("/usr/lib/chromium/chromium".to_string(), "linux.app:chromium".to_string())]
+        );
+
+        // Idempotent write: second write with identical content preserves inode & mtime.
+        let exe_tsv = root.join("linux-exe-map.tsv");
+        write_exe_subject_map_file(&exe_tsv, &exe_map).unwrap();
+        let m1 = fs::metadata(&exe_tsv).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_exe_subject_map_file(&exe_tsv, &exe_map).unwrap();
+        let m2 = fs::metadata(&exe_tsv).unwrap();
+        assert_eq!(m1.ino(), m2.ino(), "identical exe_map write MUST NOT recreate file");
+        assert_eq!(m1.mtime(), m2.mtime());
+        assert_eq!(m1.mtime_nsec(), m2.mtime_nsec());
+
+        // Modified content DOES atomically replace the file.
+        let exe_map_v2 = vec![
+            ("/usr/lib/chromium/chromium".to_string(), "linux.app:chromium".to_string()),
+            ("/usr/bin/firefox".to_string(), "linux.app:firefox".to_string()),
+        ];
+        write_exe_subject_map_file(&exe_tsv, &exe_map_v2).unwrap();
+        let content = fs::read_to_string(&exe_tsv).unwrap();
+        assert!(content.contains("/usr/bin/firefox\tlinux.app:firefox\n"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -256,7 +256,7 @@ fn classify_vpp_receipt(
 
 /// Strongly typed VPP receipt returned by `rules.export` and `rules.import`
 /// when `stage == "vpp"`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RulesVppDocumentReply {
     #[serde(default)]
     pub generation: u64,
@@ -290,10 +290,42 @@ pub struct RulesVppDocumentReply {
     pub dns_spec_digest: Option<String>,
     #[serde(default)]
     pub forward_protection_enabled: bool,
+    #[serde(default = "default_true")]
+    pub over_budget_fail_closed: bool,
     #[serde(default)]
     pub configuration: Option<RuleDocumentV2>,
     #[serde(default)]
     pub export_error: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for RulesVppDocumentReply {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            saved_revision: 0,
+            active_revision: 0,
+            result: 0,
+            save_error: 0,
+            compile_error: 0,
+            error_index: 0,
+            compiler_status: 0,
+            active_versions: Vec::new(),
+            dns: None,
+            active_dns: None,
+            dns_spec: None,
+            dns_assoc_enforcement_enabled: false,
+            dns_spec_applied: false,
+            dns_spec_digest: None,
+            forward_protection_enabled: false,
+            over_budget_fail_closed: true,
+            configuration: None,
+            export_error: None,
+        }
+    }
 }
 
 const fn default_error_index() -> u32 {
@@ -437,7 +469,7 @@ impl Serialize for RulesDocumentReply {
                 map.end()
             }
             Self::Vpp(vpp) => {
-                let len = 15
+                let len = 16
                     + usize::from(vpp.dns_spec.is_some())
                     + usize::from(vpp.dns_spec_digest.is_some())
                     + usize::from(vpp.dns_assoc_enforcement_enabled)
@@ -474,6 +506,7 @@ impl Serialize for RulesDocumentReply {
                         &vpp.forward_protection_enabled,
                     )?;
                 }
+                map.serialize_entry("over_budget_fail_closed", &vpp.over_budget_fail_closed)?;
                 map.serialize_entry("configuration", &vpp.configuration)?;
                 map.serialize_entry("export_error", &vpp.export_error)?;
                 map.end()
@@ -637,3 +670,4 @@ pub type RulesClearReply = RulesMutationReply;
 pub type RulesSetDnsReply = RulesMutationReply;
 pub type RulesSetNetworkGateReply = RulesMutationReply;
 pub type RulesSetForwardProtectionReply = RulesMutationReply;
+pub type RulesSetOverBudgetFailClosedReply = RulesMutationReply;

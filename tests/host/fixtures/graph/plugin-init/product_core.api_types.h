@@ -61,6 +61,7 @@ typedef struct {
   u8 policy_snapshot_identity[96];
   uint32_t runtime_health_flags;
   uint64_t queue_overflow_count;
+  uint64_t reassembly_fail_closed_drops;
 } vl_api_product_core_status_reply_t;
 typedef struct { int unused; } vl_api_product_core_status_t;
 typedef struct {
@@ -174,6 +175,7 @@ typedef struct {
   u64 policy_l4_last_evaluation_probe_key;
   uint32_t runtime_health_flags;
   uint64_t queue_overflow_count;
+  uint64_t reassembly_fail_closed_drops;
 } vl_api_product_core_diagnostics_reply_t;
 typedef struct { int unused; } vl_api_product_core_diagnostics_t;
 typedef struct {

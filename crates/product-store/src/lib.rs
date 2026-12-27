@@ -811,6 +811,8 @@ struct DnsStored {
     received_us: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     received_clock: Option<ReceiptClock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
 }
 
 fn identity_key(record: &FlowRecord) -> String {
@@ -923,6 +925,10 @@ fn rule_interpretation(
         "conditions": {"status": "unavailable", "reason": "matching_source_unavailable"}})
 }
 
+const MAX_KEY_BYTES: usize = 192;
+const MAX_ROW_VALUE_BYTES: usize = 4096;
+const MAX_BASELINE_ROW_VALUE_BYTES: usize = 8192;
+
 fn put_row(
     statement: &mut rusqlite::Statement<'_>,
     kind: i32,
@@ -930,9 +936,8 @@ fn put_row(
     value: &impl Serialize,
 ) -> Result<(), String> {
     let bytes = if matches!(kind, 1 | 2) {
-        // Flow detail rows keep the existing 4096-byte ceiling, including
-        // maximum names and recognition. Only the stored representation is
-        // compact; normal/query JSON still exposes named result fields.
+        // Flow detail / baseline rows use an 8192-byte ceiling (expanded from 4096B
+        // to accommodate rich target_names, recognition sequences, and long subjects).
         let mut row = serde_json::to_value(value).map_err(|e| e.to_string())?;
         if let Some(sequence) = row.pointer_mut("/record/recognition/sequence")
             .and_then(serde_json::Value::as_array_mut) {
@@ -944,7 +949,12 @@ fn put_row(
     } else {
         serde_json::to_vec(value).map_err(|e| e.to_string())?
     };
-    if key.len() > 192 || bytes.len() > 4096 {
+    let value_limit = if matches!(kind, 1 | 2) {
+        MAX_BASELINE_ROW_VALUE_BYTES
+    } else {
+        MAX_ROW_VALUE_BYTES
+    };
+    if key.len() > MAX_KEY_BYTES || bytes.len() > value_limit {
         return Err("observation_row_capacity".into());
     }
     statement
@@ -971,7 +981,7 @@ fn put_or_delete<T: Serialize>(
 
 pub struct ObservationStore {
     path: PathBuf,
-    _lock: File,
+    _lock: Option<File>,
     db: Connection,
     state: State,
     committed: Metadata,

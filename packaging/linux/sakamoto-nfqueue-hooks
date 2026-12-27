@@ -626,12 +626,121 @@ nft_usable() {
   command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1
 }
 
+# Probe an iptables/ip6tables table without conflating xtables lock contention
+# with genuinely absent kernel/IPv6 support.
+# Return codes:
+#   0 = usable
+#   1 = tool missing or IPv6/table genuinely unsupported by kernel
+#   2 = transient/fatal error (xtables lock contention, EPERM, unknown failure)
+ipt_table_probe_state() {
+  local tool="$1"
+  local table="${2:-mangle}"
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    return 1
+  fi
+  local err=""
+  local rc=0
+  err="$("$tool" -w 5 -t "$table" -L INPUT 2>&1 >/dev/null)" || rc=$?
+  if (( rc == 0 )); then
+    return 0
+  fi
+  # Exit code 4 is XTABLES_LOCK_BUSY / resource problem; also match common lock messages.
+  if (( rc == 4 )) || [[ "$err" == *"xtables lock"* || "$err" == *"Another app is currently holding"* || "$err" == *"resource temporarily unavailable"* || "$err" == *"Could not acquire"* ]]; then
+    echo "sakamoto-nfqueue-hooks: ${tool} (${table}) lock contention/timeout (rc=${rc}): ${err}" >&2
+    return 2
+  fi
+  # Explicit permission errors MUST fail loudly and NEVER be misclassified as missing IPv6.
+  if [[ "$err" == *"Permission denied"* || "$err" == *"Operation not permitted"* || "$err" == *"you must be root"* ]]; then
+    echo "sakamoto-nfqueue-hooks: ${tool} (${table}) permission error (rc=${rc}): ${err}" >&2
+    return 2
+  fi
+  # Distinguish genuine kernel table/protocol/module absence from operational errors
+  # for both iptables (e.g. pure nftables hosts) and ip6tables (IPv4-only hosts).
+  if [[ "$err" == *"Table does not exist"* \
+    || "$err" == *"Protocol not supported"* \
+    || "$err" == *"Address family not supported"* \
+    || "$err" == *"Module ip_tables not found"* \
+    || "$err" == *"Module ip6_tables not found"* \
+    || "$err" == *"not supported"* ]]; then
+    return 1
+  fi
+  if [[ "$tool" == "ip6tables" ]]; then
+    if [[ "$err" == *"ip6_tables"* \
+      || "$err" == *"IPv6 is disabled"* \
+      || ( -d /proc/net && ! -e /proc/net/if_inet6 ) ]]; then
+      return 1
+    fi
+  fi
+  echo "sakamoto-nfqueue-hooks: ${tool} (${table}) probe failed (rc=${rc}): ${err}" >&2
+  return 2
+}
+
+# Three-state chain existence probe: 0=exists, 1=absent, 2=lock timeout/permission/error.
+ipt_check_chain() {
+  local tool="$1"
+  local table="$2"
+  local chain="$3"
+  local err="" rc=0
+  if err="$("$tool" -w 5 -t "$table" -L "$chain" 2>&1 >/dev/null)"; then
+    return 0
+  else
+    rc=$?
+  fi
+  if (( rc == 4 )) || [[ "$err" == *"xtables lock"* || "$err" == *"Another app is currently holding"* || "$err" == *"resource temporarily unavailable"* || "$err" == *"Could not acquire"* ]]; then
+    echo "sakamoto-nfqueue-hooks: ${tool} (${table} -L ${chain}) lock contention/timeout (rc=${rc}): ${err}" >&2
+    return 2
+  fi
+  if [[ "$err" == *"Permission denied"* || "$err" == *"Operation not permitted"* || "$err" == *"you must be root"* ]]; then
+    echo "sakamoto-nfqueue-hooks: ${tool} (${table} -L ${chain}) permission error (rc=${rc}): ${err}" >&2
+    return 2
+  fi
+  if [[ "$err" == *"No chain/target/match"* || "$err" == *"does not exist"* || ( "$rc" -eq 1 && -z "$err" ) ]]; then
+    return 1
+  fi
+  echo "sakamoto-nfqueue-hooks: ${tool} (${table} -L ${chain}) probe failed (rc=${rc}): ${err}" >&2
+  return 2
+}
+
+# Three-state rule existence probe: 0=exists, 1=absent, 2=lock timeout/permission/error.
+ipt_check_rule() {
+  local tool="$1"
+  local table="$2"
+  shift 2
+  local err="" rc=0
+  if err="$("$tool" -w 5 -t "$table" -C "$@" 2>&1 >/dev/null)"; then
+    return 0
+  else
+    rc=$?
+  fi
+  if (( rc == 4 )) || [[ "$err" == *"xtables lock"* || "$err" == *"Another app is currently holding"* || "$err" == *"resource temporarily unavailable"* || "$err" == *"Could not acquire"* ]]; then
+    echo "sakamoto-nfqueue-hooks: ${tool} (${table} -C $*) lock contention/timeout (rc=${rc}): ${err}" >&2
+    return 2
+  fi
+  if [[ "$err" == *"Permission denied"* || "$err" == *"Operation not permitted"* || "$err" == *"you must be root"* ]]; then
+    echo "sakamoto-nfqueue-hooks: ${tool} (${table} -C $*) permission error (rc=${rc}): ${err}" >&2
+    return 2
+  fi
+  if [[ "$err" == *"Bad rule"* || "$err" == *"No chain/target/match"* || "$err" == *"does not exist"* || "$err" == *"Couldn't load target"* || ( "$rc" -eq 1 && -z "$err" ) ]]; then
+    return 1
+  fi
+  echo "sakamoto-nfqueue-hooks: ${tool} (${table} -C $*) probe failed (rc=${rc}): ${err}" >&2
+  return 2
+}
+
 iptables_usable() {
-  command -v iptables >/dev/null 2>&1 && iptables -w 5 -t mangle -L INPUT >/dev/null 2>&1
+  local rc=0
+  ipt_table_probe_state iptables mangle || rc=$?
+  (( rc == 0 ))
+}
+
+ip6tables_probe_state() {
+  ipt_table_probe_state ip6tables mangle
 }
 
 ip6tables_usable() {
-  command -v ip6tables >/dev/null 2>&1 && ip6tables -w 5 -t mangle -L INPUT >/dev/null 2>&1
+  local rc=0
+  ip6tables_probe_state || rc=$?
+  (( rc == 0 ))
 }
 
 select_backend() {
@@ -839,27 +948,96 @@ nft_install() {
 nft_remove() {
   if command -v nft >/dev/null 2>&1; then
     if nft list table inet "${NFT_TABLE}" >/dev/null 2>&1; then
-      nft delete table inet "${NFT_TABLE}"
+      nft delete table inet "${NFT_TABLE}" || return 1
     fi
   fi
+  return 0
 }
 
 ipt_remove_forward_family() {
   local tool="$1"
   command -v "$tool" >/dev/null 2>&1 || return 0
-  if "$tool" -w 5 -t mangle -L FORWARD >/dev/null 2>&1; then
-    while "$tool" -w 5 -t mangle -C FORWARD -j "${IPT_FWD_CHAIN}" >/dev/null 2>&1; do
-      "$tool" -w 5 -t mangle -D FORWARD -j "${IPT_FWD_CHAIN}" || return 1
+  local rc=0 probe_rc=0 check_rc=0
+  ipt_table_probe_state "$tool" mangle || probe_rc=$?
+  if (( probe_rc == 0 )); then
+    while :; do
+      check_rc=0
+      ipt_check_rule "$tool" mangle FORWARD -j "${IPT_FWD_CHAIN}" || check_rc=$?
+      if (( check_rc == 0 )); then
+        if ! "$tool" -w 5 -t mangle -D FORWARD -j "${IPT_FWD_CHAIN}"; then
+          rc=1
+          break
+        fi
+      elif (( check_rc == 1 )); then
+        break
+      else
+        rc=1
+        break
+      fi
     done
-    if "$tool" -w 5 -t mangle -L "${IPT_FWD_CHAIN}" >/dev/null 2>&1; then
-      "$tool" -w 5 -t mangle -F "${IPT_FWD_CHAIN}" || return 1
-      "$tool" -w 5 -t mangle -X "${IPT_FWD_CHAIN}" || return 1
+    check_rc=0
+    ipt_check_chain "$tool" mangle "${IPT_FWD_CHAIN}" || check_rc=$?
+    if (( check_rc == 0 )); then
+      "$tool" -w 5 -t mangle -F "${IPT_FWD_CHAIN}" || rc=1
+      "$tool" -w 5 -t mangle -X "${IPT_FWD_CHAIN}" || rc=1
+    elif (( check_rc != 1 )); then
+      rc=1
     fi
+  elif (( probe_rc != 1 )); then
+    rc=1
   fi
-  if "$tool" -w 5 -t filter -L FORWARD >/dev/null 2>&1; then
-    while "$tool" -w 5 -t filter -C FORWARD -j "${IPT_REJECT_CHAIN}" >/dev/null 2>&1; do
-      "$tool" -w 5 -t filter -D FORWARD -j "${IPT_REJECT_CHAIN}" || return 1
+  probe_rc=0
+  ipt_table_probe_state "$tool" filter || probe_rc=$?
+  if (( probe_rc == 0 )); then
+    while :; do
+      check_rc=0
+      ipt_check_rule "$tool" filter FORWARD -j "${IPT_REJECT_CHAIN}" || check_rc=$?
+      if (( check_rc == 0 )); then
+        if ! "$tool" -w 5 -t filter -D FORWARD -j "${IPT_REJECT_CHAIN}"; then
+          rc=1
+          break
+        fi
+      elif (( check_rc == 1 )); then
+        break
+      else
+        rc=1
+        break
+      fi
     done
+  elif (( probe_rc != 1 )); then
+    rc=1
+  fi
+  return "$rc"
+}
+
+# Verify that ${IPT_REJECT_CHAIN} is strictly the first rule (-A <chain> -j SAKAMOTO_REJECT_LATCH)
+# in the given filter chain so Docker/libvirt/ufw ACCEPT rules cannot preempt 0x20000000 REJECTs.
+ipt_verify_filter_chain_head() {
+  local tool="$1"
+  local chain="$2"
+  local specs line first_rule=""
+  specs="$("$tool" -w 5 -t filter -S "$chain")" || return 1
+  while IFS= read -r line; do
+    if [[ "$line" == "-A ${chain} "* ]]; then
+      first_rule="$line"
+      break
+    fi
+  done <<< "$specs"
+  if [[ "$first_rule" != "-A ${chain} -j ${IPT_REJECT_CHAIN}" ]]; then
+    echo "sakamoto-nfqueue-hooks: ${tool} filter ${chain} head rule is '${first_rule:-<empty>}', expected '-A ${chain} -j ${IPT_REJECT_CHAIN}'" >&2
+    return 1
+  fi
+  return 0
+}
+
+ipt_verify_reject_latch_head() {
+  local tool="$1"
+  local check_forward="${2:-0}"
+  "$tool" -w 5 -t filter -L "${IPT_REJECT_CHAIN}" >/dev/null 2>&1 || return 1
+  ipt_verify_filter_chain_head "$tool" INPUT || return 1
+  ipt_verify_filter_chain_head "$tool" OUTPUT || return 1
+  if (( check_forward == 1 )); then
+    ipt_verify_filter_chain_head "$tool" FORWARD || return 1
   fi
   return 0
 }
@@ -876,15 +1054,18 @@ ipt_install_forward_family() {
   fi
   # Explicit || rollback/return 1 on every required step because callers may
   # invoke this function inside an `if` condition where POSIX disables `set -e`.
+  # Install filter FORWARD -> SAKAMOTO_REJECT_LATCH BEFORE mangle FORWARD -> SAKAMOTO_FORWARD
+  # so no 0x20000000 REJECT packet can traverse filter FORWARD before the latch is active.
   ipt_remove_forward_family "$tool" || return 1
-  if ! "$tool" -w 5 -t mangle -N "${IPT_FWD_CHAIN}" \
+  if ! "$tool" -w 5 -t filter -L "${IPT_REJECT_CHAIN}" >/dev/null 2>&1 \
+    || ! "$tool" -w 5 -t filter -I FORWARD 1 -j "${IPT_REJECT_CHAIN}" \
+    || ! ipt_verify_filter_chain_head "$tool" FORWARD \
+    || ! "$tool" -w 5 -t mangle -N "${IPT_FWD_CHAIN}" \
     || ! "$tool" -w 5 -t mangle -A "${IPT_FWD_CHAIN}" -i lo -j RETURN \
     || ! "$tool" -w 5 -t mangle -A "${IPT_FWD_CHAIN}" -o lo -j RETURN \
     || ! "$tool" -w 5 -t mangle -A "${IPT_FWD_CHAIN}" -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT \
     || ! "$tool" -w 5 -t mangle -A "${IPT_FWD_CHAIN}" -j NFQUEUE "${queue_args[@]}" \
-    || ! "$tool" -w 5 -t mangle -I FORWARD 1 -j "${IPT_FWD_CHAIN}" \
-    || ! "$tool" -w 5 -t filter -L "${IPT_REJECT_CHAIN}" >/dev/null 2>&1 \
-    || ! "$tool" -w 5 -t filter -I FORWARD 1 -j "${IPT_REJECT_CHAIN}"; then
+    || ! "$tool" -w 5 -t mangle -I FORWARD 1 -j "${IPT_FWD_CHAIN}"; then
     ipt_remove_forward_family "$tool" || true
     return 1
   fi
@@ -893,41 +1074,102 @@ ipt_install_forward_family() {
 
 ipt_remove_family() {
   local tool="$1"
-  command -v "$tool" >/dev/null 2>&1 || return 0
-  "$tool" -w 5 -t mangle -L INPUT >/dev/null 2>&1 || return 0
-
-  ipt_remove_forward_family "$tool"
-
-  while "$tool" -w 5 -t mangle -C INPUT -j "${IPT_IN_CHAIN}" >/dev/null 2>&1; do
-    "$tool" -w 5 -t mangle -D INPUT -j "${IPT_IN_CHAIN}"
-  done
-  while "$tool" -w 5 -t mangle -C OUTPUT -j "${IPT_OUT_CHAIN}" >/dev/null 2>&1; do
-    "$tool" -w 5 -t mangle -D OUTPUT -j "${IPT_OUT_CHAIN}"
-  done
-
-  if "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1; then
-    "$tool" -w 5 -t mangle -F "${IPT_IN_CHAIN}"
-    "$tool" -w 5 -t mangle -X "${IPT_IN_CHAIN}"
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    return 0
   fi
-  if "$tool" -w 5 -t mangle -L "${IPT_OUT_CHAIN}" >/dev/null 2>&1; then
-    "$tool" -w 5 -t mangle -F "${IPT_OUT_CHAIN}"
-    "$tool" -w 5 -t mangle -X "${IPT_OUT_CHAIN}"
-  fi
-  if "$tool" -w 5 -t filter -L INPUT >/dev/null 2>&1; then
-    local latch_chain
-    for latch_chain in "${IPT_REJECT_CHAIN}" "${IPT_LATCH_CHAIN}"; do
-      while "$tool" -w 5 -t filter -C INPUT -j "${latch_chain}" >/dev/null 2>&1; do
-        "$tool" -w 5 -t filter -D INPUT -j "${latch_chain}"
-      done
-      while "$tool" -w 5 -t filter -C OUTPUT -j "${latch_chain}" >/dev/null 2>&1; do
-        "$tool" -w 5 -t filter -D OUTPUT -j "${latch_chain}"
-      done
-      if "$tool" -w 5 -t filter -L "${latch_chain}" >/dev/null 2>&1; then
-        "$tool" -w 5 -t filter -F "${latch_chain}"
-        "$tool" -w 5 -t filter -X "${latch_chain}"
+
+  local rc=0 check_rc=0 mangle_probe_rc=0 filter_probe_rc=0
+  ipt_table_probe_state "$tool" mangle || mangle_probe_rc=$?
+  if (( mangle_probe_rc == 0 )); then
+    ipt_remove_forward_family "$tool" || rc=1
+
+    while :; do
+      check_rc=0
+      ipt_check_rule "$tool" mangle INPUT -j "${IPT_IN_CHAIN}" || check_rc=$?
+      if (( check_rc == 0 )); then
+        if ! "$tool" -w 5 -t mangle -D INPUT -j "${IPT_IN_CHAIN}"; then
+          rc=1
+          break
+        fi
+      elif (( check_rc == 1 )); then
+        break
+      else
+        rc=1
+        break
       fi
     done
+    while :; do
+      check_rc=0
+      ipt_check_rule "$tool" mangle OUTPUT -j "${IPT_OUT_CHAIN}" || check_rc=$?
+      if (( check_rc == 0 )); then
+        if ! "$tool" -w 5 -t mangle -D OUTPUT -j "${IPT_OUT_CHAIN}"; then
+          rc=1
+          break
+        fi
+      elif (( check_rc == 1 )); then
+        break
+      else
+        rc=1
+        break
+      fi
+    done
+
+    check_rc=0
+    ipt_check_chain "$tool" mangle "${IPT_IN_CHAIN}" || check_rc=$?
+    if (( check_rc == 0 )); then
+      "$tool" -w 5 -t mangle -F "${IPT_IN_CHAIN}" || rc=1
+      "$tool" -w 5 -t mangle -X "${IPT_IN_CHAIN}" || rc=1
+    elif (( check_rc != 1 )); then
+      rc=1
+    fi
+    check_rc=0
+    ipt_check_chain "$tool" mangle "${IPT_OUT_CHAIN}" || check_rc=$?
+    if (( check_rc == 0 )); then
+      "$tool" -w 5 -t mangle -F "${IPT_OUT_CHAIN}" || rc=1
+      "$tool" -w 5 -t mangle -X "${IPT_OUT_CHAIN}" || rc=1
+    elif (( check_rc != 1 )); then
+      rc=1
+    fi
+  elif (( mangle_probe_rc != 1 )); then
+    rc=1
   fi
+
+  # Independently probe and clean the filter table even when mangle is absent
+  # or locked so REJECT_LATCH jumps/chains cannot be left behind.
+  ipt_table_probe_state "$tool" filter || filter_probe_rc=$?
+  if (( filter_probe_rc == 0 )); then
+    local latch_chain hook_chain
+    for latch_chain in "${IPT_REJECT_CHAIN}" "${IPT_LATCH_CHAIN}"; do
+      for hook_chain in INPUT OUTPUT FORWARD; do
+        while :; do
+          check_rc=0
+          ipt_check_rule "$tool" filter "${hook_chain}" -j "${latch_chain}" || check_rc=$?
+          if (( check_rc == 0 )); then
+            if ! "$tool" -w 5 -t filter -D "${hook_chain}" -j "${latch_chain}"; then
+              rc=1
+              break
+            fi
+          elif (( check_rc == 1 )); then
+            break
+          else
+            rc=1
+            break
+          fi
+        done
+      done
+      check_rc=0
+      ipt_check_chain "$tool" filter "${latch_chain}" || check_rc=$?
+      if (( check_rc == 0 )); then
+        "$tool" -w 5 -t filter -F "${latch_chain}" || rc=1
+        "$tool" -w 5 -t filter -X "${latch_chain}" || rc=1
+      elif (( check_rc != 1 )); then
+        rc=1
+      fi
+    done
+  elif (( filter_probe_rc != 1 )); then
+    rc=1
+  fi
+  return "$rc"
 }
 
 ipt_revoke_ct_fp_chain() {
@@ -974,7 +1216,7 @@ ipt_install_latch_reject_rules() {
     "$tool" -w 5 -t filter -D "${IPT_REJECT_CHAIN}" "${icmp_accept[@]}" 2>/dev/null || true
   fi
   "$tool" -w 5 -t filter -A "${IPT_REJECT_CHAIN}" \
-    -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j DROP
+    -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j DROP || return 1
 }
 
 # Delete every CONNMARK latch rule from the (CT-only) latch chain; the persistent final
@@ -994,18 +1236,17 @@ ipt_revoke_ct_latch_rules() {
   return "$rc"
 }
 
-# Return 0 if chain exists, 1 if absent ("No chain/target/match"), 2 on real error (lock/perm).
+# Return 0 if chain exists, 1 if absent (or IPv4-only kernel without ip6tables), 2 on real error (lock/perm).
 ipt_chain_status() {
   local tool="$1"
-  local err=""
-  if err="$("$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" 2>&1 >/dev/null)"; then
-    return 0
-  fi
-  if [[ "$err" == *"No chain/target/match"* || "$err" == *"does not exist"* ]]; then
+  local probe_rc=0
+  ipt_table_probe_state "$tool" mangle || probe_rc=$?
+  if (( probe_rc == 1 )); then
     return 1
+  elif (( probe_rc != 0 )); then
+    return 2
   fi
-  echo "sakamoto-nfqueue-hooks: ${tool} chain probe failed: ${err}" >&2
-  return 2
+  ipt_check_chain "$tool" mangle "${IPT_IN_CHAIN}"
 }
 
 # Epoch switch touches ONLY the CT RETURN / CONNMARK rules. The REJECT/DROP chain
@@ -1084,39 +1325,55 @@ ipt_install_family() {
     queue_args=(--queue-balance "${first}:${last}" --queue-bypass)
   fi
 
-  ipt_remove_family "$tool"
-  "$tool" -w 5 -t filter -N "${IPT_REJECT_CHAIN}"
-  "$tool" -w 5 -t filter -N "${IPT_LATCH_CHAIN}"
-  ipt_install_latch_reject_rules "$tool"
-  # Persistent final rule: always clear the transient handshake skb->mark bit before the
-  # packet leaves the filter hook (CONNMARK latch rules are inserted ahead of it per epoch).
-  "$tool" -w 5 -t filter -A "${IPT_LATCH_CHAIN}" \
-    -m mark --mark "${CT_FASTPATH_HANDSHAKE_BIT}/${CT_FASTPATH_HANDSHAKE_BIT}" \
-    -j MARK --set-xmark "0x0/${CT_FASTPATH_HANDSHAKE_BIT}"
+  # Explicit error propagation on every command (POSIX disables `set -e` inside
+  # `if`/`||` callers), installing filter REJECT_LATCH + CT_LATCH and hooking
+  # filter INPUT/OUTPUT head BEFORE installing mangle NFQUEUE interception chains
+  # so zero 0x20000000 REJECT packets can escape during install or preemption.
+  ipt_remove_family "$tool" || return 1
 
-  "$tool" -w 5 -t mangle -N "${IPT_IN_CHAIN}"
-  "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -i lo -j RETURN
-  "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT
-  "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -j NFQUEUE "${queue_args[@]}"
-
-  "$tool" -w 5 -t mangle -N "${IPT_OUT_CHAIN}"
-  "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -o lo -j RETURN
-  "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT
-  "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -m mark --mark "${DNS_BYPASS_MARK}/${DNS_BYPASS_MARK}" -j RETURN
-  "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -j NFQUEUE "${queue_args[@]}"
-
-  ipt_apply_epoch_family "$tool"
-
-  # REJECT chain first (terminal for REJECT_MARK packets), CT latch chain second.
-  "$tool" -w 5 -t filter -I INPUT 1 -j "${IPT_LATCH_CHAIN}"
-  "$tool" -w 5 -t filter -I OUTPUT 1 -j "${IPT_LATCH_CHAIN}"
-  "$tool" -w 5 -t filter -I INPUT 1 -j "${IPT_REJECT_CHAIN}"
-  "$tool" -w 5 -t filter -I OUTPUT 1 -j "${IPT_REJECT_CHAIN}"
-  "$tool" -w 5 -t mangle -I INPUT 1 -j "${IPT_IN_CHAIN}"
-  "$tool" -w 5 -t mangle -I OUTPUT 1 -j "${IPT_OUT_CHAIN}"
-  if (( FORWARD_PROTECTION == 1 )); then
-    ipt_install_forward_family "$tool" "$first" "$last"
+  if ! "$tool" -w 5 -t filter -N "${IPT_REJECT_CHAIN}" \
+    || ! "$tool" -w 5 -t filter -N "${IPT_LATCH_CHAIN}" \
+    || ! ipt_install_latch_reject_rules "$tool" \
+    || ! "$tool" -w 5 -t filter -A "${IPT_LATCH_CHAIN}" \
+      -m mark --mark "${CT_FASTPATH_HANDSHAKE_BIT}/${CT_FASTPATH_HANDSHAKE_BIT}" \
+      -j MARK --set-xmark "0x0/${CT_FASTPATH_HANDSHAKE_BIT}" \
+    || ! "$tool" -w 5 -t filter -I INPUT 1 -j "${IPT_LATCH_CHAIN}" \
+    || ! "$tool" -w 5 -t filter -I OUTPUT 1 -j "${IPT_LATCH_CHAIN}" \
+    || ! "$tool" -w 5 -t filter -I INPUT 1 -j "${IPT_REJECT_CHAIN}" \
+    || ! "$tool" -w 5 -t filter -I OUTPUT 1 -j "${IPT_REJECT_CHAIN}" \
+    || ! ipt_verify_reject_latch_head "$tool" 0; then
+    ipt_remove_family "$tool" || true
+    return 1
   fi
+
+  if ! "$tool" -w 5 -t mangle -N "${IPT_IN_CHAIN}" \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -i lo -j RETURN \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_IN_CHAIN}" -j NFQUEUE "${queue_args[@]}" \
+    || ! "$tool" -w 5 -t mangle -N "${IPT_OUT_CHAIN}" \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -o lo -j RETURN \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -m mark --mark "${REJECT_MARK}/${REJECT_MARK}" -j ACCEPT \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -m mark --mark "${DNS_BYPASS_MARK}/${DNS_BYPASS_MARK}" -j RETURN \
+    || ! "$tool" -w 5 -t mangle -A "${IPT_OUT_CHAIN}" -j NFQUEUE "${queue_args[@]}" \
+    || ! ipt_apply_epoch_family "$tool" \
+    || ! "$tool" -w 5 -t mangle -I INPUT 1 -j "${IPT_IN_CHAIN}" \
+    || ! "$tool" -w 5 -t mangle -I OUTPUT 1 -j "${IPT_OUT_CHAIN}"; then
+    ipt_remove_family "$tool" || true
+    return 1
+  fi
+
+  if (( FORWARD_PROTECTION == 1 )); then
+    if ! ipt_install_forward_family "$tool" "$first" "$last"; then
+      ipt_remove_family "$tool" || true
+      return 1
+    fi
+  fi
+
+  if ! ipt_verify_reject_latch_head "$tool" "$FORWARD_PROTECTION"; then
+    ipt_remove_family "$tool" || true
+    return 1
+  fi
+  return 0
 }
 
 iptables_install() {
@@ -1126,21 +1383,91 @@ iptables_install() {
   local v6_first=$(( QUEUE_BASE + half ))
   local v6_last=$(( QUEUE_BASE + QUEUE_LANES - 1 ))
 
-  ipt_install_family iptables "$v4_first" "$v4_last"
-  if ip6tables_usable; then
-    ipt_install_family ip6tables "$v6_first" "$v6_last"
+  if ! ipt_install_family iptables "$v4_first" "$v4_last"; then
+    ipt_remove_family iptables || true
+    return 1
   fi
+  local v6_probe=0
+  ip6tables_probe_state || v6_probe=$?
+  if (( v6_probe == 0 )); then
+    if ! ipt_install_family ip6tables "$v6_first" "$v6_last"; then
+      ipt_remove_family ip6tables || true
+      ipt_remove_family iptables || true
+      return 1
+    fi
+  elif (( v6_probe == 2 )); then
+    # Never silently skip IPv6 on xtables lock contention or permission errors:
+    # roll back IPv4 atomically so zero half-installed dual-stack state remains.
+    ipt_remove_family iptables || true
+    return 1
+  fi
+  return 0
 }
 
 remove_all() {
   local rc=0
-  nft_remove || rc=1
-  ipt_remove_family iptables || rc=1
-  ipt_remove_family ip6tables || rc=1
+  if ! nft_remove; then
+    rc=1
+  fi
+  if ! ipt_remove_family iptables; then
+    rc=1
+  fi
+  if ! ipt_remove_family ip6tables; then
+    rc=1
+  fi
   if [[ -n "$CT_FASTPATH_STATE_FILE" && -f "$CT_FASTPATH_STATE_FILE" ]]; then
-    rm -f "$CT_FASTPATH_STATE_FILE" || true
+    rm -f "$CT_FASTPATH_STATE_FILE" || rc=1
   fi
   return "$rc"
+}
+
+verify_active() {
+  local active=0
+  local failed=0
+  if command -v nft >/dev/null 2>&1 && nft list table inet "${NFT_TABLE}" >/dev/null 2>&1; then
+    active=1
+  fi
+  local tool probe_rc check_rc
+  for tool in iptables ip6tables; do
+    command -v "$tool" >/dev/null 2>&1 || continue
+    probe_rc=0
+    ipt_table_probe_state "$tool" mangle || probe_rc=$?
+    if (( probe_rc == 1 )); then
+      continue
+    elif (( probe_rc != 0 )); then
+      failed=1
+      continue
+    fi
+    local tool_active=0 chain
+    for chain in "${IPT_IN_CHAIN}" "${IPT_OUT_CHAIN}" "${IPT_FWD_CHAIN}"; do
+      check_rc=0
+      ipt_check_chain "$tool" mangle "$chain" || check_rc=$?
+      if (( check_rc == 0 )); then
+        tool_active=1
+      elif (( check_rc != 1 )); then
+        failed=1
+      fi
+    done
+    if (( tool_active == 1 )); then
+      active=1
+      local has_fwd=0
+      check_rc=0
+      ipt_check_rule "$tool" mangle FORWARD -j "${IPT_FWD_CHAIN}" || check_rc=$?
+      if (( check_rc == 0 )); then
+        has_fwd=1
+      elif (( check_rc != 1 )); then
+        failed=1
+      fi
+      if ! ipt_verify_reject_latch_head "$tool" "$has_fwd"; then
+        failed=1
+      fi
+    fi
+  done
+  if (( active == 0 )); then
+    echo "sakamoto-nfqueue-hooks: verify failed: no active Sakamoto NFQUEUE hooks installed" >&2
+    return 1
+  fi
+  return "$failed"
 }
 
 verify_clean() {
@@ -1151,29 +1478,61 @@ verify_clean() {
       dirty=1
     fi
   fi
+  local tool probe_rc check_rc
   for tool in iptables ip6tables; do
-    if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t mangle -L INPUT >/dev/null 2>&1; then
-      if "$tool" -w 5 -t mangle -C INPUT -j "${IPT_IN_CHAIN}" >/dev/null 2>&1 \
-        || "$tool" -w 5 -t mangle -C OUTPUT -j "${IPT_OUT_CHAIN}" >/dev/null 2>&1 \
-        || "$tool" -w 5 -t mangle -C FORWARD -j "${IPT_FWD_CHAIN}" >/dev/null 2>&1 \
-        || "$tool" -w 5 -t mangle -L "${IPT_IN_CHAIN}" >/dev/null 2>&1 \
-        || "$tool" -w 5 -t mangle -L "${IPT_OUT_CHAIN}" >/dev/null 2>&1 \
-        || "$tool" -w 5 -t mangle -L "${IPT_FWD_CHAIN}" >/dev/null 2>&1; then
-        echo "residue: ${tool} mangle ${IPT_IN_CHAIN}/${IPT_OUT_CHAIN}/${IPT_FWD_CHAIN} still present" >&2
-        dirty=1
-      fi
-    fi
-    if command -v "$tool" >/dev/null 2>&1 && "$tool" -w 5 -t filter -L INPUT >/dev/null 2>&1; then
-      local latch_chain
-      for latch_chain in "${IPT_REJECT_CHAIN}" "${IPT_LATCH_CHAIN}"; do
-        if "$tool" -w 5 -t filter -C INPUT -j "${latch_chain}" >/dev/null 2>&1 \
-          || "$tool" -w 5 -t filter -C OUTPUT -j "${latch_chain}" >/dev/null 2>&1 \
-          || "$tool" -w 5 -t filter -C FORWARD -j "${latch_chain}" >/dev/null 2>&1 \
-          || "$tool" -w 5 -t filter -L "${latch_chain}" >/dev/null 2>&1; then
-          echo "residue: ${tool} filter ${latch_chain} still present" >&2
+    command -v "$tool" >/dev/null 2>&1 || continue
+    probe_rc=0
+    ipt_table_probe_state "$tool" mangle || probe_rc=$?
+    if (( probe_rc == 0 )); then
+      for spec in "INPUT:${IPT_IN_CHAIN}" "OUTPUT:${IPT_OUT_CHAIN}" "FORWARD:${IPT_FWD_CHAIN}"; do
+        local hook_chain="${spec%%:*}"
+        local target_chain="${spec#*:}"
+        check_rc=0
+        ipt_check_rule "$tool" mangle "$hook_chain" -j "$target_chain" || check_rc=$?
+        if (( check_rc == 0 )); then
+          echo "residue: ${tool} mangle ${hook_chain} -> ${target_chain} still present" >&2
+          dirty=1
+        elif (( check_rc != 1 )); then
+          dirty=1
+        fi
+        check_rc=0
+        ipt_check_chain "$tool" mangle "$target_chain" || check_rc=$?
+        if (( check_rc == 0 )); then
+          echo "residue: ${tool} mangle chain ${target_chain} still present" >&2
+          dirty=1
+        elif (( check_rc != 1 )); then
           dirty=1
         fi
       done
+    elif (( probe_rc != 1 )); then
+      dirty=1
+    fi
+    probe_rc=0
+    ipt_table_probe_state "$tool" filter || probe_rc=$?
+    if (( probe_rc == 0 )); then
+      local latch_chain hook_chain
+      for latch_chain in "${IPT_REJECT_CHAIN}" "${IPT_LATCH_CHAIN}"; do
+        for hook_chain in INPUT OUTPUT FORWARD; do
+          check_rc=0
+          ipt_check_rule "$tool" filter "$hook_chain" -j "$latch_chain" || check_rc=$?
+          if (( check_rc == 0 )); then
+            echo "residue: ${tool} filter ${hook_chain} -> ${latch_chain} still present" >&2
+            dirty=1
+          elif (( check_rc != 1 )); then
+            dirty=1
+          fi
+        done
+        check_rc=0
+        ipt_check_chain "$tool" filter "$latch_chain" || check_rc=$?
+        if (( check_rc == 0 )); then
+          echo "residue: ${tool} filter chain ${latch_chain} still present" >&2
+          dirty=1
+        elif (( check_rc != 1 )); then
+          dirty=1
+        fi
+      done
+    elif (( probe_rc != 1 )); then
+      dirty=1
     fi
   done
   return "$dirty"
@@ -1197,6 +1556,15 @@ show_status() {
       "$tool" -w 5 -t mangle -S "${IPT_FWD_CHAIN}" 2>/dev/null || true
       "$tool" -w 5 -t filter -S "${IPT_REJECT_CHAIN}" 2>/dev/null || true
       "$tool" -w 5 -t filter -S "${IPT_LATCH_CHAIN}" 2>/dev/null || true
+      local has_fwd=0
+      if "$tool" -w 5 -t mangle -C FORWARD -j "${IPT_FWD_CHAIN}" >/dev/null 2>&1; then
+        has_fwd=1
+      fi
+      if ipt_verify_reject_latch_head "$tool" "$has_fwd" >/dev/null 2>&1; then
+        echo "reject_latch_head=ok"
+      else
+        echo "reject_latch_head=preempted"
+      fi
       active=1
     fi
   done
@@ -1373,6 +1741,9 @@ case "$ACTION" in
   remove)
     remove_all
     ;;
+  verify)
+    verify_active
+    ;;
   verify-clean)
     verify_clean
     ;;
@@ -1380,6 +1751,6 @@ case "$ACTION" in
     show_status
     ;;
   *)
-    fail "usage: $0 {install [--forward-protection on|off]|set-epoch <0..max_epoch>|set-forward <on|off|1|0>|remove|verify-clean|status}"
+    fail "usage: $0 {install [--forward-protection on|off]|set-epoch <0..max_epoch>|set-forward <on|off|1|0>|remove|verify|verify-clean|status}"
     ;;
 esac

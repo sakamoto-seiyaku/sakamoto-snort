@@ -355,6 +355,7 @@ int product_packet_graph_fail_closed_config (uint8_t enable,
                                              uint64_t expected_generation,
                                              uint8_t *active_enabled_out);
 uint8_t product_packet_graph_over_budget_fail_closed_enabled (void);
+uint64_t product_packet_graph_reassembly_fail_closed_drops (void);
 void product_packet_graph_runtime_health_summary (uint32_t *flags_out,
                                                   uint64_t *queue_overflows_out);
 

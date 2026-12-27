@@ -30,7 +30,9 @@ extern "C" {
 /* Runtime health status flags carried in sakamoto_product_status_t.reserved_flags
  * and sakamoto_product_diagnostics_t.reserved (no ABI layout break).
  * Queue overflow count (accept-by-default NFQUEUE + graph submit overflows,
- * saturated to UINT32_MAX) is carried in reserved_tail of both structs. */
+ * saturated to UINT32_MAX) is carried in reserved_tail of both structs.
+ * Reassembly fail-closed drop count (saturated to UINT32_MAX) is carried in
+ * sakamoto_product_status_t.reserved. */
 #define SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED (UINT32_C(1) << 0)
 #define SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED (UINT32_C(1) << 1)
 #define SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED (UINT32_C(1) << 2)

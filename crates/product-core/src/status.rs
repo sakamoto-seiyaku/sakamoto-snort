@@ -47,6 +47,12 @@ pub struct Status {
     pub policy_snapshot_identity: String,
     pub policy_drop_records: u64,
     pub policy_l4_match_records: u64,
+    pub protection_degraded: bool,
+    pub queue_overflow_observed: bool,
+    pub over_budget_fail_closed: bool,
+    pub ct_fastpath_degraded: bool,
+    pub queue_overflow_count: u64,
+    pub reassembly_fail_closed_drops: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -160,6 +166,11 @@ pub struct Diagnostics {
     pub policy_l4_typed_match_policy_key: u64,
     pub policy_l4_typed_match_probe_key: u64,
     pub policy_l4_last_evaluation_probe_key: u64,
+    pub protection_degraded: bool,
+    pub queue_overflow_observed: bool,
+    pub over_budget_fail_closed: bool,
+    pub ct_fastpath_degraded: bool,
+    pub queue_overflow_count: u64,
 }
 
 impl Status {
@@ -209,6 +220,20 @@ impl Status {
             policy_snapshot_identity: bounded_string(&value.policy_snapshot_identity),
             policy_drop_records: value.policy_drop_records,
             policy_l4_match_records: value.policy_l4_match_records,
+            protection_degraded: (value.reserved_flags
+                & sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED)
+                != 0,
+            queue_overflow_observed: (value.reserved_flags
+                & sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED)
+                != 0,
+            over_budget_fail_closed: (value.reserved_flags
+                & sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED)
+                != 0,
+            ct_fastpath_degraded: (value.reserved_flags
+                & sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_CT_FASTPATH_DEGRADED)
+                != 0,
+            queue_overflow_count: u64::from(value.reserved_tail),
+            reassembly_fail_closed_drops: u64::from(value.reserved),
         }
     }
 }
@@ -328,6 +353,19 @@ impl Diagnostics {
             policy_l4_typed_match_policy_key: value.policy_l4_typed_match_policy_key,
             policy_l4_typed_match_probe_key: value.policy_l4_typed_match_probe_key,
             policy_l4_last_evaluation_probe_key: value.policy_l4_last_evaluation_probe_key,
+            protection_degraded: (value.reserved
+                & sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED)
+                != 0,
+            queue_overflow_observed: (value.reserved
+                & sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED)
+                != 0,
+            over_budget_fail_closed: (value.reserved
+                & sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED)
+                != 0,
+            ct_fastpath_degraded: (value.reserved
+                & sakamoto_product_native_sys::SAKAMOTO_PRODUCT_STATUS_FLAG_CT_FASTPATH_DEGRADED)
+                != 0,
+            queue_overflow_count: u64::from(value.reserved_tail),
         }
     }
 }
@@ -419,6 +457,12 @@ impl Status {
             policy_snapshot_identity: String::new(),
             policy_drop_records: 0,
             policy_l4_match_records: 0,
+            protection_degraded: false,
+            queue_overflow_observed: false,
+            over_budget_fail_closed: false,
+            ct_fastpath_degraded: false,
+            queue_overflow_count: 0,
+            reassembly_fail_closed_drops: 0,
         }
     }
 }
@@ -535,6 +579,11 @@ impl Diagnostics {
             policy_l4_typed_match_policy_key: 0,
             policy_l4_typed_match_probe_key: 0,
             policy_l4_last_evaluation_probe_key: 0,
+            protection_degraded: false,
+            queue_overflow_observed: false,
+            over_budget_fail_closed: false,
+            ct_fastpath_degraded: false,
+            queue_overflow_count: 0,
         }
     }
 }

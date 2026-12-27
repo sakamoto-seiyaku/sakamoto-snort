@@ -11,6 +11,7 @@ if [[ -z "$DEB_PATH" || ! -f "$DEB_PATH" ]]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
+# shellcheck disable=SC1091
 source /etc/os-release
 echo "=== Verifying ${DEB_PATH} on ${PRETTY_NAME} ==="
 
@@ -49,11 +50,13 @@ for f in \
   /usr/libexec/sakamoto/sakamoto-nfqueue-hooks \
   /usr/lib/systemd/system/sakamoto-control.service \
   /etc/default/sakamoto \
-  /etc/ld.so.conf.d/sakamoto.conf \
   /usr/share/applications/io.sakamoto.firewall.desktop \
   /usr/share/doc/sakamoto-firewall/copyright; do
   [[ -e "$f" ]] || { echo "FAIL: missing installed file $f" >&2; exit 1; }
 done
+[[ ! -e /etc/ld.so.conf.d/sakamoto.conf ]] || { echo "FAIL: /etc/ld.so.conf.d/sakamoto.conf must not be installed (C-P1-09)" >&2; exit 1; }
+grep -qx 'SAKAMOTO_ALLOWED_UIDS=0' /etc/default/sakamoto \
+  || { echo "FAIL: container install without SUDO_UID/PKEXEC_UID must default to SAKAMOTO_ALLOWED_UIDS=0" >&2; exit 1; }
 
 # Always verify LICENSE & CONTROL_IPC_CONTRACT.md are shipped in the .deb archive;
 # Ubuntu official minimal container images configure /etc/dpkg/dpkg.cfg.d/excludes
@@ -84,13 +87,39 @@ for bin in \
   /usr/bin/sakamoto-ui-linux \
   /usr/lib/sakamoto/vpp/bin/vpp \
   /usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so; do
-  ldd_out="$(ldd "$bin")"
+  if [[ "$bin" == "/usr/bin/sakamoto-ui-linux" || "$bin" == "/usr/bin/sakamoto-product-core-host" ]]; then
+    # Public CLI binaries MUST resolve all libraries directly (via private DT_RUNPATH
+    # for sakamoto-product-core-host) with zero LD_LIBRARY_PATH injection (C-P1-09).
+    ldd_out="$(env -u LD_LIBRARY_PATH ldd "$bin")"
+  else
+    # Internal VPP runtime/plugin ELFs are launched by sakamoto-vpp-start with private VPP lib dir.
+    ldd_out="$(LD_LIBRARY_PATH=/usr/lib/sakamoto/vpp/lib ldd "$bin")"
+  fi
   if grep -E "not found" <<<"$ldd_out" >&2; then
     echo "FAIL: missing shared library for $bin" >&2
     exit 1
   fi
   if [[ "$bin" != "/usr/bin/sakamoto-ui-linux" ]] && grep -Eq '(libstdc\+\+|libc\+\+(_shared|abi)?|libsupc\+\+)\.so' <<<"$ldd_out"; then
     echo "FAIL: forbidden C++ runtime linkage detected in $bin (ADR-0001)" >&2
+    exit 1
+  fi
+done
+# Verify private DT_RUNPATH and direct out-of-the-box execution without LD_LIBRARY_PATH.
+if ! readelf -Wd /usr/bin/sakamoto-product-core-host | grep -Eq '\(RUNPATH\).*/usr/lib/sakamoto/vpp/lib'; then
+  echo "FAIL: /usr/bin/sakamoto-product-core-host missing DT_RUNPATH /usr/lib/sakamoto/vpp/lib" >&2
+  exit 1
+fi
+cli_rc=0
+cli_out="$(env -u LD_LIBRARY_PATH /usr/bin/sakamoto-product-core-host 2>&1)" || cli_rc=$?
+if (( cli_rc != 2 )) || ! grep -Fq "usage: sakamoto-product-core-host" <<<"$cli_out"; then
+  echo "FAIL: direct /usr/bin/sakamoto-product-core-host invocation failed (rc=${cli_rc}): ${cli_out}" >&2
+  exit 1
+fi
+# Verify obsolete /etc/ld.so.conf.d/sakamoto.conf removal maintainer scripts are shipped.
+for script_name in preinst postinst postrm; do
+  script_body="$(dpkg-deb --info "$DEB_PATH" "$script_name" 2>/dev/null || true)"
+  if ! grep -Fq 'dpkg-maintscript-helper rm_conffile /etc/ld.so.conf.d/sakamoto.conf' <<<"$script_body"; then
+    echo "FAIL: ${script_name} missing dpkg-maintscript-helper rm_conffile for /etc/ld.so.conf.d/sakamoto.conf" >&2
     exit 1
   fi
 done
@@ -169,7 +198,9 @@ else
   echo "[INFO] container lacks netfilter NFQUEUE support; running managed VPP without host NFQUEUE rules"
 fi
 
-# 6. Start real sakamoto-control daemon via /usr/libexec/sakamoto/sakamoto-control-launch
+# 6. Start real sakamoto-control daemon via /usr/libexec/sakamoto/sakamoto-control-launch.
+# Explicitly authorize the test desktop user UID (pure-root container install defaults to 0 only).
+sed -i "s/^SAKAMOTO_ALLOWED_UIDS=0$/SAKAMOTO_ALLOWED_UIDS=0,${DESKTOP_UID}/" /etc/default/sakamoto
 READY_FILE="/run/sakamoto-verify-ready"
 rm -f "$READY_FILE"
 env \

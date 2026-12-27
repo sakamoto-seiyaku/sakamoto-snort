@@ -1601,6 +1601,9 @@ fn parse_canonical_cidr(raw: &str) -> Result<CanonicalCidr, String> {
     }
 }
 
+/// Maximum number of per-subject network gates allowed in canonical policy.
+pub const NETWORK_GATES_MAX_ENTRIES: usize = 4096;
+
 /// Canonical persistent policy configuration owned by the privileged Rust
 /// control plane (`ADR-0011` / `ADR-0014`, `CANONICAL_POLICY_SCHEMA = 4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1638,6 +1641,8 @@ pub struct CanonicalPolicyConfig {
     pub dns_assoc_enforcement_enabled: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub forward_protection_enabled: bool,
+    #[serde(default = "default_true")]
+    pub over_budget_fail_closed: bool,
 }
 
 impl Default for CanonicalPolicyConfig {
@@ -1666,6 +1671,7 @@ impl CanonicalPolicyConfig {
             dns: CanonicalDnsConfig::Off,
             dns_assoc_enforcement_enabled: false,
             forward_protection_enabled: false,
+            over_budget_fail_closed: true,
         }
     }
 
@@ -1846,6 +1852,7 @@ impl CanonicalPolicyConfig {
             dns: legacy.dns,
             dns_assoc_enforcement_enabled: false,
             forward_protection_enabled: false,
+            over_budget_fail_closed: true,
         })
     }
 
@@ -1905,6 +1912,7 @@ impl CanonicalPolicyConfig {
             || self.groups.len() > RULE_CONFIG_MAX_GROUPS
             || self.edges.len() > RULE_CONFIG_MAX_EDGES
             || self.bindings.len() > RULE_CONFIG_MAX_BINDINGS
+            || self.network_gates.len() > NETWORK_GATES_MAX_ENTRIES
             || self.lists.len() > DOMAIN_MAX_LISTS
             || self.ip_lists.len() > IP_MAX_LISTS
         {
@@ -2239,6 +2247,7 @@ impl CanonicalPolicyConfig {
                 assoc_enforcement_enabled: self.dns_assoc_enforcement_enabled,
             }),
             forward_protection_enabled: self.forward_protection_enabled,
+            over_budget_fail_closed: self.over_budget_fail_closed,
             groups: self.groups.clone(),
             edges: self.edges.clone(),
             bindings: self.bindings.clone(),
@@ -2370,6 +2379,7 @@ impl CanonicalPolicyConfig {
         next.schema = CANONICAL_POLICY_SCHEMA;
         next.rules.clear();
         next.network_gates.clear();
+        let mut seen_network_gates: HashSet<(String, u32)> = HashSet::new();
 
         // 1. Named scopes + pre-scanned explicit inline scope IDs.
         let mut seen_scopes: HashMap<u32, CanonicalResourceScope> = HashMap::new();
@@ -2816,11 +2826,10 @@ impl CanonicalPolicyConfig {
                 if !seen_versions.insert(assigned) {
                     return Err((RULE_CONFIG_CONFLICT, Some(idx)));
                 }
-                if !next
-                    .network_gates
-                    .iter()
-                    .any(|g| g.subject == subj && g.network_context == ctx_id)
-                {
+                if seen_network_gates.insert((subj.clone(), ctx_id)) {
+                    if next.network_gates.len() >= NETWORK_GATES_MAX_ENTRIES {
+                        return Err((RULE_CONFIG_LIMIT, Some(idx)));
+                    }
                     next.network_gates.push(CanonicalNetworkGate {
                         version: assigned,
                         subject: subj,
@@ -2869,12 +2878,11 @@ impl CanonicalPolicyConfig {
         // 5. Explicit v2 first-class network_gates.
         for g in &normalized_doc.network_gates {
             let ctx_id = g.network_context.platform_id();
-            if next
-                .network_gates
-                .iter()
-                .any(|existing| existing.subject == g.subject && existing.network_context == ctx_id)
-            {
+            if !seen_network_gates.insert((g.subject.clone(), ctx_id)) {
                 continue;
+            }
+            if next.network_gates.len() >= NETWORK_GATES_MAX_ENTRIES {
+                return Err((RULE_CONFIG_LIMIT, None));
             }
             let prior_gate = prior_gates_by_key.get(&(g.subject.clone(), ctx_id)).copied();
             let unchanged = prior_gate.is_some_and(|pg| {
@@ -2918,6 +2926,7 @@ impl CanonicalPolicyConfig {
         next.scopes = next_scopes;
         next.subscriptions = normalized_doc.subscriptions;
         next.forward_protection_enabled = normalized_doc.forward_protection_enabled;
+        next.over_budget_fail_closed = normalized_doc.over_budget_fail_closed;
         if let Some(dns_settings) = normalized_doc.dns {
             next.dns = CanonicalDnsConfig::from_spec(dns_settings.spec);
             next.dns_assoc_enforcement_enabled = dns_settings.assoc_enforcement_enabled;
@@ -3019,6 +3028,9 @@ impl CanonicalPolicyConfig {
                 existing.blocked = true;
                 existing.foreign_platform_inactive = foreign;
             } else {
+                if self.network_gates.len() >= NETWORK_GATES_MAX_ENTRIES {
+                    return Err(RULE_CONFIG_LIMIT);
+                }
                 let version = self.allocate_new_version()?;
                 self.network_gates.push(CanonicalNetworkGate {
                     version,

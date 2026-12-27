@@ -117,6 +117,12 @@ uint32_t sakamoto_product_control_server_attach_session(
  * management/status calls before returning. */
 void sakamoto_product_control_server_detach_session(
     sakamoto_product_control_server_t *server);
+/* Mark the cached Android application catalog stale (e.g. on package
+ * add/remove/replace). When refresh_now != 0 and a live session is attached,
+ * synchronously refetches the catalog and republishes VPP subject_map. */
+uint32_t sakamoto_product_control_server_invalidate_app_catalog(
+    sakamoto_product_control_server_t *server,
+    uint8_t refresh_now);
 /* Configure (or clear when configured==0) the active Root CT fastpath slot
  * metadata for the control server's policy hot-swap coordinator. */
 uint32_t sakamoto_product_control_server_set_ct_fastpath(

@@ -53,19 +53,25 @@ pub(super) fn create_database(path: &Path) -> io::Result<()> {
     private_file().open(path).map(drop)
 }
 
-pub(super) fn lock_store(path: &Path, shared: bool) -> Result<File, String> {
+pub(super) fn lock_store(path: &Path, shared: bool) -> Result<Option<File>, String> {
+    if shared {
+        // Read-only views must never create or open `.lock` with O_CREAT|O_RDWR.
+        let file = match OpenOptions::new().read(true).open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        file.try_lock_shared()
+            .map_err(|_| "observation_store_busy")?;
+        return Ok(Some(file));
+    }
     let file = private_file()
         .read(true)
         .open(path)
         .map_err(|e| e.to_string())?;
     // Nonblocking flock on Linux/Android. The store holds this handle until drop.
-    if shared {
-        file.try_lock_shared()
-    } else {
-        file.try_lock()
-    }
-    .map_err(|_| "observation_store_busy")?;
-    Ok(file)
+    file.try_lock().map_err(|_| "observation_store_busy")?;
+    Ok(Some(file))
 }
 
 pub(super) use clock::{clock_id, uptime_us};

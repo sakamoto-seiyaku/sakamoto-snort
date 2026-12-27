@@ -1136,6 +1136,8 @@ status_reply (vapi_ctx_t context, void *callback_context, vapi_error_e rv,
   call->status->vapi_handle_live = 1U;
   call->status->generation_live = 1U;
   call->status->reserved_flags = reply->runtime_health_flags;
+  call->status->reserved = reply->reassembly_fail_closed_drops > UINT32_MAX
+    ? UINT32_MAX : (uint32_t) reply->reassembly_fail_closed_drops;
   call->status->reserved_tail = reply->queue_overflow_count > UINT32_MAX
     ? UINT32_MAX : (uint32_t) reply->queue_overflow_count;
   sakamoto_product_status_copy_text (

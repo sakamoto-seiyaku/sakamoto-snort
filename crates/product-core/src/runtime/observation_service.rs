@@ -203,7 +203,13 @@ mod live {
                     }
                     let mut health = ObservationHealth::default();
                     unsafe { product_observation_transport_status(handle, &mut health) };
-                    let mut store = match ObservationStore::open_with_boot_count(&store_path, boot_count)
+                    let initial_uid_map: std::collections::HashMap<u32, String> =
+                        initial_uids.iter().cloned().collect();
+                    let mut store = match ObservationStore::open_with_boot_count_and_subjects(
+                        &store_path,
+                        boot_count,
+                        &initial_uid_map,
+                    )
                         .and_then(|mut store| {
                             store.begin_generation(generation)?;
                             if !initial_subjects.is_empty() {

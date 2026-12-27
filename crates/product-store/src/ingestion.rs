@@ -46,8 +46,19 @@ impl ObservationStore {
             if self.state.dns.len() == MAX_DNS_RECENT {
                 self.expire_oldest_dns();
             }
+            let subject = if record.uid != u32::MAX {
+                self.uid_directory
+                    .get(&record.uid)
+                    .cloned()
+                    .or_else(|| Some(default_uid_subject(record.uid)))
+            } else {
+                None
+            };
             self.state.dns.insert(key.clone(), DnsStored {
-                record: record.clone(), received_us, received_clock: self.receipt_now.clone(),
+                record: record.clone(),
+                received_us,
+                received_clock: self.receipt_now.clone(),
+                subject,
             });
             self.dirty.dns.insert(key);
             self.state.meta.dns_accepted = self.state.meta.dns_accepted.saturating_add(1);
@@ -148,21 +159,41 @@ impl ObservationStore {
         self.tick_at(safe_now)
     }
     fn valid_attribution(a: &Attribution, packets: u64, bytes: u64) -> bool {
-        !a.valid
-            || (a.segment != 0
-                && a.activity_utc_us != 0
-                && a.policy_generation != 0
-                && a.policy_revision != 0
-                && a.policy_hash != 0
-                && a.start_packets <= packets
-                && a.start_bytes <= bytes
-                && a.name.len() <= 63
-                && !a.name.as_bytes().contains(&0)
-                && (1..=3).contains(&a.declared_action)
-                && (1..=3).contains(&a.actual_action)
-                && a.mode <= 1
-                && a.actual_action == if a.mode == 1 { 1 } else { a.declared_action }
-                && (a.winner != 0 || (a.name.is_empty() && a.mode == 0 && a.declared_action == 1)))
+        if !a.valid {
+            return true;
+        }
+        let scope_drop = (1..=5).contains(&a.scope_drop_reason)
+            && (a.scope_drop_reason == 5 || a.scope_id != 0)
+            && a.actual_action == 2
+            && (a.mode == 1 || a.declared_action == 1);
+        let normal_action_ok = a.scope_drop_reason == 0
+            && a.scope_id == 0
+            && a.actual_action == if a.mode == 1 { 1 } else { a.declared_action };
+        let action_and_scope_ok = scope_drop || normal_action_ok;
+        a.segment != 0
+            && a.activity_utc_us != 0
+            && a.policy_generation != 0
+            && a.policy_revision != 0
+            && a.policy_hash != 0
+            && a.start_packets <= packets
+            && a.start_bytes <= bytes
+            && a.name.len() <= 63
+            && !a.name.as_bytes().contains(&0)
+            && (1..=3).contains(&a.declared_action)
+            && (1..=3).contains(&a.actual_action)
+            && a.mode <= 1
+            && action_and_scope_ok
+            && (a.winner != 0 || (a.name.is_empty() && a.mode == 0 && a.declared_action == 1))
+    }
+
+    fn is_record_validation_error(error: &str) -> bool {
+        matches!(
+            error,
+            "observation_invalid_segment"
+                | "observation_inconsistent_segment"
+                | "observation_invalid_protocol"
+                | "observation_rule_reference_conflict"
+        )
     }
 
     pub(super) fn validate_segments(record: &FlowRecord, previous: Option<&FlowRecord>) -> Result<(), String> {
@@ -273,6 +304,12 @@ impl ObservationStore {
                 return Err("observation_dirty_capacity".into());
             }
             if let Err(error) = self.consume_one(record, received_us) {
+                if Self::is_record_validation_error(&error) {
+                    self.dirty.meta = true;
+                    self.state.meta.rejected = self.state.meta.rejected.saturating_add(1);
+                    self.mark_gap();
+                    continue;
+                }
                 self.save_error = Some(error.clone());
                 self.mark_gap();
                 return Err(error);

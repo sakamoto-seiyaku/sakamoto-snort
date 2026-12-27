@@ -172,7 +172,7 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
      ```bash
      sudo apt purge sakamoto-firewall
      ```
-     除移除程序外，还会删除 `/etc/default/sakamoto`、`/etc/ld.so.conf.d/sakamoto.conf`、`/var/lib/sakamoto` 与 `/run/sakamoto` 中的全部本地配置与历史记录。
+     除移除程序外，还会删除 `/etc/default/sakamoto`、`/var/lib/sakamoto` 与 `/run/sakamoto` 中的全部本地配置与历史记录。
 
 ---
 

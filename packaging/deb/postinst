@@ -1,10 +1,72 @@
 #!/bin/sh
 set -e
 
+had_obsolete_ldconf=0
+if [ -e /etc/ld.so.conf.d/sakamoto.conf ] \
+  || [ -e /etc/ld.so.conf.d/sakamoto.conf.dpkg-remove ] \
+  || [ -e /etc/ld.so.conf.d/sakamoto.conf.dpkg-backup ]; then
+  had_obsolete_ldconf=1
+fi
+if [ -n "${DPKG_MAINTSCRIPT_NAME:-}" ] && [ -n "${DPKG_MAINTSCRIPT_PACKAGE:-}" ] \
+  && command -v dpkg-maintscript-helper >/dev/null 2>&1 \
+  && dpkg-maintscript-helper supports rm_conffile 2>/dev/null; then
+  dpkg-maintscript-helper rm_conffile /etc/ld.so.conf.d/sakamoto.conf "" -- "$@"
+fi
+if [ "$had_obsolete_ldconf" = "1" ] && [ ! -e /etc/ld.so.conf.d/sakamoto.conf ] \
+  && command -v ldconfig >/dev/null 2>&1; then
+  ldconfig || true
+fi
+
+configure_allowed_uids() {
+  conf_file="${SAKAMOTO_DEFAULT_FILE:-/etc/default/sakamoto}"
+  # Respect Debian conffile policy: only populate installer UID on fresh install
+  # when the conffile still holds the unmodified template default.
+  [ -f "$conf_file" ] || return 0
+  if ! grep -qx 'SAKAMOTO_ALLOWED_UIDS=0' "$conf_file"; then
+    return 0
+  fi
+
+  installer_uid=""
+  if [ -n "${SUDO_UID:-}" ]; then
+    installer_uid="$SUDO_UID"
+  elif [ -n "${PKEXEC_UID:-}" ]; then
+    installer_uid="$PKEXEC_UID"
+  fi
+
+  valid_uid=""
+  if [ -n "$installer_uid" ]; then
+    case "$installer_uid" in
+      ''|*[!0-9]*)
+        echo "sakamoto-firewall: ignoring non-numeric installer UID '$installer_uid'; keeping SAKAMOTO_ALLOWED_UIDS=0" >&2
+        ;;
+      *)
+        # Strip leading zeros in POSIX sh (avoid octal interpretation) and validate
+        # range 1..4294967294, excluding nobody (65534).
+        stripped="$(printf '%s' "$installer_uid" | sed 's/^0*//')"
+        [ -n "$stripped" ] || stripped=0
+        if [ "${#stripped}" -le 10 ] && [ "$stripped" -ge 1 ] && [ "$stripped" -le 4294967294 ] && [ "$stripped" -ne 65534 ]; then
+          valid_uid="$stripped"
+        fi
+        ;;
+    esac
+  fi
+
+  if [ -n "$valid_uid" ]; then
+    tmp_file="${conf_file}.skm-postinst.$$"
+    sed "s/^SAKAMOTO_ALLOWED_UIDS=0$/SAKAMOTO_ALLOWED_UIDS=0,${valid_uid}/" "$conf_file" > "$tmp_file"
+    chmod 0644 "$tmp_file"
+    mv "$tmp_file" "$conf_file"
+    echo "sakamoto-firewall: configured SAKAMOTO_ALLOWED_UIDS=0,${valid_uid} in ${conf_file}"
+  else
+    echo "sakamoto-firewall: no desktop installer UID detected (SUDO_UID/PKEXEC_UID unset); keeping SAKAMOTO_ALLOWED_UIDS=0 (root only)."
+    echo "sakamoto-firewall: to grant desktop UI control access, edit ${conf_file} and set e.g. SAKAMOTO_ALLOWED_UIDS=\"0,1000\"."
+  fi
+}
+
 case "$1" in
   configure)
-    if command -v ldconfig >/dev/null 2>&1; then
-      ldconfig
+    if [ -z "$2" ]; then
+      configure_allowed_uids
     fi
     install -d -m 0750 -o root -g root /var/lib/sakamoto /var/lib/sakamoto/observation
     if command -v update-desktop-database >/dev/null 2>&1; then

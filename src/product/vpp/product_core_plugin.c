@@ -530,6 +530,8 @@ vl_api_product_core_status_t_handler (vl_api_product_core_status_t *mp)
                   rmp->runtime_health_flags = htonl (health_flags);
                   rmp->queue_overflow_count =
                     clib_host_to_net_u64 (queue_overflows);
+                  rmp->reassembly_fail_closed_drops = clib_host_to_net_u64 (
+                    product_packet_graph_reassembly_fail_closed_drops ());
                 }));
 }
 
@@ -689,6 +691,8 @@ vl_api_product_core_diagnostics_t_handler (
                   rmp->runtime_health_flags = htonl (health_flags);
                   rmp->queue_overflow_count =
                     clib_host_to_net_u64 (queue_overflows);
+                  rmp->reassembly_fail_closed_drops = clib_host_to_net_u64 (
+                    product_packet_graph_reassembly_fail_closed_drops ());
                 }));
 }
 

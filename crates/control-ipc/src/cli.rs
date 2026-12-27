@@ -187,6 +187,17 @@ fn run_command(args: Vec<String>) -> Result<(Value, bool), CliError> {
             let rejected = reply.is_rejected();
             reply_value(reply, rejected)
         }
+        ["rules-set-fail-closed", revision, mode] => {
+            let enabled = match *mode {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => return Err(CliError::Arguments),
+            };
+            let reply =
+                client.rules_set_over_budget_fail_closed_reply(number(revision)?, enabled)?;
+            let rejected = reply.is_rejected();
+            reply_value(reply, rejected)
+        }
         ["observations"] => Ok((client.observations(0)?, false)),
         ["observations", cursor] => Ok((client.observations(number(cursor)?)?, false)),
         ["activity-page"] => value(client.activity_page(ActivityPageParams::default())?),

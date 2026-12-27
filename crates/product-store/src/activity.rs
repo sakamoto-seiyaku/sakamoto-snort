@@ -165,8 +165,16 @@ impl ObservationStore {
     }
 
     fn dns_subject_info(&self, stored: &DnsStored) -> (String, u64, Option<u32>) {
-        let uid = stored.record.uid;
-        if uid != u32::MAX {
+        let raw_uid = (stored.record.uid != u32::MAX).then_some(stored.record.uid);
+        if let Some(subj) = stored.subject.as_deref().filter(|s| !s.is_empty()) {
+            let sid = if subj == "unknown" {
+                0
+            } else {
+                fnv1a64_subject_id(subj)
+            };
+            return (subj.to_string(), sid, raw_uid);
+        }
+        if let Some(uid) = raw_uid {
             if let Some(known) = self.uid_directory.get(&uid) {
                 return (known.clone(), fnv1a64_subject_id(known), Some(uid));
             }

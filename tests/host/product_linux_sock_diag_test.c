@@ -807,12 +807,14 @@ static int dual_stack_mock_query(void *ctx,
 }
 
 static void test_r1_env_tsv_cgroup_and_dual_stack_fallbacks(void) {
-  /* 4.1 Golden canonicalization vectors matching Rust app_catalog::format_linux_subject */
+  /* 4.1 Golden canonicalization vectors matching Rust control-ipc::subject & app_catalog */
   {
     const struct { const char *prefix; const char *raw; const char *expected; } vecs[] = {
       { "linux.svc", "openvpn-client@home.service", "linux.svc:openvpn-client@home.service" },
+      { "linux.svc", "Systemd-Resolved.Service", "linux.svc:systemd-resolved.service" },
       { "linux.app", "org.mozilla.Firefox", "linux.app:org.mozilla.firefox" },
       { "linux.app", "org.gnome.Text-Editor", "linux.app:org.gnome.text-editor" },
+      { "linux.app", "com.ValveSoftware.Steam", "linux.app:com.valvesoftware.steam" },
       { "linux.app", "foo-bed", "linux.app:foo-bed" },
       { "linux.app", "...--weird/name:1+2", "linux.app:weird-name:1+2" },
     };
@@ -823,6 +825,24 @@ static void test_r1_env_tsv_cgroup_and_dual_stack_fallbacks(void) {
                  vecs[i].prefix, vecs[i].raw, out, sizeof(out), &sid) == 1);
       assert(strcmp(out, vecs[i].expected) == 0);
       assert(sid == sakamoto_subject_id_str(vecs[i].expected));
+    }
+    /* Cross-language golden 64-bit FNV-1a IDs verified identically in Rust subject.rs */
+    {
+      char out[192];
+      uint64_t sid = 0;
+      assert(product_linux_sock_diag_format_subject(
+                 "linux.app", "Org.Mozilla.Firefox", out, sizeof(out), &sid) == 1);
+      assert(strcmp(out, "linux.app:org.mozilla.firefox") == 0);
+      assert(sid == UINT64_C(0x27f94506ad33e711));
+      assert(product_linux_sock_diag_format_subject(
+                 "linux.svc", "Systemd-Resolved.Service", out, sizeof(out), &sid) == 1);
+      assert(strcmp(out, "linux.svc:systemd-resolved.service") == 0);
+      assert(sid == UINT64_C(0xb0a562f42a35e202));
+      /* Empty / all-delimiter identifiers MUST be rejected consistently across C and Rust */
+      assert(product_linux_sock_diag_format_subject(
+                 "linux.app", "...---///", out, sizeof(out), &sid) == 0);
+      assert(product_linux_sock_diag_format_subject(
+                 "linux.svc", "", out, sizeof(out), &sid) == 0);
     }
   }
 

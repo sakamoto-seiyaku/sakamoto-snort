@@ -582,7 +582,7 @@ fn subnet_subject_pred(cidr: &str) -> Result<Pred, String> {
         sakamoto_control_ipc::IpFamily::Any => return Err("wildcard subnet invalid".into()),
     };
     Ok(Pred::Or(vec![
-        src_pred,
+        Pred::And(vec![Pred::FlowDirection(1), src_pred]),
         Pred::And(vec![Pred::FlowDirection(2), dst_pred]),
     ]))
 }
@@ -1471,4 +1471,37 @@ pub fn compile_canonical_to_skimg2_for_platform(
         domain_count,
         scope_count: config.scopes.len() as u32,
     })
+}
+
+#[cfg(test)]
+mod subnet_pred_tests {
+    use super::*;
+
+    #[test]
+    fn subnet_subject_pred_gates_src_with_forward_and_dst_with_reply() {
+        let pred_v4 = subnet_subject_pred("192.168.10.0/24").unwrap();
+        assert_eq!(
+            pred_v4,
+            Pred::Or(vec![
+                Pred::And(vec![
+                    Pred::FlowDirection(1),
+                    Pred::SrcCidr4([192, 168, 10, 0], 24),
+                ]),
+                Pred::And(vec![
+                    Pred::FlowDirection(2),
+                    Pred::DstCidr4([192, 168, 10, 0], 24),
+                ]),
+            ])
+        );
+
+        let pred_v6 = subnet_subject_pred("fd00:1::/64").unwrap();
+        let addr6 = [0xfd, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            pred_v6,
+            Pred::Or(vec![
+                Pred::And(vec![Pred::FlowDirection(1), Pred::SrcCidr6(addr6, 64)]),
+                Pred::And(vec![Pred::FlowDirection(2), Pred::DstCidr6(addr6, 64)]),
+            ])
+        );
+    }
 }

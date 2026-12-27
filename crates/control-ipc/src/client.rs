@@ -6,7 +6,7 @@ use crate::protocol::{
 };
 use crate::rule_model::{
     RulesClearReply, RulesExportReply, RulesImportReply, RulesSetDnsReply,
-    RulesSetForwardProtectionReply, RulesSetNetworkGateReply,
+    RulesSetForwardProtectionReply, RulesSetNetworkGateReply, RulesSetOverBudgetFailClosedReply,
 };
 use crate::transport::{ClientError, ControlTransport, Timeouts};
 use serde::de::DeserializeOwned;
@@ -174,6 +174,16 @@ impl ControlClient {
         enabled: bool,
     ) -> Result<RulesSetForwardProtectionReply, ClientError> {
         self.call(ControlRequest::RulesSetForwardProtection {
+            expected_saved_revision,
+            enabled,
+        })
+    }
+    pub fn rules_set_over_budget_fail_closed_reply(
+        &self,
+        expected_saved_revision: u64,
+        enabled: bool,
+    ) -> Result<RulesSetOverBudgetFailClosedReply, ClientError> {
+        self.call(ControlRequest::RulesSetOverBudgetFailClosed {
             expected_saved_revision,
             enabled,
         })

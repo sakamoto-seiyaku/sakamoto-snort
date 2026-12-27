@@ -20,7 +20,7 @@ VPP_MODE="${SAKAMOTO_VPP_MODE:-auto}"
 VPP_ARTIFACT_DIR="${SAKAMOTO_VPP_ARTIFACT_DIR:-/usr/lib/sakamoto/vpp}"
 VPP_RUNTIME_DIR="${SAKAMOTO_VPP_RUNTIME_DIR:-/run/sakamoto/vpp}"
 VPP_SOCKET="${SAKAMOTO_VPP_SOCKET:-${VPP_RUNTIME_DIR}/api.sock}"
-ALLOWED_UIDS_SPEC="${SAKAMOTO_ALLOWED_UIDS-auto}"
+ALLOWED_UIDS_SPEC="${SAKAMOTO_ALLOWED_UIDS-}"
 INCLUDE_OWNER_UID="${SAKAMOTO_INCLUDE_OWNER_UID:-1}"
 
 fail() {
@@ -71,13 +71,21 @@ declare -a ALLOWED_UID_LIST=()
 add_uid() {
   local uid="$1"
   [[ "$uid" =~ ^[0-9]+$ ]] || fail "invalid UID in SAKAMOTO_ALLOWED_UIDS: $uid"
+  # Reject UID values outside valid Linux uid_t range (0..4294967294; 4294967295 is INVALID_UID).
+  if (( ${#uid} > 10 || 10#$uid > 4294967294 )); then
+    fail "UID out of range in SAKAMOTO_ALLOWED_UIDS: $uid"
+  fi
+  # Normalize leading zeros (e.g. 0000 -> 0).
+  uid="$(( 10#$uid ))"
   if [[ -z "${SEEN_UIDS[$uid]+x}" ]]; then
     SEEN_UIDS[$uid]=1
     ALLOWED_UID_LIST+=("$uid")
   fi
 }
 
-# Parse SAKAMOTO_ALLOWED_UIDS safely without xargs or pathname expansion.
+# Parse SAKAMOTO_ALLOWED_UIDS strictly without xargs, pathname expansion, or /etc/passwd enumeration.
+# Empty/unset defaults to owner UID only (UID 0 under systemd). Legacy "auto" is rejected from
+# enumerating all login users and tightened to owner UID only with an explicit warning (C-P0-12).
 normalized_spec="${ALLOWED_UIDS_SPEC//,/ }"
 normalized_spec="${normalized_spec//$'\t'/ }"
 normalized_spec="${normalized_spec//$'\r'/ }"
@@ -86,19 +94,9 @@ declare -a uid_tokens=()
 read -r -a uid_tokens <<< "$normalized_spec"
 
 if (( ${#uid_tokens[@]} == 1 )) && [[ "${uid_tokens[0]}" == "auto" ]]; then
+  echo "sakamoto-control-launch: WARNING: SAKAMOTO_ALLOWED_UIDS=auto is deprecated and disabled; restricting control access to UID ${OWNER_UID} only. Configure explicit numeric UIDs in /etc/default/sakamoto (e.g. SAKAMOTO_ALLOWED_UIDS=0,1000)." >&2
   if [[ "$INCLUDE_OWNER_UID" != "0" ]]; then
     add_uid "$OWNER_UID"
-  fi
-  if [[ "$OWNER_UID" == "0" && -r /etc/passwd ]]; then
-    while IFS=: read -r _name _pw uid _gid _gecos _home shell; do
-      [[ "$uid" =~ ^[0-9]+$ ]] || continue
-      if (( uid >= 1000 && uid < 60000 )); then
-        case "$shell" in
-          ""|*/nologin|*/false) continue ;;
-          *) add_uid "$uid" ;;
-        esac
-      fi
-    done < /etc/passwd
   fi
 elif (( ${#uid_tokens[@]} > 0 )); then
   if [[ "$INCLUDE_OWNER_UID" != "0" ]]; then
@@ -107,6 +105,8 @@ elif (( ${#uid_tokens[@]} > 0 )); then
   for token in "${uid_tokens[@]}"; do
     add_uid "$token"
   done
+elif [[ "$INCLUDE_OWNER_UID" != "0" && "$OWNER_UID" == "0" ]]; then
+  add_uid "0"
 fi
 
 has_extra_uid=0

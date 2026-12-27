@@ -147,6 +147,12 @@ pub(super) fn upgrade_state_v1_to_v2(
             }
         }
     }
+    for dns in state.dns.values_mut() {
+        if dns.subject.is_none() && dns.record.uid != u32::MAX {
+            let (subj, _, _) = resolve_v1_uid_subject(dns.record.uid, uid_map);
+            dns.subject = Some(subj);
+        }
+    }
     state.meta.schema = OBSERVATION_STORE_SCHEMA;
     Ok(())
 }

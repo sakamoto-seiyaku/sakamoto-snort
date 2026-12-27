@@ -401,6 +401,11 @@ impl LinuxBackend {
         } else {
             "inactive".into()
         });
+        if self.core.is_none() {
+            self.state.over_budget_fail_closed = Some(self.policy.over_budget_fail_closed());
+        } else {
+            sakamoto_control_ipc::recompute_protection_degraded(&mut self.state, false);
+        }
     }
 
     fn publish_exe_subject_map_file(&mut self) {
@@ -531,6 +536,7 @@ impl LinuxBackend {
                         self.policy.current_skimg_filename(),
                     )),
                     self.policy.forward_protection_enabled(),
+                    self.policy.over_budget_fail_closed(),
                     Some((
                         self.sock_diag_exe_map_path.as_path(),
                         self.sock_diag_discovered_path.as_path(),
@@ -670,6 +676,7 @@ impl LinuxBackend {
             shutdown,
             None,
             false,
+            self.policy.over_budget_fail_closed(),
             Some((
                 self.sock_diag_exe_map_path.as_path(),
                 self.sock_diag_discovered_path.as_path(),
@@ -845,11 +852,14 @@ impl ControlBackend for LinuxBackend {
         let policy_mutating = matches!(
             request,
             ControlRequest::RulesImport { .. }
+                | ControlRequest::RulesClear { .. }
                 | ControlRequest::RulesSetNetworkGate { .. }
                 | ControlRequest::RulesSetForwardProtection { .. }
+                | ControlRequest::RulesSetOverBudgetFailClosed { .. }
         );
         let is_explicit_forward_toggle =
             matches!(request, ControlRequest::RulesSetForwardProtection { .. });
+        let prev_saved_revision = self.policy.saved_revision();
         let hooks_bin = self.nfqueue_hooks_bin.clone();
         let state_path = self.ct_fastpath_state_path.clone();
         let pending_hooks = &mut self.pending_hooks;
@@ -873,6 +883,17 @@ impl ControlBackend for LinuxBackend {
                     value.get("stage").and_then(|v| v.as_str()),
                     Some("prepare" | "transport")
                 ) && value.get("result").and_then(|v| v.as_i64()) == Some(0)
+                    && value
+                        .get("save_error")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        == 0
+                    && value
+                        .get("compile_error")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        == 0
+                    && self.policy.saved_revision() != prev_saved_revision
             }
             Err(_) => false,
         };
@@ -1036,6 +1057,7 @@ impl Drop for PendingHooks {
 
 /// Hooks are trusted supervisor configuration, never supplied by a client.
 /// They must finish within the deadline; VPP itself must outlive the start hook.
+#[allow(clippy::too_many_arguments)]
 fn run_hook(
     command: &str,
     path: &Path,
@@ -1043,6 +1065,7 @@ fn run_hook(
     shutdown: bool,
     boot_policy: Option<(&Path, &str)>,
     forward_protection_enabled: bool,
+    over_budget_fail_closed: bool,
     sock_diag_paths: Option<(&Path, &Path)>,
     pending: &mut PendingHooks,
 ) -> Result<(), ControlError> {
@@ -1055,6 +1078,10 @@ fn run_hook(
         .env(
             "SAKAMOTO_FORWARD_PROTECTION",
             if forward_protection_enabled { "1" } else { "0" },
+        )
+        .env(
+            "SAKAMOTO_PRODUCT_OVER_BUDGET_FAIL_CLOSED",
+            if over_budget_fail_closed { "1" } else { "0" },
         );
     if let Some((skimg2_dir, boot_name)) = boot_policy {
         cmd.env("SAKAMOTO_PRODUCT_SKIMG2_DIR", skimg2_dir)
@@ -1145,6 +1172,70 @@ fn write_ready(path: &Path) -> io::Result<()> {
     result
 }
 
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic payload")
+        .to_owned()
+}
+
+fn dispatch_catching_panic<F>(
+    request: ControlRequest,
+    dispatch_fn: F,
+) -> Result<ControlResult, String>
+where
+    F: FnOnce(ControlRequest) -> ControlResult,
+{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch_fn(request)))
+        .map_err(panic_payload_message)
+}
+
+fn serve_dispatch_loop<S, T, F>(
+    state: &mut S,
+    receive: &mpsc::Receiver<(ControlRequest, SyncSender<ControlResult>)>,
+    mut on_tick: T,
+    mut dispatch_fn: F,
+) -> Result<(), String>
+where
+    T: FnMut(&mut S),
+    F: FnMut(&mut S, ControlRequest) -> ControlResult,
+{
+    while !TERMINATE.load(Ordering::Relaxed) {
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_tick(state)))
+        {
+            let msg = panic_payload_message(payload);
+            eprintln!(
+                "serve-control: caught fatal panic during background tick; failing closed and exiting for supervisor restart: {msg}"
+            );
+            return Err(msg);
+        }
+        if let Ok((request, reply)) = receive.recv_timeout(WAKE) {
+            if TERMINATE.load(Ordering::Relaxed) {
+                break;
+            }
+            match dispatch_catching_panic(request, |req| dispatch_fn(state, req)) {
+                Ok(response) => {
+                    let _ = reply.send(response);
+                }
+                Err(msg) => {
+                    eprintln!(
+                        "serve-control: caught fatal panic during request dispatch; failing closed and exiting for supervisor restart: {msg}"
+                    );
+                    let _ = reply.send(Err(ControlError::new(
+                        "internal_error",
+                        "control request panicked; daemon exiting fail-closed",
+                    )));
+                    return Err(msg);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn serve(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     for sig in [SIGINT, SIGTERM] {
         if unsafe { signal(sig, request_shutdown) } == usize::MAX {
@@ -1186,18 +1277,44 @@ fn serve(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             return Err(error.into());
         }
     }
-    while !TERMINATE.load(Ordering::Relaxed) {
-        backend.pending_hooks.reap();
-        backend.sync_discovered_subjects_into_core(false);
-        if let Ok((request, reply)) = receive.recv_timeout(WAKE) {
-            if TERMINATE.load(Ordering::Relaxed) {
-                break;
-            }
-            let _ = reply.send(backend.dispatch(request));
-        }
-    }
+    let loop_result = serve_dispatch_loop(
+        &mut backend,
+        &receive,
+        |b| {
+            b.pending_hooks.reap();
+            b.sync_discovered_subjects_into_core(false);
+        },
+        |b, request| b.dispatch(request),
+    );
     drop(receive);
     server.shutdown();
+    if let Err(panic_msg) = loop_result {
+        // Best-effort fail-closed teardown before exiting non-zero so systemd
+        // Restart=on-failure restarts the control daemon with clean state.
+        // Each step runs in its own catch_unwind so a secondary panic cannot
+        // prevent the remaining fail-closed teardown steps from executing.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if backend.ct_fastpath.is_some() {
+                let _ = hooks_set_epoch(
+                    &backend.nfqueue_hooks_bin,
+                    &backend.ct_fastpath_state_path,
+                    0,
+                    &mut backend.pending_hooks,
+                );
+            }
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(core) = backend.core.as_mut() {
+                let _ = core.ct_fastpath_config(false, 0);
+            }
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if backend.managed_start {
+                let _ = backend.stop_capture(true);
+            }
+        }));
+        return Err(format!("control request panicked (fail-closed exit): {panic_msg}").into());
+    }
     if backend.managed_start {
         backend.stop_capture(true)?;
     }
@@ -1563,7 +1680,87 @@ mod tests {
         );
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].subject, "linux.app:curl");
-
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serve_dispatch_loop_replies_error_and_exits_fail_closed_on_panic() {
+        let (send, receive) = mpsc::sync_channel::<(ControlRequest, SyncSender<ControlResult>)>(4);
+        let (reply1_tx, reply1_rx) = mpsc::sync_channel(1);
+        let (reply2_tx, reply2_rx) = mpsc::sync_channel(1);
+        send.send((ControlRequest::Status, reply1_tx)).unwrap();
+        send.send((ControlRequest::Status, reply2_tx)).unwrap();
+
+        let mut dispatch_count = 0usize;
+        let err = serve_dispatch_loop(&mut dispatch_count, &receive, |_| {}, |cnt, _req| {
+            *cnt += 1;
+            panic!("simulated backend corruption");
+        })
+        .expect_err("panic in dispatch must terminate loop fail-closed");
+        assert!(err.contains("simulated backend corruption"), "{err}");
+        assert_eq!(
+            dispatch_count, 1,
+            "loop must NOT continue serving requests after catching a backend panic"
+        );
+        let first_reply = reply1_rx.recv().expect("triggering client receives error");
+        let ctrl_err = first_reply.expect_err("reply must be ControlError");
+        assert_eq!(ctrl_err.code, "internal_error");
+        // Second queued request was never executed; sender dropped when receive dropped.
+        drop(receive);
+        assert!(reply2_rx.try_recv().is_err());
+
+        // Background on_tick panic must also fail closed and exit the loop.
+        let (_send_tick, receive_tick) =
+            mpsc::sync_channel::<(ControlRequest, SyncSender<ControlResult>)>(1);
+        let mut tick_state = 0usize;
+        let tick_err = serve_dispatch_loop(
+            &mut tick_state,
+            &receive_tick,
+            |_| panic!("simulated tick panic"),
+            |_, _| unreachable!("dispatch must not run after tick panic"),
+        )
+        .expect_err("panic in on_tick must terminate loop fail-closed");
+        assert!(tick_err.contains("simulated tick panic"), "{tick_err}");
+    }
+
+    #[test]
+    fn app_catalog_and_control_ipc_subject_vectors_match_c_golden_ids() {
+        let vectors = [
+            (
+                "linux.app:",
+                "Org.Mozilla.Firefox",
+                "linux.app:org.mozilla.firefox",
+                0x27f9_4506_ad33_e711u64,
+            ),
+            (
+                "linux.svc:",
+                "Systemd-Resolved.Service",
+                "linux.svc:systemd-resolved.service",
+                0xb0a5_62f4_2a35_e202u64,
+            ),
+            (
+                "linux.app:",
+                "com.ValveSoftware.Steam",
+                "linux.app:com.valvesoftware.steam",
+                sakamoto_control_ipc::subject_id("linux.app:com.valvesoftware.steam"),
+            ),
+            (
+                "linux.app:",
+                "...--weird/name:1+2",
+                "linux.app:weird-name:1+2",
+                sakamoto_control_ipc::subject_id("linux.app:weird-name:1+2"),
+            ),
+        ];
+        for (prefix, raw, expected_canon, expected_sid) in vectors {
+            let (canon, sid) = crate::app_catalog::format_linux_subject(prefix, raw)
+                .expect("format_linux_subject should succeed");
+            assert_eq!(canon, expected_canon);
+            assert_eq!(sid, expected_sid);
+            let parsed = sakamoto_control_ipc::parse_subject(&canon)
+                .expect("control-ipc parse_subject must accept app_catalog output");
+            assert_eq!(parsed.canonical(), expected_canon);
+            assert_eq!(parsed.subject_id(), expected_sid);
+        }
+        assert!(crate::app_catalog::format_linux_subject("linux.app:", "...---///").is_none());
     }
 }

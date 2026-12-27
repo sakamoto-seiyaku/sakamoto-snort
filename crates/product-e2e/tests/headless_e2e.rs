@@ -956,7 +956,7 @@ fn slice5_phase_d_v3_rules_activity_prefill_settings_and_status() {
                         uid: u32::MAX,
                         winner: 65538,
                         name: "lan_rate_cap".into(),
-                        declared_action: 2,
+                        declared_action: 1,
                         actual_action: 2,
                         protocol_set: (1u64 << tls_bit) | (1u64 << ech_bit),
                         protocols_available: true,

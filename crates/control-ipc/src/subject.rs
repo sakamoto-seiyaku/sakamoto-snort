@@ -168,6 +168,8 @@ pub fn subnet_subject(ip: IpAddr, prefix_len: u8) -> Result<String, String> {
     Ok(format!("subnet:{masked}/{prefix_len}"))
 }
 
+const MAX_LINUX_SUBJECT_ID_LEN: usize = 128;
+
 fn validate_identifier(value: &str, allow_path_chars: bool) -> Result<(), String> {
     if value.is_empty() || value.len() > MAX_SUBJECT_LEN {
         return Err("subject identifier is empty or exceeds maximum length".into());
@@ -179,6 +181,45 @@ fn validate_identifier(value: &str, allow_path_chars: bool) -> Result<(), String
         return Err("subject identifier contains forbidden '/' character".into());
     }
     Ok(())
+}
+
+/// Validates and lowercases a `linux.app:*` / `linux.svc:*` identifier to match
+/// C `product_linux_sock_diag_format_subject` and `app_catalog::normalize_linux_subject_id`:
+/// - ASCII lowercase `[a-z0-9._:@+-]` only
+/// - Length `1..=128` bytes
+/// - No leading/trailing `-` or `.`, and no consecutive `--`.
+fn canonicalize_linux_identifier(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.len() > MAX_LINUX_SUBJECT_ID_LEN {
+        return Err(format!(
+            "linux subject identifier must be 1..={MAX_LINUX_SUBJECT_ID_LEN} bytes"
+        ));
+    }
+    let lowered = value.to_ascii_lowercase();
+    let bytes = lowered.as_bytes();
+    if matches!(bytes[0], b'-' | b'.') || matches!(bytes[bytes.len() - 1], b'-' | b'.') {
+        return Err("linux subject identifier must not start or end with '-' or '.'".into());
+    }
+    let mut prev_dash = false;
+    for &b in bytes {
+        let valid = b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'+');
+        if !valid {
+            return Err(format!(
+                "linux subject identifier contains invalid character '{}'",
+                b as char
+            ));
+        }
+        if b == b'-' {
+            if prev_dash {
+                return Err("linux subject identifier must not contain consecutive '--'".into());
+            }
+            prev_dash = true;
+        } else {
+            prev_dash = false;
+        }
+    }
+    Ok(lowered)
 }
 
 fn mask_ip(ip: IpAddr, prefix_len: u8) -> Result<IpAddr, String> {
@@ -231,12 +272,12 @@ pub fn parse_subject(raw: &str) -> Result<ParsedSubject, String> {
             Ok(ParsedSubject::AndroidUid(uid))
         }
         "linux.app" => {
-            validate_identifier(value, false)?;
-            Ok(ParsedSubject::LinuxApp(value.to_owned()))
+            let norm = canonicalize_linux_identifier(value)?;
+            Ok(ParsedSubject::LinuxApp(norm))
         }
         "linux.svc" => {
-            validate_identifier(value, false)?;
-            Ok(ParsedSubject::LinuxSvc(value.to_owned()))
+            let norm = canonicalize_linux_identifier(value)?;
+            Ok(ParsedSubject::LinuxSvc(norm))
         }
         "linux.uid" => {
             let uid = value
@@ -364,5 +405,50 @@ mod tests {
         assert!(parse_subject("unknown:123").is_err());
         assert!(parse_subject("android.uid:4294967295").is_err());
         assert!(parse_subject("win.sys:other").is_err());
+    }
+
+    #[test]
+    fn linux_app_and_svc_canonicalize_to_ascii_lowercase() {
+        let app_mixed = parse_subject("linux.app:Org.Mozilla.Firefox").unwrap();
+        let app_lower = parse_subject("linux.app:org.mozilla.firefox").unwrap();
+        assert_eq!(app_mixed.canonical(), "linux.app:org.mozilla.firefox");
+        assert_eq!(app_mixed, app_lower);
+        assert_eq!(app_mixed.subject_id(), app_lower.subject_id());
+        // Must match C product_linux_sock_diag_format_subject golden FNV-1a IDs.
+        assert_eq!(app_mixed.subject_id(), 0x27f9_4506_ad33_e711);
+        assert_eq!(
+            canonicalize_subject("linux.app:Org.Gnome.Text-Editor").unwrap(),
+            "linux.app:org.gnome.text-editor"
+        );
+        assert_eq!(
+            canonicalize_subject("linux.app:com.ValveSoftware.Steam").unwrap(),
+            "linux.app:com.valvesoftware.steam"
+        );
+
+        let svc_mixed = parse_subject("linux.svc:Systemd-Resolved.Service").unwrap();
+        let svc_lower = parse_subject("linux.svc:systemd-resolved.service").unwrap();
+        assert_eq!(svc_mixed.canonical(), "linux.svc:systemd-resolved.service");
+        assert_eq!(svc_mixed, svc_lower);
+        assert_eq!(svc_mixed.subject_id(), svc_lower.subject_id());
+        assert_eq!(svc_mixed.subject_id(), 0xb0a5_62f4_2a35_e202);
+        assert_eq!(
+            canonicalize_subject("linux.svc:openvpn-client@home.service").unwrap(),
+            "linux.svc:openvpn-client@home.service"
+        );
+
+        // Enforce C product_linux_sock_diag_format_subject identifier charset, length, and delimiter rules.
+        assert!(parse_subject("linux.app:-leading").is_err());
+        assert!(parse_subject("linux.app:.leading").is_err());
+        assert!(parse_subject("linux.app:trailing-").is_err());
+        assert!(parse_subject("linux.app:trailing.").is_err());
+        assert!(parse_subject("linux.app:double--dash").is_err());
+        assert!(parse_subject("linux.app:bad!char").is_err());
+        assert!(parse_subject("linux.svc:bad?char").is_err());
+        assert!(parse_subject(&format!("linux.app:{}", "a".repeat(129))).is_err());
+        assert!(parse_subject(&format!("linux.app:{}", "a".repeat(128))).is_ok());
+
+        // Android package names remain case-sensitive per Android PackageManager rules.
+        let android_mixed = parse_subject("android.app:com.Example.App").unwrap();
+        assert_eq!(android_mixed.canonical(), "android.app:com.Example.App");
     }
 }

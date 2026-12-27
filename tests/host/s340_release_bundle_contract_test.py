@@ -633,7 +633,13 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
         (host_art / "share" / "vpp" / "api" / "plugins" / "product_core.api.json").write_text(
             "{}\n", encoding="utf-8"
         )
-        shutil.copy2(true_bin, host_art / "bin" / "sakamoto-product-core-host")
+        host_cli = host_art / "bin" / "sakamoto-product-core-host"
+        host_cli.write_bytes(
+            self._build_minimal_elf64_with_needed(
+                "libc.so.6", runpath="$ORIGIN/../lib:/usr/lib/sakamoto/vpp/lib"
+            )
+        )
+        host_cli.chmod(0o755)
         shutil.copy2(true_bin, host_art / "bin" / "vpp")
         shutil.copy2(true_bin, host_art / "lib" / "vpp_plugins" / "product_core_plugin.so")
         dummy_lib = host_art / "lib" / "libdummy.so.0"
@@ -682,8 +688,47 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
                     ["dpkg-deb", "-f", str(expected_deb), "Depends"], text=True
                 ).strip()
                 self.assertNotIn("libstdc++6", actual_depends)
+                deb_files = subprocess.check_output(
+                    ["dpkg-deb", "-c", str(expected_deb)], text=True
+                )
+                self.assertNotIn("etc/ld.so.conf.d/sakamoto.conf", deb_files)
+                for maint in ("preinst", "postinst", "postrm"):
+                    maint_text = subprocess.check_output(
+                        ["dpkg-deb", "-I", str(expected_deb), maint], text=True
+                    )
+                    self.assertIn("rm_conffile /etc/ld.so.conf.d/sakamoto.conf", maint_text)
                 if distro == "debian13":
                     debian13_versions.append(actual_ver)
+
+        # Negative check (C-P1-09): build-deb.sh must reject sakamoto-product-core-host
+        # lacking a private DT_RUNPATH pointing to /usr/lib/sakamoto/vpp/lib.
+        shutil.copy2(true_bin, host_cli)
+        no_runpath_res = subprocess.run(
+            [
+                "bash",
+                str(BUILD_DEB_SCRIPT),
+                "--distro",
+                "debian13",
+                "--host-artifact",
+                str(host_art),
+                "--ui-binary",
+                str(ui_bin),
+                "--output-dir",
+                str(deb_out),
+            ],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(no_runpath_res.returncode, 0, "missing DT_RUNPATH must be rejected")
+        self.assertIn("DT_RUNPATH", no_runpath_res.stderr)
+        host_cli.write_bytes(
+            self._build_minimal_elf64_with_needed(
+                "libc.so.6", runpath="$ORIGIN/../lib:/usr/lib/sakamoto/vpp/lib"
+            )
+        )
+        host_cli.chmod(0o755)
 
         build_deb_source = BUILD_DEB_SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("libstdc++6", build_deb_source)
@@ -718,8 +763,8 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
                 self.assertIn("invalid --version", res.stderr)
 
     @staticmethod
-    def _build_minimal_elf64_with_needed(lib_name: str) -> bytes:
-        """Build a valid minimal 64-bit little-endian ELF ET_DYN with DT_NEEDED."""
+    def _build_minimal_elf64_with_needed(lib_name: str, runpath: str | None = None) -> bytes:
+        """Build a valid minimal 64-bit little-endian ELF ET_DYN with DT_NEEDED (and optional DT_RUNPATH)."""
         ehdr_size = 64
         phdr_size = 56
         phnum = 2
@@ -727,24 +772,37 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
         shnum = 3
 
         dyn_off = ehdr_size + phdr_size * phnum  # 176 (8-byte aligned)
+        lib_bytes = lib_name.encode("ascii")
+        dynstr_parts = [b"\x00", lib_bytes, b"\x00"]
+        runpath_off = None
+        if runpath is not None:
+            runpath_off = sum(len(p) for p in dynstr_parts)
+            dynstr_parts.extend([runpath.encode("ascii"), b"\x00"])
+        dyn_name_off = sum(len(p) for p in dynstr_parts)
+        dynstr_parts.append(b".dynamic\x00")
+        str_name_off = sum(len(p) for p in dynstr_parts)
+        dynstr_parts.append(b".dynstr\x00")
+        dynstr = b"".join(dynstr_parts)
+
         dyn_entries = [
             (1, 1),  # DT_NEEDED -> offset 1 in .dynstr
-            (5, 0),  # DT_STRTAB -> filled below
-            (10, 0),  # DT_STRSZ -> filled below
-            (0, 0),  # DT_NULL
         ]
+        if runpath_off is not None:
+            dyn_entries.append((29, runpath_off))  # DT_RUNPATH
+        strtab_idx = len(dyn_entries)
+        dyn_entries.append((5, 0))  # DT_STRTAB -> filled below
+        strsz_idx = len(dyn_entries)
+        dyn_entries.append((10, 0))  # DT_STRSZ -> filled below
+        dyn_entries.append((0, 0))  # DT_NULL
+
         dyn_size = len(dyn_entries) * 16
         str_off = dyn_off + dyn_size
-        lib_bytes = lib_name.encode("ascii")
-        dyn_name_off = 1 + len(lib_bytes) + 1
-        str_name_off = dyn_name_off + len(b".dynamic\x00")
-        dynstr = b"\x00" + lib_bytes + b"\x00.dynamic\x00.dynstr\x00"
         pad_len = (8 - (len(dynstr) % 8)) % 8
         shoff = str_off + len(dynstr) + pad_len
         total_size = shoff + shdr_size * shnum
 
-        dyn_entries[1] = (5, str_off)
-        dyn_entries[2] = (10, len(dynstr))
+        dyn_entries[strtab_idx] = (5, str_off)
+        dyn_entries[strsz_idx] = (10, len(dynstr))
 
         e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
         ehdr = struct.pack(
@@ -828,7 +886,13 @@ class ReleaseBundleStagerContractTest(unittest.TestCase):
         (host_art / "share" / "vpp" / "api" / "plugins" / "product_core.api.json").write_text(
             "{}\n", encoding="utf-8"
         )
-        shutil.copy2(true_bin, host_art / "bin" / "sakamoto-product-core-host")
+        host_cli = host_art / "bin" / "sakamoto-product-core-host"
+        host_cli.write_bytes(
+            self._build_minimal_elf64_with_needed(
+                "libc.so.6", runpath="$ORIGIN/../lib:/usr/lib/sakamoto/vpp/lib"
+            )
+        )
+        host_cli.chmod(0o755)
         shutil.copy2(true_bin, host_art / "bin" / "vpp")
         dummy_lib = host_art / "lib" / "libdummy.so.0"
         dummy_lib.write_bytes(b"synthetic-shared-lib\n")

@@ -576,6 +576,7 @@ fn open_mode_rejects_bad_schema_and_over_capacity_rows_early() {
             record: DnsRecord::default(),
             received_us: 1_700_000_000_000_000,
             received_clock: None,
+            subject: None,
         })
         .unwrap();
         for i in 0..=MAX_DNS_RECENT {
@@ -1146,7 +1147,7 @@ fn schema_v1_migrates_losslessly_to_v2_and_supports_subject_46bit_and_scope_quer
                 uid: 10150,
                 subject_kind: SUBJECT_KIND_APP,
                 network: 1,
-                declared_action: 2,
+                declared_action: 1,
                 actual_action: 2,
                 mode: 0,
                 scope_id: 7,
@@ -1587,7 +1588,7 @@ fn max_length_subject_with_extreme_numeric_fields_stays_within_192b_sqlite_limit
         ports: [51000, 443],
         packets: [1, 0],
         bytes: [120, 0],
-        ended: true,
+        ended: false,
         activity_utc_us: ts,
         attribution: [
             Attribution {
@@ -1752,5 +1753,418 @@ fn forward_wan_to_lan_reply_block_attributes_lan_device_ip_and_validate_state_ch
     assert!(ObservationStore::validate_state(&invalid_rule_mode).is_err());
 
     store.close().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resource_scope_drops_accepted_and_batch_isolates_invalid_records() {
+    let root = std::env::temp_dir().join(format!("skm35-scope-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("overall.json");
+    let mut store = ObservationStore::open(&path).unwrap();
+    let ts = 1_700_000_120_000_000u64;
+
+    // 1. Real Resource Scope drops for all scope_drop_reason in 1..=5
+    //    (declared_action = 1 ALLOW, actual_action = 2 DROP, mode = 0).
+    let mut scope_batch = Vec::new();
+    for reason in 1u8..=5 {
+        scope_batch.push(FlowRecord {
+            generation: 1,
+            slot: 100 + u32::from(reason),
+            sequence: 1,
+            incarnation: 100 + u64::from(reason),
+            uid: 1000,
+            network: 1,
+            family: 4,
+            protocol: 6,
+            addresses: vec![10, 0, 0, 2, 1, 1, 1, 1],
+            ports: [40000 + u16::from(reason), 443],
+            packets: [2, 0],
+            bytes: [160, 0],
+            ended: true,
+            blocked: true,
+            end_reason: 2,
+            activity_utc_us: ts,
+            attribution: [
+                Attribution {
+                    valid: true,
+                    segment: 1,
+                    activity_utc_us: ts,
+                    policy_generation: 1,
+                    policy_revision: 1,
+                    policy_hash: 99,
+                    winner: if reason == 1 { 0 } else { 65537 },
+                    uid: 1000,
+                    declared_action: 1, // ALLOW
+                    actual_action: 2,   // DROP by resource scope
+                    mode: 0,
+                    scope_id: 7,
+                    scope_drop_reason: reason,
+                    name: if reason == 1 { String::new() } else { "allow-with-scope".into() },
+                    ..Default::default()
+                },
+                Attribution::default(),
+            ],
+            ..Default::default()
+        });
+    }
+    store.consume(&scope_batch, ts).unwrap();
+    assert_eq!(store.state.meta.rejected, 0);
+    assert_eq!(store.state.meta.totals.packets, [10, 0]);
+
+    // 1b. OBSERVE mode (mode == 1) with Resource Scope drop (declared_action == 2,
+    //     actual_action == 2, scope_drop_reason in 1..=5) MUST be accepted to match C datapath.
+    let mut observe_scope_drop = FlowRecord {
+        generation: 1,
+        slot: 199,
+        sequence: 1,
+        incarnation: 199,
+        uid: 1000,
+        network: 1,
+        family: 4,
+        protocol: 6,
+        addresses: vec![10, 0, 0, 2, 1, 1, 1, 1],
+        ports: [51199, 443],
+        packets: [2, 0],
+        bytes: [160, 0],
+        ended: true,
+        activity_utc_us: ts + 500,
+        attribution: [
+            Attribution {
+                valid: true,
+                segment: 1,
+                activity_utc_us: ts + 500,
+                policy_generation: 1,
+                policy_revision: 1,
+                policy_hash: 99,
+                winner: 65540,
+                uid: 1000,
+                declared_action: 2,
+                actual_action: 2,
+                mode: 1,
+                scope_id: 7,
+                scope_drop_reason: 3,
+                name: "observe-scope-drop".into(),
+                ..Default::default()
+            },
+            Attribution::default(),
+        ],
+        ..Default::default()
+    };
+    store.consume(&[observe_scope_drop.clone()], ts + 500).unwrap();
+    assert_eq!(store.state.meta.rejected, 0);
+    assert_eq!(store.state.meta.totals.packets, [12, 0]);
+
+    // 1c. scope_drop_reason == 5 (INVALID) with scope_id == 0 (ALLOW -> DROP) MUST be accepted.
+    let mut invalid_scope_drop = observe_scope_drop.clone();
+    invalid_scope_drop.slot = 198;
+    invalid_scope_drop.incarnation = 198;
+    invalid_scope_drop.packets = [2, 0];
+    invalid_scope_drop.bytes = [200, 0];
+    invalid_scope_drop.attribution[0].mode = 0;
+    invalid_scope_drop.attribution[0].declared_action = 1;
+    invalid_scope_drop.attribution[0].actual_action = 2;
+    invalid_scope_drop.attribution[0].scope_id = 0;
+    invalid_scope_drop.attribution[0].scope_drop_reason = 5;
+    invalid_scope_drop.attribution[0].winner = 65541;
+    invalid_scope_drop.attribution[0].name = "invalid-scope-drop".into();
+    store.consume(&[invalid_scope_drop], ts + 600).unwrap();
+    assert_eq!(store.state.meta.rejected, 0);
+    assert_eq!(store.state.meta.totals.packets, [14, 0]);
+
+    // 2. Mixed batch:
+    //    [good_before, bad_action_no_scope, bad_scope_allow_malformed,
+    //     bad_enforce_drop_with_scope, bad_scope_reason1_zero_id,
+    //     bad_start_packets, bad_rule_ref_conflict, good_after]
+    //    Bad records (including observation_rule_reference_conflict) must be rejected
+    //    individually without dropping good_before or good_after!
+    let make_good = |slot: u32| FlowRecord {
+        generation: 1,
+        slot,
+        sequence: 1,
+        incarnation: u64::from(slot),
+        uid: 1000,
+        network: 1,
+        family: 4,
+        protocol: 6,
+        addresses: vec![10, 0, 0, 2, 8, 8, 8, 8],
+        ports: [50000 + slot as u16, 443],
+        packets: [3, 0],
+        bytes: [240, 0],
+        ended: true,
+        activity_utc_us: ts + 1000,
+        attribution: [
+            Attribution {
+                valid: true,
+                segment: 1,
+                activity_utc_us: ts + 1000,
+                policy_generation: 1,
+                policy_revision: 1,
+                policy_hash: 99,
+                winner: 65538,
+                uid: 1000,
+                declared_action: 1,
+                actual_action: 1,
+                mode: 0,
+                name: "allow-ok".into(),
+                ..Default::default()
+            },
+            Attribution::default(),
+        ],
+        ..Default::default()
+    };
+
+    let mut bad_no_scope = make_good(202);
+    bad_no_scope.attribution[0].actual_action = 2; // declared=1, actual=2, scope_drop_reason=0 -> illegal!
+
+    // Malformed: scope_drop_reason != 0 with actual_action == 1 (ALLOW) -> MUST be rejected!
+    let mut bad_scope_allow = make_good(203);
+    bad_scope_allow.attribution[0].scope_id = 7;
+    bad_scope_allow.attribution[0].scope_drop_reason = 2;
+    bad_scope_allow.attribution[0].actual_action = 1;
+
+    // Malformed: ENFORCE (mode==0) declared_action==2 (DROP) never runs enforce_scope_set -> MUST reject!
+    let mut bad_enforce_drop_scope = make_good(207);
+    bad_enforce_drop_scope.attribution[0].mode = 0;
+    bad_enforce_drop_scope.attribution[0].declared_action = 2;
+    bad_enforce_drop_scope.attribution[0].actual_action = 2;
+    bad_enforce_drop_scope.attribution[0].scope_id = 7;
+    bad_enforce_drop_scope.attribution[0].scope_drop_reason = 1;
+
+    // Malformed: scope_drop_reason in 1..=4 requires non-zero scope_id -> MUST reject!
+    let mut bad_scope_zero_id = make_good(208);
+    bad_scope_zero_id.attribution[0].mode = 0;
+    bad_scope_zero_id.attribution[0].declared_action = 1;
+    bad_scope_zero_id.attribution[0].actual_action = 2;
+    bad_scope_zero_id.attribution[0].scope_id = 0;
+    bad_scope_zero_id.attribution[0].scope_drop_reason = 1;
+
+    let mut bad_start_packets = make_good(204);
+    bad_start_packets.attribution[0].start_packets = 99; // exceeds record.packets[0]=3!
+
+    // Rule reference conflict: same winner/key in same minute as make_good(201), conflicting name!
+    let mut bad_rule_conflict = make_good(206);
+    bad_rule_conflict.attribution[0].name = "conflicting-rule-name".into();
+
+    // Silence unused-mut lint on observe_scope_drop
+    observe_scope_drop.slot = 199;
+
+    let mixed = vec![
+        make_good(201),
+        bad_no_scope,
+        bad_scope_allow,
+        bad_enforce_drop_scope,
+        bad_scope_zero_id,
+        bad_start_packets,
+        bad_rule_conflict,
+        make_good(205),
+    ];
+    let gaps_before = store.state.meta.gaps;
+    store.consume(&mixed, ts + 2000).unwrap();
+    assert_eq!(store.state.meta.rejected, 6, "all 6 invalid/conflicting records rejected");
+    assert_eq!(store.state.meta.gaps, gaps_before + 6);
+    assert_eq!(
+        store.state.meta.totals.packets,
+        [20, 0],
+        "both good_before (3) and good_after (3) must be persisted alongside scope drops (14)"
+    );
+    assert!(store.save_error.is_none(), "bad records must not poison save_error");
+    store.flush().unwrap();
+    store.close().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dns_persists_subject_and_readonly_query_never_creates_lock_and_byte_bounds_enforced() {
+    use sakamoto_product_observation::activity::{ActivityKind, ActivityPageParams};
+    use sakamoto_product_observation::dns_observation::DnsRecord;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("skm35-store-p1-11-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("overall.json");
+    let ts = 1_700_000_240_000_000u64;
+
+    let mut uid_map = HashMap::new();
+    uid_map.insert(1000u32, "linux.app:org.mozilla.firefox".to_string());
+    let mut store = ObservationStore::open_with_boot_count_and_subjects(&path, None, &uid_map).unwrap();
+    store.begin_generation(1).unwrap();
+
+    // 1. Persist DNS record with resolved subject from uid_directory.
+    let dns = DnsRecord {
+        generation: 1,
+        owner: 0,
+        token: 42,
+        incarnation: 0,
+        activity_utc_us: ts,
+        uid: 1000,
+        network: 1,
+        slot: u32::MAX,
+        id: 101,
+        query_flags: 0x0100,
+        qtype: 1,
+        qclass: 1,
+        source_port: 54321,
+        resolver_port: 53,
+        family: 4,
+        protocol: 17,
+        direction: 3,
+        availability: 9,
+        caller: 1,
+        coverage: 1,
+        declared_action: 1,
+        actual_action: 1,
+        domain_available: true,
+        stage: 1,
+        source_address: [10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        resolver_address: [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        rule_name: "dns_allow".into(),
+        name: "example.com".into(),
+        ..Default::default()
+    };
+    store.consume_dns(&[dns], ts).unwrap();
+
+    // 2. Persist a large Baseline row (> 4096 bytes, <= 8192 bytes) and ensure flush + reopen succeed.
+    let big_flow = FlowRecord {
+        generation: 1,
+        slot: 777,
+        sequence: 1,
+        incarnation: 777,
+        uid: 1000,
+        network: 1,
+        family: 4,
+        protocol: 6,
+        addresses: vec![10, 0, 0, 2, 93, 184, 216, 34],
+        ports: [51111, 443],
+        packets: [10, 10],
+        bytes: [1000, 1000],
+        ended: false,
+        activity_utc_us: ts,
+        attribution: [
+            Attribution {
+                valid: true,
+                segment: 1,
+                activity_utc_us: ts,
+                policy_generation: 1,
+                policy_revision: 1,
+                policy_hash: 77,
+                winner: 65537,
+                uid: 1000,
+                declared_action: 1,
+                actual_action: 1,
+                name: "a".repeat(63),
+                ..Default::default()
+            },
+            Attribution {
+                valid: true,
+                segment: 1,
+                activity_utc_us: ts,
+                policy_generation: 1,
+                policy_revision: 1,
+                policy_hash: 77,
+                winner: 65538,
+                uid: 1000,
+                declared_action: 1,
+                actual_action: 1,
+                name: "b".repeat(63),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    store.consume(&[big_flow], ts).unwrap();
+    store.flush().unwrap();
+    store.close().unwrap();
+    drop(store);
+
+    // Manually insert a valid 5000-byte baseline payload (between 4096 and 8192) to verify 8192B bound.
+    let db_path = path.with_extension("sqlite3");
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let existing: Vec<u8> = db
+            .query_row("SELECT value FROM observation WHERE kind=1 LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let mut padded = existing.clone();
+        // Pad trailing JSON whitespace to ~5000 bytes (valid JSON, > 4096B, < 8192B)
+        padded.resize(5000, b' ');
+        db.execute(
+            "UPDATE observation SET value=?1 WHERE kind=1",
+            rusqlite::params![padded],
+        )
+        .unwrap();
+    }
+
+    // 3. Remove `.lock` file: `query_saved_activity_page` MUST succeed without creating `.lock`,
+    //    AND MUST read back the persisted DNS subject even with empty uid_directory!
+    let lock_path = path.with_extension("lock");
+    let _ = std::fs::remove_file(&lock_path);
+    let page = ObservationStore::query_saved_activity_page(
+        &path,
+        &ActivityPageParams {
+            kind: ActivityKind::Dns,
+            ..Default::default()
+        },
+    )
+    .expect("read-only query must succeed without .lock and with >4096B baseline");
+    assert!(!lock_path.exists(), "read-only query MUST NOT create .lock file");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].subject, "linux.app:org.mozilla.firefox");
+
+    // Also verify read-only directory (0o500) works when SQLite does not need WAL -shm creation.
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+    }
+    let _ = std::fs::remove_file(&lock_path);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let page_ro = ObservationStore::query_saved_activity_page(
+        &path,
+        &ActivityPageParams {
+            kind: ActivityKind::Dns,
+            ..Default::default()
+        },
+    )
+    .expect("read-only query must succeed on 0500 read-only dir");
+    assert!(!lock_path.exists(), "read-only query on 0500 dir MUST NOT create .lock");
+    assert_eq!(page_ro.items[0].subject, "linux.app:org.mozilla.firefox");
+
+    // Restore write permission for negative byte-length check tests.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 4. Multi-byte UTF-8 key: 70 chars of 3-byte UTF-8 = 210 bytes (> 192B, < 192 chars).
+    //    SQLite byte-length check MUST reject with observation_store_bounds!
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let utf8_key = "中".repeat(70);
+        assert!(utf8_key.chars().count() < 192 && utf8_key.len() > 192);
+        db.execute(
+            "INSERT INTO observation(kind, key, value) VALUES(4, ?1, X'7B7D')",
+            rusqlite::params![utf8_key],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        ObservationStore::query_saved(&path).unwrap_err(),
+        "observation_store_bounds"
+    );
+
+    // Clean up bad UTF-8 key and verify >8192B baseline is also rejected.
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute("DELETE FROM observation WHERE kind=4", []).unwrap();
+        let over_8192 = vec![b' '; 8193];
+        db.execute(
+            "UPDATE observation SET value=?1 WHERE kind=1",
+            rusqlite::params![over_8192],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        ObservationStore::query_saved(&path).unwrap_err(),
+        "observation_store_bounds"
+    );
+
     std::fs::remove_dir_all(root).unwrap();
 }

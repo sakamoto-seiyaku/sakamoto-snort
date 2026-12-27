@@ -1,7 +1,19 @@
 #!/bin/sh
 set -e
 
-if command -v ldconfig >/dev/null 2>&1; then
+had_obsolete_ldconf=0
+if [ -e /etc/ld.so.conf.d/sakamoto.conf ] \
+  || [ -e /etc/ld.so.conf.d/sakamoto.conf.dpkg-remove ] \
+  || [ -e /etc/ld.so.conf.d/sakamoto.conf.dpkg-backup ]; then
+  had_obsolete_ldconf=1
+fi
+if [ -n "${DPKG_MAINTSCRIPT_NAME:-}" ] && [ -n "${DPKG_MAINTSCRIPT_PACKAGE:-}" ] \
+  && command -v dpkg-maintscript-helper >/dev/null 2>&1 \
+  && dpkg-maintscript-helper supports rm_conffile 2>/dev/null; then
+  dpkg-maintscript-helper rm_conffile /etc/ld.so.conf.d/sakamoto.conf "" -- "$@"
+fi
+if [ "$had_obsolete_ldconf" = "1" ] && [ ! -e /etc/ld.so.conf.d/sakamoto.conf ] \
+  && command -v ldconfig >/dev/null 2>&1; then
   ldconfig || true
 fi
 

@@ -408,6 +408,8 @@ pub struct RuleDocumentV2 {
     pub dns: Option<DnsSettingsV2>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub forward_protection_enabled: bool,
+    #[serde(default = "default_true")]
+    pub over_budget_fail_closed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -435,6 +437,7 @@ impl RuleDocumentV2 {
             subscriptions: Vec::new(),
             dns: None,
             forward_protection_enabled: false,
+            over_budget_fail_closed: true,
             groups: Vec::new(),
             edges: Vec::new(),
             bindings: Vec::new(),
@@ -1262,6 +1265,7 @@ impl RuleDocumentV2 {
             subscriptions,
             dns: None,
             forward_protection_enabled: false,
+            over_budget_fail_closed: true,
             groups: v1.groups.clone(),
             edges: v1.edges.clone(),
             bindings: retained_bindings,
@@ -1275,6 +1279,14 @@ impl RuleDocumentV2 {
     /// `FORWARD`, inline scopes, `network_gates`, `dns`) are preserved on the
     /// authoritative `RuleDocumentV2` via `merge_from_v1_rules`.
     pub fn to_v1_compat(&self) -> RuleDocument {
+        self.to_v1_compat_for_platform(None)
+    }
+
+    /// Platform-aware variant of [`Self::to_v1_compat`]. When `target_platform`
+    /// is supplied, foreign-platform UID subjects (e.g. `linux.uid:*` on Android
+    /// or `android.uid:*` on Linux) are omitted even if `validate_and_normalize`
+    /// has not been run on `self`.
+    pub fn to_v1_compat_for_platform(&self, target_platform: Option<TargetPlatform>) -> RuleDocument {
         let mut lists = self.domain_lists.clone();
         let ip_lists: Vec<IpList> = self
             .ip_lists
@@ -1312,22 +1324,95 @@ impl RuleDocumentV2 {
         }
         let mut next_scope_id: u32 = 1;
         let mut rules = Vec::with_capacity(self.rules.len());
-        let mut bindings = self.bindings.clone();
-        let mut next_binding_id = bindings
-            .iter()
-            .map(|b| b[0])
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        let mut old_to_new_rule_idx: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::with_capacity(self.rules.len());
+        let mut observe_v1_targets: Vec<(u32, u32)> = Vec::new();
 
         for (idx, r) in self.rules.iter().enumerate() {
+            // Never project disabled or foreign-platform-inactive rules into active v1 rules.
+            if !r.enabled || r.foreign_platform_inactive {
+                continue;
+            }
+            // Only global (None) or numeric UID subjects matching `target_platform`
+            // (when specified) can be represented in v1 without silently widening
+            // named app/device/subnet rules to UID_ANY or leaking foreign UIDs.
             let uid = match r.subject.as_deref() {
                 None => UID_ANY,
                 Some(s) => match parse_subject(s) {
-                    Ok(ParsedSubject::AndroidUid(u) | ParsedSubject::LinuxUid(u)) => u,
-                    _ => UID_ANY,
+                    Ok(parsed @ (ParsedSubject::AndroidUid(u) | ParsedSubject::LinuxUid(u))) => {
+                        if target_platform.is_some_and(|p| parsed.is_foreign_for(p)) {
+                            continue;
+                        }
+                        u
+                    }
+                    _ => continue,
                 },
             };
+            // Multi-port rules cannot be represented in v1 without silently dropping port ranges.
+            if r.src_ports.len() > 1 || r.dst_ports.len() > 1 {
+                continue;
+            }
+            // Multi-CIDR or combined CIDR+list selectors cannot be represented losslessly in v1
+            // without silently dropping CIDRs or inverting OR-vs-AND semantics.
+            if let Some(sel) = &r.src_ip_selector {
+                if sel.cidrs.len() > 1 || (!sel.cidrs.is_empty() && !sel.list_names.is_empty()) {
+                    continue;
+                }
+                if sel
+                    .list_names
+                    .iter()
+                    .any(|name| !ip_lists.iter().any(|l| l.name == *name))
+                {
+                    continue;
+                }
+            }
+            if let Some(sel) = &r.dst_ip_selector {
+                if sel.cidrs.len() > 1 || (!sel.cidrs.is_empty() && !sel.list_names.is_empty()) {
+                    continue;
+                }
+                if sel
+                    .list_names
+                    .iter()
+                    .any(|name| !ip_lists.iter().any(|l| l.name == *name))
+                {
+                    continue;
+                }
+            }
+            let has_legacy_expr = r
+                .legacy_expression_hex
+                .as_deref()
+                .is_some_and(|hex| !hex.is_empty() && hex != "-");
+            let has_structured_l7_or_domain = r
+                .domain_selector
+                .as_ref()
+                .is_some_and(|d| !d.is_empty())
+                || !r.l7_protocols.is_empty()
+                || r.ech_only
+                || r.quic_v2
+                || r.grpc;
+            if has_legacy_expr && has_structured_l7_or_domain {
+                continue;
+            }
+            if !has_legacy_expr
+                && r.l7_protocols
+                    .iter()
+                    .any(|name| l7_protocol_or_signal_id_from_name(name).is_none())
+            {
+                continue;
+            }
+            if let Some(ds) = &r.domain_selector {
+                if ds
+                    .list_names
+                    .iter()
+                    .any(|name| !lists.iter().any(|l| l.name == *name))
+                {
+                    continue;
+                }
+                let projected_list_count = lists.len() + usize::from(!ds.domains.is_empty());
+                if projected_list_count > (u16::MAX as usize) + 1 {
+                    continue;
+                }
+            }
             let action = match r.action {
                 RuleActionV2::Allow => ACTION_ALLOW,
                 RuleActionV2::Block | RuleActionV2::Reject => ACTION_DROP,
@@ -1389,8 +1474,8 @@ impl RuleDocumentV2 {
                     domain_list_indices.push(pos);
                 }
             }
-            let expression_hex = if let Some(hex) = &r.legacy_expression_hex {
-                (!hex.is_empty() && hex != "-").then(|| hex.clone())
+            let expression_hex = if has_legacy_expr {
+                r.legacy_expression_hex.clone()
             } else {
                 fn encode_app_proto_rpn(id: u32) -> String {
                     let b = id.to_le_bytes();
@@ -1497,18 +1582,13 @@ impl RuleDocumentV2 {
                 None => None,
                 Some(ResourceScopeRefV2::ById { scope_id }) => Some(*scope_id),
                 Some(ResourceScopeRefV2::Inline(spec)) => {
-                    let sid = spec.scope_id.filter(|&id| id != 0).unwrap_or_else(|| {
-                        while used_scope_ids.contains(&next_scope_id) {
-                            next_scope_id = next_scope_id.saturating_add(1);
-                            if next_scope_id == u32::MAX && used_scope_ids.contains(&u32::MAX) {
-                                break;
-                            }
-                        }
-                        let allocated = next_scope_id;
-                        used_scope_ids.insert(allocated);
-                        next_scope_id = next_scope_id.saturating_add(1);
-                        allocated
-                    });
+                    let sid = match spec.scope_id.filter(|&id| id != 0) {
+                        Some(explicit) => explicit,
+                        None => match allocate_inline_scope_id(&mut used_scope_ids, &mut next_scope_id) {
+                            Ok(allocated) => allocated,
+                            Err(_) => continue,
+                        },
+                    };
                     if !scopes.iter().any(|sc| sc.scope_id == sid) {
                         scopes.push(ScopeEntry {
                             scope_id: sid,
@@ -1548,6 +1628,8 @@ impl RuleDocumentV2 {
                 version: r.legacy_version.unwrap_or(0),
                 base_version: r.legacy_base_version.unwrap_or(0),
             };
+            let v1_idx = rules.len() as u32;
+            old_to_new_rule_idx.insert(idx as u32, v1_idx);
             rules.push(RuleEntry {
                 name: r.name.clone(),
                 source: r.source.clone(),
@@ -1560,18 +1642,56 @@ impl RuleDocumentV2 {
                 structured_pred: r.structured_pred.clone(),
             });
 
-            if r.observe
-                && !bindings.iter().any(|b| {
-                    b[2] == super::RULE_CONFIG_KIND_RULE
-                        && b[3] == idx as u32
-                        && b[4] == super::RULE_CONFIG_MODE_OBSERVE
-                })
-            {
+            if r.observe {
+                observe_v1_targets.push((v1_idx, uid));
+            }
+        }
+
+        // Remap graph edges and bindings to surviving v1 rule indices; drop references to
+        // rules that were omitted from the v1 projection.
+        let edges: Vec<[u32; 3]> = self
+            .edges
+            .iter()
+            .filter_map(|&e| {
+                if e[1] == super::RULE_CONFIG_KIND_RULE {
+                    old_to_new_rule_idx
+                        .get(&e[2])
+                        .map(|&new_idx| [e[0], e[1], new_idx])
+                } else {
+                    Some(e)
+                }
+            })
+            .collect();
+        let mut bindings: Vec<[u32; 5]> = self
+            .bindings
+            .iter()
+            .filter_map(|&b| {
+                if b[2] == super::RULE_CONFIG_KIND_RULE {
+                    old_to_new_rule_idx
+                        .get(&b[3])
+                        .map(|&new_idx| [b[0], b[1], b[2], new_idx, b[4]])
+                } else {
+                    Some(b)
+                }
+            })
+            .collect();
+        let mut next_binding_id = bindings
+            .iter()
+            .map(|b| b[0])
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        for (v1_idx, uid) in observe_v1_targets {
+            if !bindings.iter().any(|b| {
+                b[2] == super::RULE_CONFIG_KIND_RULE
+                    && b[3] == v1_idx
+                    && b[4] == super::RULE_CONFIG_MODE_OBSERVE
+            }) {
                 bindings.push([
                     next_binding_id,
                     uid,
                     super::RULE_CONFIG_KIND_RULE,
-                    idx as u32,
+                    v1_idx,
                     super::RULE_CONFIG_MODE_OBSERVE,
                 ]);
                 next_binding_id = next_binding_id.saturating_add(1);
@@ -1582,7 +1702,7 @@ impl RuleDocumentV2 {
             format: CONFIG_FORMAT_V1.to_string(),
             rules,
             groups: self.groups.clone(),
-            edges: self.edges.clone(),
+            edges,
             bindings,
             lists,
             ip_lists: (!ip_lists.is_empty()).then_some(ip_lists),
@@ -1602,6 +1722,7 @@ impl RuleDocumentV2 {
         next.network_gates = self.network_gates.clone();
         next.dns = self.dns.clone();
         next.forward_protection_enabled = self.forward_protection_enabled;
+        next.over_budget_fail_closed = self.over_budget_fail_closed;
         if next.subscriptions.is_empty() && !self.subscriptions.is_empty() {
             next.subscriptions = self.subscriptions.clone();
         }
@@ -1648,6 +1769,21 @@ impl RuleDocumentV2 {
             entries,
         }
     }
+}
+
+fn allocate_inline_scope_id(
+    used_scope_ids: &mut std::collections::BTreeSet<u32>,
+    next_scope_id: &mut u32,
+) -> Result<u32, &'static str> {
+    let mut candidate = *next_scope_id;
+    while used_scope_ids.contains(&candidate) {
+        candidate = candidate
+            .checked_add(1)
+            .ok_or("inline scope_id space exhausted")?;
+    }
+    used_scope_ids.insert(candidate);
+    *next_scope_id = candidate.saturating_add(1);
+    Ok(candidate)
 }
 
 #[cfg(test)]
@@ -1968,5 +2104,123 @@ mod r1_regression_tests {
             "promoted single-UID observe binding must be consumed"
         );
         assert!(!roundtrip.rules[1].observe);
+    }
+
+    #[test]
+    fn to_v1_compat_omits_disabled_foreign_named_and_non_lossless_rules_without_inversion() {
+        let mut doc = RuleDocumentV2::empty();
+
+        // 0: Disabled rule -> MUST NOT be emitted into v1
+        let mut disabled = PolicyRuleV2::new("disabled-block", "user");
+        disabled.enabled = false;
+        disabled.subject = Some("linux.uid:1000".into());
+        disabled.action = RuleActionV2::Block;
+        doc.rules.push(disabled);
+
+        // 1: Foreign-platform rule -> MUST NOT be emitted into v1
+        let mut foreign = PolicyRuleV2::new("foreign-android", "user");
+        foreign.subject = Some("android.uid:10123".into());
+        foreign.foreign_platform_inactive = true;
+        foreign.action = RuleActionV2::Block;
+        doc.rules.push(foreign);
+
+        // 2: Named app subject -> MUST NOT widen to UID_ANY
+        let mut named_app = PolicyRuleV2::new("firefox-block", "user");
+        named_app.subject = Some("linux.app:org.mozilla.firefox".into());
+        named_app.action = RuleActionV2::Block;
+        doc.rules.push(named_app);
+
+        // 3: Device IP subject -> MUST NOT widen to UID_ANY
+        let mut device_rule = PolicyRuleV2::new("device-allow", "user");
+        device_rule.subject = Some("device.ip:192.168.1.50".into());
+        device_rule.action = RuleActionV2::Allow;
+        doc.rules.push(device_rule);
+
+        // 4: Subnet subject -> MUST NOT widen to UID_ANY
+        let mut subnet_rule = PolicyRuleV2::new("subnet-block", "user");
+        subnet_rule.subject = Some("subnet:192.168.1.0/24".into());
+        subnet_rule.action = RuleActionV2::Block;
+        doc.rules.push(subnet_rule);
+
+        // 5: Multi-port rule -> MUST NOT silently drop extra port range
+        let mut multi_port = PolicyRuleV2::new("multi-port", "user");
+        multi_port.subject = Some("linux.uid:1000".into());
+        multi_port.dst_ports = vec![PortRangeV2::single(80), PortRangeV2::single(443)];
+        doc.rules.push(multi_port);
+
+        // 6: Multi-CIDR rule -> MUST NOT silently drop extra CIDR
+        let mut multi_cidr = PolicyRuleV2::new("multi-cidr", "user");
+        multi_cidr.subject = Some("linux.uid:1000".into());
+        multi_cidr.dst_ip_selector = Some(IpSelectorV2 {
+            list_names: Vec::new(),
+            cidrs: vec!["10.0.0.0/8".into(), "172.16.0.0/12".into()],
+        });
+        doc.rules.push(multi_cidr);
+
+        // 7: Valid surviving observe rule -> MUST survive with remapped binding index 0
+        let mut survivor = PolicyRuleV2::new("valid-uid-observe", "user");
+        survivor.subject = Some("linux.uid:1005".into());
+        survivor.action = RuleActionV2::Block;
+        survivor.observe = true;
+        doc.rules.push(survivor);
+
+        doc.groups.push(1);
+        doc.edges.push([1, RULE_CONFIG_KIND_RULE, 0]); // points to skipped rule 0 -> dropped
+        doc.edges.push([1, RULE_CONFIG_KIND_RULE, 7]); // points to surviving rule 7 -> remapped to 0
+
+        let compat = doc.to_v1_compat();
+        assert_eq!(compat.rules.len(), 1, "only lossless active UID rule may survive");
+        assert_eq!(compat.rules[0].name, "valid-uid-observe");
+        assert_eq!(compat.edges, vec![[1, RULE_CONFIG_KIND_RULE, 0]]);
+        assert_eq!(compat.bindings.len(), 1);
+        assert_eq!(compat.bindings[0][1], 1005);
+        assert_eq!(compat.bindings[0][3], 0);
+        assert_eq!(compat.bindings[0][4], RULE_CONFIG_MODE_OBSERVE);
+
+        // Platform-aware to_v1_compat_for_platform filters foreign UIDs even when
+        // validate_and_normalize was bypassed (`foreign_platform_inactive == false`).
+        let mut unnormalized = RuleDocumentV2::empty();
+        let mut r_linux = PolicyRuleV2::new("linux-uid-raw", "user");
+        r_linux.subject = Some("linux.uid:1000".into());
+        let mut r_android = PolicyRuleV2::new("android-uid-raw", "user");
+        r_android.subject = Some("android.uid:10150".into());
+        unnormalized.rules.push(r_linux);
+        unnormalized.rules.push(r_android);
+
+        let android_v1 = unnormalized.to_v1_compat_for_platform(Some(TargetPlatform::Android));
+        assert_eq!(android_v1.rules.len(), 1);
+        assert_eq!(android_v1.rules[0].name, "android-uid-raw");
+        assert!(android_v1.rules[0].definition.contains("10150"));
+
+        let linux_v1 = unnormalized.to_v1_compat_for_platform(Some(TargetPlatform::Linux));
+        assert_eq!(linux_v1.rules.len(), 1);
+        assert_eq!(linux_v1.rules[0].name, "linux-uid-raw");
+        assert!(linux_v1.rules[0].definition.contains("1000"));
+    }
+
+    #[test]
+    fn over_budget_fail_closed_defaults_true_for_legacy_v2_json() {
+        let legacy_json = r#"{"format":"sakamoto-config-v2","schema":4,"rules":[]}"#;
+        let doc: RuleDocumentV2 = serde_json::from_str(legacy_json).unwrap();
+        assert!(doc.over_budget_fail_closed);
+
+        let disabled_json =
+            r#"{"format":"sakamoto-config-v2","schema":4,"rules":[],"over_budget_fail_closed":false}"#;
+        let doc_off: RuleDocumentV2 = serde_json::from_str(disabled_json).unwrap();
+        assert!(!doc_off.over_budget_fail_closed);
+
+        // Exhausted inline scope_id allocator at u32::MAX must return Err instead of silently reusing u32::MAX.
+        let mut used = std::collections::BTreeSet::new();
+        used.insert(u32::MAX);
+        let mut next = u32::MAX;
+        assert!(
+            allocate_inline_scope_id(&mut used, &mut next).is_err(),
+            "must return Err when u32::MAX is already used"
+        );
+        // When u32::MAX is still free, allocating it once succeeds and a second call fails.
+        let mut used2 = std::collections::BTreeSet::new();
+        let mut next2 = u32::MAX;
+        assert_eq!(allocate_inline_scope_id(&mut used2, &mut next2), Ok(u32::MAX));
+        assert!(allocate_inline_scope_id(&mut used2, &mut next2).is_err());
     }
 }

@@ -222,7 +222,8 @@ pub(super) fn snapshot_from_document_reply(
         .configuration
         .clone()
         .unwrap_or_else(sakamoto_control_ipc::RuleDocumentV2::empty);
-    let document = document_v2.to_v1_compat();
+    let document =
+        document_v2.to_v1_compat_for_platform(Some(sakamoto_control_ipc::TargetPlatform::current()));
     let raw_json = serde_json::to_string_pretty(&document_v2).unwrap_or_default();
     let forward_protection_enabled = vpp.forward_protection_enabled;
     Ok(RulesSnapshot {
@@ -305,6 +306,13 @@ mod tests {
             ct_fastpath: None,
             forward_protection_enabled: None,
             forward_hook_state: None,
+            over_budget_fail_closed: None,
+            protection_degraded: None,
+            protection_degraded_summary: None,
+            queue_overflow_observed: None,
+            queue_overflow_count: None,
+            ct_fastpath_degraded: None,
+            reassembly_fail_closed_drops: None,
         };
         assert!(is_runtime_paused(&paused));
         assert_eq!(runtime_state_label(&paused), "paused");
@@ -337,6 +345,13 @@ mod tests {
             ct_fastpath: None,
             forward_protection_enabled: None,
             forward_hook_state: None,
+            over_budget_fail_closed: None,
+            protection_degraded: None,
+            protection_degraded_summary: None,
+            queue_overflow_observed: None,
+            queue_overflow_count: None,
+            ct_fastpath_degraded: None,
+            reassembly_fail_closed_drops: None,
         };
         let err = IpcError::from(ClientError::Remote {
             code: "vpn_permission_required".into(),

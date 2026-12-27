@@ -17,7 +17,8 @@ pub const SUBJECT_PLATFORM_ANDROID: u8 = 1;
 pub const VAPI_ENABLED: bool = cfg!(product_vapi);
 
 /* 2B runtime health degradation flags carried in ProductStatus.reserved_flags
- * and ProductDiagnostics.reserved; saturated queue overflow count in reserved_tail. */
+ * and ProductDiagnostics.reserved; saturated queue overflow count in reserved_tail;
+ * saturated reassembly fail-closed drop count in ProductStatus.reserved. */
 pub const SAKAMOTO_PRODUCT_STATUS_FLAG_PROTECTION_DEGRADED: u32 = 1 << 0;
 pub const SAKAMOTO_PRODUCT_STATUS_FLAG_QUEUE_OVERFLOW_OBSERVED: u32 = 1 << 1;
 pub const SAKAMOTO_PRODUCT_STATUS_FLAG_OVER_BUDGET_FAIL_CLOSED: u32 = 1 << 2;

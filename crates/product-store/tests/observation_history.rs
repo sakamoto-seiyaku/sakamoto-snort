@@ -99,11 +99,26 @@ fn same_window_name_conflict_keeps_existing_history_unchanged() {
     let mut store = ObservationStore::open(&path).unwrap();
     store.consume(&[ended(1, 65537, "first", 1, 61)], 61_000_000).unwrap();
     let before = store.query()["rule_windows"].clone();
-    assert_eq!(store.consume(&[ended(2, 65537, "second", 1, 61)], 61_000_001)
-        .unwrap_err(), "observation_rule_reference_conflict");
+    // Per C-P0-05 batch error isolation, a per-record rule reference conflict is rejected
+    // individually (incrementing rejected + marking coverage incomplete) without mutating
+    // existing rule_windows or aborting subsequent valid records in the same batch.
+    store
+        .consume(
+            &[ended(2, 65537, "second", 1, 61), ended(3, 65538, "good-after", 1, 61)],
+            61_000_001,
+        )
+        .unwrap();
     let q = store.query();
-    assert_eq!(q["rule_windows"], before);
-    assert_eq!(q["packets"], serde_json::json!([1, 0]));
+    assert_eq!(q["rejected"], 1);
+    let rw = q["rule_windows"].as_object().unwrap();
+    assert!(
+        rw.values().all(|row| row["attribution"]["name"] != "second"),
+        "conflicting record must not overwrite or insert conflicting rule window"
+    );
+    for (k, v) in before.as_object().unwrap() {
+        assert_eq!(rw.get(k), Some(v), "existing rule window {k} must remain unchanged");
+    }
+    assert_eq!(q["packets"], serde_json::json!([2, 0]), "first (1) + good-after (1) persisted");
     assert_eq!(q["coverage"]["incomplete"], true);
     store.close().unwrap(); drop(store);
     std::fs::remove_dir_all(root).unwrap();

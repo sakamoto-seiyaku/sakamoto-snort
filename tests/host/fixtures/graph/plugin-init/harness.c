@@ -261,6 +261,10 @@ int product_packet_graph_fail_closed_config (
   if (active_enabled_out) *active_enabled_out = enable ? 1U : 0U;
   return 0;
 }
+uint64_t product_packet_graph_reassembly_fail_closed_drops (void)
+{
+  return 0ULL;
+}
 void product_packet_graph_runtime_health_summary (
   uint32_t *flags_out, uint64_t *queue_overflows_out)
 {

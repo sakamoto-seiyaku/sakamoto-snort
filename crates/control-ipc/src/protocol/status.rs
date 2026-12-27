@@ -92,6 +92,99 @@ pub struct ControlRuntimeStatus {
     pub forward_protection_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_hook_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_budget_fail_closed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_degraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_degraded_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_overflow_observed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_overflow_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_fastpath_degraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reassembly_fail_closed_drops: Option<u64>,
+}
+
+/// Returns `true` when `forward_hook_state` reports degradation (`"degraded"` or `"degraded:<detail>"`).
+pub fn is_forward_hook_degraded(state: Option<&str>) -> bool {
+    state.is_some_and(|s| s == "degraded" || s.starts_with("degraded:"))
+}
+
+/// Returns `true` when `protection_degraded_summary` already records `"datapath_degraded"`.
+pub fn summary_has_datapath_degraded(summary: Option<&str>) -> bool {
+    summary.is_some_and(|s| s.split(';').any(|part| part.trim() == "datapath_degraded"))
+}
+
+/// Build a concise operator-facing degradation summary from datapath and host signals.
+pub fn build_protection_degraded_summary(
+    queue_overflow_observed: bool,
+    queue_overflow_count: u64,
+    ct_fastpath_degraded: bool,
+    forward_hook_degraded: bool,
+    extra_reasons: &[&str],
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if queue_overflow_observed || queue_overflow_count > 0 {
+        parts.push(format!("queue_overflow={queue_overflow_count}"));
+    }
+    if ct_fastpath_degraded {
+        parts.push("ct_fastpath_degraded".into());
+    }
+    if forward_hook_degraded {
+        parts.push("forward_hook_degraded".into());
+    }
+    for &reason in extra_reasons {
+        let trimmed = reason.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+/// Recompute `ct_fastpath_degraded`, `protection_degraded`, and `protection_degraded_summary`
+/// on `status` while preserving any `"datapath_degraded"` cause and aggregating host-side
+/// `ct_fastpath.degraded_reason` and `forward_hook_state` (`"degraded"` / `"degraded:..."`).
+pub fn recompute_protection_degraded(
+    status: &mut ControlRuntimeStatus,
+    datapath_degraded_hint: bool,
+) {
+    let preserve_datapath = datapath_degraded_hint
+        || summary_has_datapath_degraded(status.protection_degraded_summary.as_deref());
+    let host_ct_degraded = status
+        .ct_fastpath
+        .as_ref()
+        .is_some_and(|c| c.degraded_reason.is_some());
+    let ct_degraded = status.ct_fastpath_degraded.unwrap_or(false) || host_ct_degraded;
+    let forward_hook_degraded = is_forward_hook_degraded(status.forward_hook_state.as_deref());
+    let queue_overflow_observed = status.queue_overflow_observed.unwrap_or(false);
+    let queue_overflow_count = status.queue_overflow_count.unwrap_or(0);
+    let degraded = preserve_datapath
+        || queue_overflow_observed
+        || queue_overflow_count > 0
+        || ct_degraded
+        || forward_hook_degraded;
+    status.ct_fastpath_degraded = Some(ct_degraded);
+    status.protection_degraded = Some(degraded);
+    let extra: &[&str] = if preserve_datapath {
+        &["datapath_degraded"]
+    } else {
+        &[]
+    };
+    status.protection_degraded_summary = build_protection_degraded_summary(
+        queue_overflow_observed,
+        queue_overflow_count,
+        ct_degraded,
+        forward_hook_degraded,
+        extra,
+    );
 }
 
 impl ControlRuntimeStatus {
@@ -114,6 +207,13 @@ impl ControlRuntimeStatus {
             ct_fastpath: None,
             forward_protection_enabled: None,
             forward_hook_state: None,
+            over_budget_fail_closed: None,
+            protection_degraded: None,
+            protection_degraded_summary: None,
+            queue_overflow_observed: None,
+            queue_overflow_count: None,
+            ct_fastpath_degraded: None,
+            reassembly_fail_closed_drops: None,
         }
     }
 }

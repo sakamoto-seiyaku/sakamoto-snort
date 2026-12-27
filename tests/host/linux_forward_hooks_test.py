@@ -80,6 +80,7 @@ esac
     ipt_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 TOOL="$(basename "$0")"
+TOOL="${{TOOL%.real}}"
 LOG="{log_file}"
 STATE="{ipt_state}"
 echo "$TOOL $*" >>"$LOG"
@@ -128,13 +129,25 @@ case "$CMD" in
   -A|-I)
     # Record rest of rule after -A/-I
     REST=("${{ARGS[@]:$((i+1))}}")
-    # Strip optional numeric insert position after chain name
+    # Strip optional numeric insert position after chain name; faithfully prepend on -I <chain> 1
+    PREPEND=0
     if [[ "$CMD" == "-I" && ${{#REST[@]}} -ge 2 && "${{REST[1]}}" =~ ^[0-9]+$ ]]; then
+      if [[ "${{REST[1]}}" == "1" ]]; then
+        PREPEND=1
+      fi
       RULE="-A ${{REST[0]}} ${{REST[*]:2}}"
     else
+      if [[ "$CMD" == "-I" ]]; then
+        PREPEND=1
+      fi
       RULE="-A ${{REST[*]}}"
     fi
-    echo "${{TOOL}}:${{TABLE}}:${{RULE}}" >>"$STATE"
+    if [[ "$PREPEND" == "1" ]]; then
+      {{ echo "${{TOOL}}:${{TABLE}}:${{RULE}}"; cat "$STATE"; }} >"${{STATE}}.tmp"
+      mv "${{STATE}}.tmp" "$STATE"
+    else
+      echo "${{TOOL}}:${{TABLE}}:${{RULE}}" >>"$STATE"
+    fi
     ;;
   -D)
     REST=("${{ARGS[@]:$((i+1))}}")
@@ -319,7 +332,7 @@ if [[ "$*" == *"SAKAMOTO_PRODUCT_FORWARD"* && "$*" != *"-D"* && "$*" != *"-F"* &
   echo "simulated ip6tables FORWARD failure" >&2
   exit 1
 fi
-exec "{real_ip6}" "$@"
+exec -a ip6tables "{real_ip6}" "$@"
 """,
         )
 
@@ -413,7 +426,7 @@ def test_iptables_mid_chain_failure_missing_reject_and_vpp_stop_cleanup_only() -
 if [[ "$*" == *"-A SAKAMOTO_PRODUCT_FORWARD"* ]]; then
   exit 1
 fi
-exec "{real_ip6}" "$@"
+exec -a ip6tables "{real_ip6}" "$@"
 """,
         )
         res = run_hooks(["set-forward", "on"], env, check=False)
@@ -448,7 +461,7 @@ exec "{real_ip6}" "$@"
 if [[ "$*" == *"-A SAKAMOTO_PRODUCT_FORWARD"* ]]; then
   exit 1
 fi
-exec "{real_ip4}" "$@"
+exec -a iptables "{real_ip4}" "$@"
 """,
         )
         res_v4_fail = run_hooks(["set-forward", "on"], env, check=False)
@@ -484,13 +497,448 @@ exec "{real_ip4}" "$@"
         assert not disc_tsv.exists(), "full sakamoto-vpp-stop MUST remove DISCOVERED"
 
 
+def test_iptables_reject_latch_order_preemption_lock_timeout_and_remove_errors() -> None:
+    """C-P0-11 contract test:
+    1. Filter SAKAMOTO_REJECT_LATCH + head jumps are installed BEFORE mangle interception jumps.
+    2. `verify` passes when SAKAMOTO_REJECT_LATCH is head of filter INPUT/OUTPUT/FORWARD,
+       and fails loudly (with `status` reporting reject_latch_head=preempted) if another tool
+       (Docker/libvirt/ufw) prepends ACCEPT ahead of SAKAMOTO_REJECT_LATCH.
+    3. ip6tables xtables lock contention (rc=4) fails install and atomically rolls back IPv4
+       instead of silently skipping IPv6.
+    4. Genuine kernel IPv6 absence skips IPv6 cleanly while preserving IPv4.
+    5. `remove` propagates iptables deletion failures instead of masking them under `|| rc=1`.
+    """
+    with tempfile.TemporaryDirectory(prefix="skm-c-p0-11-") as td:
+        root = Path(td)
+        mock_bin = root / "bin"
+        mock_bin.mkdir()
+        files = make_common_mocks(mock_bin, include_nft=False)
+        env = {
+            **os.environ,
+            "PATH": f"{mock_bin}:{os.environ.get('PATH', '')}",
+            "SAKAMOTO_FIREWALL_BACKEND": "iptables",
+            "SAKAMOTO_CT_FASTPATH_STATE_FILE": str(root / "ct-fastpath.state"),
+        }
+
+        # 1. Install with forward protection and verify ordering in commands.log
+        run_hooks(["install", "--forward-protection", "on"], env)
+        cmd_lines = files["log"].read_text(encoding="utf-8").splitlines()
+        idx_filter_in = next(
+            i for i, l in enumerate(cmd_lines)
+            if l.startswith("iptables ") and "-t filter -I INPUT 1 -j SAKAMOTO_REJECT_LATCH" in l
+        )
+        idx_mangle_in = next(
+            i for i, l in enumerate(cmd_lines)
+            if l.startswith("iptables ") and "-t mangle -I INPUT 1 -j SAKAMOTO_INPUT" in l
+        )
+        idx_filter_fwd = next(
+            i for i, l in enumerate(cmd_lines)
+            if l.startswith("iptables ") and "-t filter -I FORWARD 1 -j SAKAMOTO_REJECT_LATCH" in l
+        )
+        idx_mangle_fwd = next(
+            i for i, l in enumerate(cmd_lines)
+            if l.startswith("iptables ") and "-t mangle -I FORWARD 1 -j SAKAMOTO_PRODUCT_FORWARD" in l
+        )
+        assert idx_filter_in < idx_mangle_in, (
+            f"filter REJECT_LATCH INPUT jump ({idx_filter_in}) MUST precede mangle INPUT jump ({idx_mangle_in})"
+        )
+        assert idx_filter_fwd < idx_mangle_fwd, (
+            f"filter REJECT_LATCH FORWARD jump ({idx_filter_fwd}) MUST precede mangle FORWARD jump ({idx_mangle_fwd})"
+        )
+
+        # 2. verify & status confirm reject_latch_head=ok
+        run_hooks(["verify"], env)
+        st_ok = run_hooks(["status"], env).stdout
+        assert "reject_latch_head=ok" in st_ok, st_ok
+
+        # Simulate Docker/ufw prepending an ACCEPT rule at head of filter INPUT
+        prev_state = files["ipt"].read_text(encoding="utf-8")
+        files["ipt"].write_text(
+            "iptables:filter:-A INPUT -j ACCEPT\n" + prev_state,
+            encoding="utf-8",
+        )
+        res_preempted = run_hooks(["verify"], env, check=False)
+        assert res_preempted.returncode != 0, "verify MUST fail when filter INPUT head is preempted"
+        st_bad = run_hooks(["status"], env).stdout
+        assert "reject_latch_head=preempted" in st_bad, st_bad
+
+        # Restore and clean
+        files["ipt"].write_text(prev_state, encoding="utf-8")
+        run_hooks(["remove"], env)
+        run_hooks(["verify-clean"], env)
+
+        # 3. ip6tables xtables lock contention (exit 4) MUST NOT silently skip IPv6;
+        #    it MUST fail install and atomically roll back IPv4 leaving zero residue!
+        real_ip6 = mock_bin / "ip6tables.real"
+        (mock_bin / "ip6tables").rename(real_ip6)
+        write_exec(
+            mock_bin / "ip6tables",
+            """#!/usr/bin/env bash
+echo "Another app is currently holding the xtables lock. Perhaps you want to use the -w option?" >&2
+exit 4
+""",
+        )
+        res_lock = run_hooks(["install"], env, check=False)
+        assert res_lock.returncode != 0, "ip6tables lock contention MUST fail install loudly"
+        assert "SAKAMOTO_INPUT" not in files["ipt"].read_text(encoding="utf-8"), (
+            "IPv4 chains MUST be atomically rolled back when ip6tables fails lock contention"
+        )
+        assert "SAKAMOTO_REJECT_LATCH" not in files["ipt"].read_text(encoding="utf-8")
+
+        # 4. Genuine kernel IPv6 absence skips IPv6 cleanly and keeps IPv4 active
+        write_exec(
+            mock_bin / "ip6tables",
+            """#!/usr/bin/env bash
+echo 'ip6tables v1.8.9: can'\''t initialize ip6tables table mangle: Table does not exist (do you need to insmod?)' >&2
+exit 3
+""",
+        )
+        run_hooks(["install"], env)
+        ipt_v4_only = files["ipt"].read_text(encoding="utf-8")
+        assert "iptables:mangle:-A INPUT -j SAKAMOTO_INPUT" in ipt_v4_only
+        assert "ip6tables:" not in ipt_v4_only
+        run_hooks(["verify"], env)
+
+        # 5. remove MUST propagate deletion error instead of swallowing under `|| rc=1`
+        real_ip6.rename(mock_bin / "ip6tables")
+        real_dir = root / "real_bin"
+        real_dir.mkdir()
+        real_ip4 = real_dir / "iptables"
+        (mock_bin / "iptables").rename(real_ip4)
+        write_exec(
+            mock_bin / "iptables",
+            f"""#!/usr/bin/env bash
+if [[ "$*" == *"-D INPUT -j SAKAMOTO_INPUT"* ]]; then
+  echo "simulated delete failure" >&2
+  exit 1
+fi
+exec -a iptables "{real_ip4}" "$@"
+""",
+        )
+        res_rem_fail = run_hooks(["remove"], env, check=False)
+        assert res_rem_fail.returncode != 0, "remove MUST propagate failed -D instead of returning 0"
+        real_ip4.rename(mock_bin / "iptables")
+        run_hooks(["remove"], env)
+        run_hooks(["verify-clean"], env)
+
+
+def test_allowed_uids_1b_and_linux_packaging_hardening() -> None:
+    """C-P0-12 (1B decision) & C-P1-09 contract tests."""
+    default_file = REPO_ROOT / "packaging" / "linux" / "sakamoto.default"
+    launch_script = REPO_ROOT / "packaging" / "linux" / "sakamoto-control-launch"
+    postinst = REPO_ROOT / "packaging" / "deb" / "postinst"
+    conffiles = REPO_ROOT / "packaging" / "deb" / "conffiles"
+    build_deb = REPO_ROOT / "packaging" / "deb" / "build-deb.sh"
+    unit_file = REPO_ROOT / "packaging" / "systemd" / "sakamoto-control.service"
+
+    # C-P1-09 assertions (private DT_RUNPATH + obsolete conffile cleanup + ProtectHome=read-only)
+    preinst = REPO_ROOT / "packaging" / "deb" / "preinst"
+    postrm = REPO_ROOT / "packaging" / "deb" / "postrm"
+    verify_deb = REPO_ROOT / "packaging" / "deb" / "verify-deb-in-container.sh"
+    assert not (REPO_ROOT / "packaging" / "deb" / "sakamoto.ld.so.conf").exists()
+    assert "/etc/ld.so.conf.d/sakamoto.conf" not in conffiles.read_text(encoding="utf-8")
+    build_deb_text = build_deb.read_text(encoding="utf-8")
+    assert "sakamoto.ld.so.conf" not in build_deb_text
+    assert 'install -m 0755 "${DEB_SRC_DIR}/preinst"' in build_deb_text
+    assert "RUNPATH" in build_deb_text
+    for maint in (preinst, postinst, postrm):
+        assert maint.is_file(), f"missing maintainer script: {maint}"
+        assert "dpkg-maintscript-helper rm_conffile /etc/ld.so.conf.d/sakamoto.conf" in maint.read_text(
+            encoding="utf-8"
+        ), f"{maint} missing rm_conffile cleanup"
+    verify_deb_text = verify_deb.read_text(encoding="utf-8")
+    assert "env -u LD_LIBRARY_PATH ldd" in verify_deb_text
+    assert "env -u LD_LIBRARY_PATH /usr/bin/sakamoto-product-core-host" in verify_deb_text
+    assert "ProtectHome=read-only" in unit_file.read_text(encoding="utf-8")
+    assert "ProtectHome=yes" not in unit_file.read_text(encoding="utf-8")
+
+    # C-P0-12 default template assertion
+    default_text = default_file.read_text(encoding="utf-8")
+    assert "SAKAMOTO_ALLOWED_UIDS=0" in default_text
+    assert "SAKAMOTO_ALLOWED_UIDS=auto" not in default_text
+    launch_code_lines = [
+        l for l in launch_script.read_text(encoding="utf-8").splitlines()
+        if not l.lstrip().startswith("#")
+    ]
+    assert all("/etc/passwd" not in l for l in launch_code_lines), (
+        "sakamoto-control-launch MUST NOT enumerate /etc/passwd"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="skm-c-p0-12-") as td:
+        root = Path(td)
+        fake_host = root / "fake-host"
+        write_exec(
+            fake_host,
+            """#!/usr/bin/env bash
+printf '%s\\n' "$@"
+""",
+        )
+        base_launch_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "SAKAMOTO_HOST_BIN": str(fake_host),
+            "SAKAMOTO_VPP_MODE": "offline",
+            "SAKAMOTO_CONTROL_SOCKET": str(root / "run" / "control.sock"),
+            "SAKAMOTO_OBSERVATION_STORE": str(root / "state" / "obs" / "overall.json"),
+            "SAKAMOTO_POLICY_CONFIG_PATH": str(root / "state" / "policy" / "canonical.json"),
+            "SAKAMOTO_PRODUCT_SKIMG2_DIR": str(root / "state" / "policy" / "skimg2"),
+        }
+
+        # Legacy "auto" MUST warn and restrict to owner UID only (never enumerate /etc/passwd)
+        auto_env = {**base_launch_env, "SAKAMOTO_ALLOWED_UIDS": "auto"}
+        res_auto = subprocess.run(
+            [str(launch_script)], env=auto_env, text=True, capture_output=True, check=True
+        )
+        assert "deprecated" in res_auto.stderr.lower(), res_auto.stderr
+        owner_uid = str(os.getuid())
+        argv_lines = res_auto.stdout.splitlines()
+        allowed_vals = [argv_lines[i + 1] for i, a in enumerate(argv_lines) if a == "--allowed-uid"]
+        assert allowed_vals == [owner_uid], f"auto must restrict to owner UID only: {allowed_vals}"
+
+        # Invalid tokens MUST be rejected
+        for bad_spec in ["root", "auto,1000", "-1", "4294967295", "1000;id"]:
+            bad_env = {**base_launch_env, "SAKAMOTO_ALLOWED_UIDS": bad_spec}
+            res_bad = subprocess.run(
+                [str(launch_script)], env=bad_env, text=True, capture_output=True, check=False
+            )
+            assert res_bad.returncode != 0, f"invalid token {bad_spec!r} must be rejected"
+
+        # postinst fresh-install detection of SUDO_UID, PKEXEC_UID, pure-root, and upgrade preservation
+        fake_bin = root / "pbin"
+        fake_bin.mkdir()
+        write_exec(fake_bin / "install", "#!/bin/sh\nexit 0\n")
+        write_exec(fake_bin / "systemctl", "#!/bin/sh\nexit 0\n")
+        write_exec(fake_bin / "update-desktop-database", "#!/bin/sh\nexit 0\n")
+
+        def run_postinst(conf_content: str, extra_env: dict[str, str], prev_ver: str = "") -> tuple[str, str]:
+            conf = root / "sakamoto.default"
+            conf.write_text(conf_content, encoding="utf-8")
+            penv = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "SAKAMOTO_DEFAULT_FILE": str(conf),
+                **extra_env,
+            }
+            args = ["/bin/sh", str(postinst), "configure"]
+            if prev_ver:
+                args.append(prev_ver)
+            r = subprocess.run(args, env=penv, text=True, capture_output=True, check=True)
+            return conf.read_text(encoding="utf-8"), r.stdout + r.stderr
+
+        # Fresh install with SUDO_UID=1000 -> 0,1000
+        out_conf, _ = run_postinst(default_text, {"SUDO_UID": "1000"})
+        assert "SAKAMOTO_ALLOWED_UIDS=0,1000\n" in out_conf, out_conf
+
+        # Fresh install with PKEXEC_UID=1001 -> 0,1001
+        out_conf, _ = run_postinst(default_text, {"PKEXEC_UID": "1001"})
+        assert "SAKAMOTO_ALLOWED_UIDS=0,1001\n" in out_conf, out_conf
+
+        # Fresh install without SUDO_UID/PKEXEC_UID -> stays 0 with guidance
+        out_conf, out_msg = run_postinst(default_text, {})
+        assert "SAKAMOTO_ALLOWED_UIDS=0\n" in out_conf, out_conf
+        assert "SAKAMOTO_ALLOWED_UIDS" in out_msg
+
+        # Invalid or nobody SUDO_UID -> stays 0
+        for bad_uid in ["notanumber", "0", "65534", "4294967295"]:
+            out_conf, _ = run_postinst(default_text, {"SUDO_UID": bad_uid})
+            assert "SAKAMOTO_ALLOWED_UIDS=0\n" in out_conf, (bad_uid, out_conf)
+
+        # Upgrade (prev_ver non-empty) MUST NOT overwrite even if template value is 0
+        out_conf, _ = run_postinst(default_text, {"SUDO_UID": "1000"}, prev_ver="0.1.0")
+        assert "SAKAMOTO_ALLOWED_UIDS=0\n" in out_conf, out_conf
+
+        # Pre-seeded custom conffile MUST NOT be overwritten on fresh install
+        custom_text = default_text.replace("SAKAMOTO_ALLOWED_UIDS=0", "SAKAMOTO_ALLOWED_UIDS=0,1005,1006")
+        out_conf, _ = run_postinst(custom_text, {"SUDO_UID": "1000"})
+        assert "SAKAMOTO_ALLOWED_UIDS=0,1005,1006\n" in out_conf, out_conf
+
+
+def test_iptables_ipv4_only_permission_denied_and_lock_timeout_on_remove_verify_clean() -> None:
+    """R2 Item 7: IPv4-only set-forward/set-epoch, Permission denied fail-closed, rc=4 on remove/verify-clean."""
+    # 1. IPv4-only host (ip6tables reports Protocol not supported): install, set-forward on, set-epoch 1 MUST succeed!
+    with tempfile.TemporaryDirectory(prefix="sakamoto-hooks-v4only-") as td:
+        root = Path(td)
+        mock_bin = root / "bin"
+        mock_bin.mkdir()
+        files = make_common_mocks(mock_bin, include_nft=False)
+        write_exec(
+            mock_bin / "ip6tables",
+            """#!/usr/bin/env bash
+echo "ip6tables v1.8.10 (legacy): Protocol not supported" >&2
+exit 3
+""",
+        )
+        state_file = root / "ct-fastpath.state"
+        env = os.environ.copy()
+        env["PATH"] = f"{mock_bin}:/usr/bin:/bin"
+        env["SAKAMOTO_FIREWALL_BACKEND"] = "iptables"
+        env["SAKAMOTO_CT_FASTPATH_STATE_FILE"] = str(state_file)
+        env["SAKAMOTO_CT_FASTPATH_ENABLED"] = "1"
+        env.pop("SAKAMOTO_FORWARD_PROTECTION", None)
+
+        run_hooks(["install"], env)
+        run_hooks(["set-forward", "on"], env)
+        ipt_text = files["ipt"].read_text(encoding="utf-8")
+        assert "iptables:mangle:-A FORWARD -j SAKAMOTO_PRODUCT_FORWARD" in ipt_text
+        run_hooks(["set-epoch", "1"], env)
+        run_hooks(["remove"], env)
+        run_hooks(["verify-clean"], env)
+
+    # 2. ip6tables Permission denied MUST NOT be misclassified as missing IPv6!
+    with tempfile.TemporaryDirectory(prefix="sakamoto-hooks-perm-") as td:
+        root = Path(td)
+        mock_bin = root / "bin"
+        mock_bin.mkdir()
+        make_common_mocks(mock_bin, include_nft=False)
+        write_exec(
+            mock_bin / "ip6tables",
+            """#!/usr/bin/env bash
+echo "ip6tables v1.8.10 (legacy): can't initialize ip6tables table 'mangle': Permission denied (you must be root)" >&2
+exit 3
+""",
+        )
+        env = os.environ.copy()
+        env["PATH"] = f"{mock_bin}:/usr/bin:/bin"
+        env["SAKAMOTO_FIREWALL_BACKEND"] = "iptables"
+        env["SAKAMOTO_CT_FASTPATH_STATE_FILE"] = str(root / "ct.state")
+        res = run_hooks(["install"], env, check=False)
+        assert res.returncode != 0, (
+            "ip6tables Permission denied MUST fail closed instead of skipping IPv6"
+        )
+
+    # 3. remove & verify-clean MUST fail loudly when iptables/ip6tables -C or -L hits rc=4 lock timeout!
+    with tempfile.TemporaryDirectory(prefix="sakamoto-hooks-rc4-clean-") as td:
+        root = Path(td)
+        mock_bin = root / "bin"
+        mock_bin.mkdir()
+        make_common_mocks(mock_bin, include_nft=False)
+        env = os.environ.copy()
+        env["PATH"] = f"{mock_bin}:/usr/bin:/bin"
+        env["SAKAMOTO_FIREWALL_BACKEND"] = "iptables"
+        env["SAKAMOTO_CT_FASTPATH_STATE_FILE"] = str(root / "ct.state")
+
+        run_hooks(["install"], env)
+        real_ip4 = mock_bin / "iptables.real"
+        (mock_bin / "iptables").rename(real_ip4)
+        # Fail -C INPUT with rc=4 (xtables lock busy) while table probe (-L INPUT) succeeds.
+        write_exec(
+            mock_bin / "iptables",
+            f"""#!/usr/bin/env bash
+if [[ "$*" == *"-C INPUT"* ]]; then
+  echo "Another app is currently holding the xtables lock." >&2
+  exit 4
+fi
+exec -a iptables "{real_ip4}" "$@"
+""",
+        )
+        res_rm = run_hooks(["remove"], env, check=False)
+        assert res_rm.returncode != 0, "remove MUST fail loudly when -C hits rc=4 lock timeout"
+        res_vc = run_hooks(["verify-clean"], env, check=False)
+        assert res_vc.returncode != 0, "verify-clean MUST fail loudly when -C hits rc=4 lock timeout"
+
+
+def test_pure_nft_missing_iptables_tables_filter_independent_remove_and_verify_active_lock() -> None:
+    # 1. Pure nft host where legacy iptables reports missing table/module:
+    #    remove and verify-clean MUST succeed instead of failing on iptables probe.
+    with tempfile.TemporaryDirectory(prefix="sakamoto-nft-no-ipt-") as tmp_str:
+        tmp = Path(tmp_str)
+        mock_bin = tmp / "bin"
+        mock_bin.mkdir()
+        make_common_mocks(mock_bin, include_nft=True)
+        for tool in ("iptables", "ip6tables"):
+            write_exec(
+                mock_bin / tool,
+                f"""#!/usr/bin/env bash
+echo "{tool} v1.8.11 (legacy): can't initialize {tool} table 'mangle': Table does not exist (do you need to insmod?)" >&2
+exit 3
+""",
+            )
+        env = os.environ.copy()
+        env["PATH"] = f"{mock_bin}:/usr/bin:/bin"
+        env["SAKAMOTO_FIREWALL_BACKEND"] = "nft"
+        env["SAKAMOTO_CT_FASTPATH_STATE_FILE"] = str(tmp / "ct.state")
+        run_hooks(["install"], env)
+        run_hooks(["verify"], env)
+        run_hooks(["remove"], env)
+        run_hooks(["verify-clean"], env)
+
+    # 2. ipt_remove_family cleans filter table independently even when mangle is
+    #    absent (returns 0) or locked with rc=4 (still cleans filter and returns != 0).
+    with tempfile.TemporaryDirectory(prefix="sakamoto-filter-indep-") as tmp_str:
+        tmp = Path(tmp_str)
+        mock_bin = tmp / "bin"
+        mock_bin.mkdir()
+        files = make_common_mocks(mock_bin, include_nft=False)
+        env = os.environ.copy()
+        env["PATH"] = f"{mock_bin}:/usr/bin:/bin"
+        env["SAKAMOTO_FIREWALL_BACKEND"] = "iptables"
+        env["SAKAMOTO_CT_FASTPATH_STATE_FILE"] = str(tmp / "ct.state")
+        env["SAKAMOTO_FORWARD_PROTECTION"] = "1"
+        run_hooks(["install"], env)
+
+        real_ip4 = mock_bin / "iptables.real"
+        (mock_bin / "iptables").rename(real_ip4)
+        # 2a. mangle absent -> remove must still clean filter table (INPUT/OUTPUT/FORWARD) and return 0.
+        write_exec(
+            mock_bin / "iptables",
+            f"""#!/usr/bin/env bash
+if [[ "$*" == *"-t mangle"* ]]; then
+  echo "iptables: Table does not exist (do you need to insmod?)" >&2
+  exit 3
+fi
+exec -a iptables "{real_ip4}" "$@"
+""",
+        )
+        run_hooks(["remove"], env)
+        ipt_text = files["ipt"].read_text(encoding="utf-8")
+        assert "iptables:filter:-N SAKAMOTO_REJECT_LATCH" not in ipt_text, (
+            f"filter REJECT_LATCH must be cleaned even when mangle is absent:\n{ipt_text}"
+        )
+
+        # Re-install with real iptables, then lock mangle with rc=4 and verify:
+        # - verify_active fails loudly on rc=4;
+        # - remove fails loudly (rc!=0) YET still cleans filter table!
+        real_ip4.rename(mock_bin / "iptables")
+        run_hooks(["remove"], env)
+        run_hooks(["install"], env)
+        (mock_bin / "iptables").rename(real_ip4)
+        write_exec(
+            mock_bin / "iptables",
+            f"""#!/usr/bin/env bash
+if [[ "$*" == *"-t mangle"* ]]; then
+  echo "Another app is currently holding the xtables lock." >&2
+  exit 4
+fi
+exec -a iptables "{real_ip4}" "$@"
+""",
+        )
+        res_ver = run_hooks(["verify"], env, check=False)
+        assert res_ver.returncode != 0, "verify_active MUST fail loudly when mangle probe hits rc=4"
+        res_rm = run_hooks(["remove"], env, check=False)
+        assert res_rm.returncode != 0, "remove MUST fail loudly when mangle probe hits rc=4"
+        ipt_text2 = files["ipt"].read_text(encoding="utf-8")
+        assert "iptables:filter:-N SAKAMOTO_REJECT_LATCH" not in ipt_text2, (
+            f"filter REJECT_LATCH must still be cleaned when mangle hits rc=4:\n{ipt_text2}"
+        )
+
+
 def main() -> int:
-    test_nft_backend()
-    test_iptables_backend()
-    test_iptables_ip6tables_failure_rolls_back_v4_forward()
-    test_nft_set_forward_preserves_ct_fastpath_epoch_without_state_file()
-    test_root_adapter_forward_reject_and_vpp_stop_cleanup_contracts()
-    test_iptables_mid_chain_failure_missing_reject_and_vpp_stop_cleanup_only()
+    from concurrent.futures import ThreadPoolExecutor
+
+    tests = [
+        test_nft_backend,
+        test_iptables_backend,
+        test_iptables_ip6tables_failure_rolls_back_v4_forward,
+        test_nft_set_forward_preserves_ct_fastpath_epoch_without_state_file,
+        test_root_adapter_forward_reject_and_vpp_stop_cleanup_contracts,
+        test_iptables_mid_chain_failure_missing_reject_and_vpp_stop_cleanup_only,
+        test_iptables_reject_latch_order_preemption_lock_timeout_and_remove_errors,
+        test_iptables_ipv4_only_permission_denied_and_lock_timeout_on_remove_verify_clean,
+        test_pure_nft_missing_iptables_tables_filter_independent_remove_and_verify_active_lock,
+        test_allowed_uids_1b_and_linux_packaging_hardening,
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(fn) for fn in tests]
+        for fut in futures:
+            fut.result()
     print("linux_forward_hooks_test: PASS")
     return 0
 

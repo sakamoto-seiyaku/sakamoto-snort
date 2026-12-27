@@ -33,6 +33,52 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Default)]
+struct RollbackReport {
+    disk_errors: Vec<String>,
+    live_errors: Vec<String>,
+}
+
+impl RollbackReport {
+    fn has_disk_errors(&self) -> bool {
+        !self.disk_errors.is_empty()
+    }
+
+    fn effective_active_dns(
+        &self,
+        dns_applied_live: bool,
+        restored_saved_dns: &CanonicalDnsConfig,
+        current_active_dns: DnsEndpointState,
+    ) -> DnsEndpointState {
+        if dns_applied_live && self.live_errors.is_empty() {
+            restored_saved_dns.to_endpoint_state()
+        } else {
+            current_active_dns
+        }
+    }
+
+    fn format_detail(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.disk_errors.is_empty() {
+            parts.push(format!(
+                "disk rollback failed: {}",
+                self.disk_errors.join("; ")
+            ));
+        }
+        if !self.live_errors.is_empty() {
+            parts.push(format!(
+                "live rollback failed: {}",
+                self.live_errors.join("; ")
+            ));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", parts.join("; "))
+        }
+    }
+}
+
 pub const DNS_BOOT_FILENAME: &str = "current.dns";
 pub const MAX_POLICY_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -662,17 +708,18 @@ impl PolicyAuthority {
 
     fn query_live_state(
         core: Option<&mut ProductCore>,
-    ) -> (u64, u64, u32, Option<DnsEndpointState>, Option<u64>) {
+    ) -> (u64, u64, u32, Option<DnsEndpointState>, Option<u64>, Option<bool>) {
         let Some(core) = core else {
-            return (0, 0, 0, None, None);
+            return (0, 0, 0, None, None, None);
         };
-        let (generation, active_rev, active_rules) = match core.query() {
+        let (generation, active_rev, active_rules, live_fail_closed) = match core.query() {
             Ok(st) => (
                 st.generation,
                 st.policy_active_revision,
                 st.policy_l4_rule_count,
+                Some(st.over_budget_fail_closed),
             ),
-            Err(_) => (core.generation(), 0, 0),
+            Err(_) => (core.generation(), 0, 0, None),
         };
         let (active_dns, live_dns_digest) = match core.query_dns_config() {
             Ok(st) => (
@@ -681,7 +728,88 @@ impl PolicyAuthority {
             ),
             Err(_) => (None, None),
         };
-        (generation, active_rev, active_rules, active_dns, live_dns_digest)
+        (
+            generation,
+            active_rev,
+            active_rules,
+            active_dns,
+            live_dns_digest,
+            live_fail_closed,
+        )
+    }
+
+    fn rollback_failed_live_publish(
+        &mut self,
+        prev_config: CanonicalPolicyConfig,
+        prev_dns_c: Option<&crate::rule_config::DnsConfig>,
+        staged_filename: &str,
+        dns_applied_live: bool,
+        fail_closed_applied_live: bool,
+        core: &mut ProductCore,
+    ) -> RollbackReport {
+        let mut live_errors: Vec<String> = Vec::new();
+        let mut disk_errors: Vec<String> = Vec::new();
+        if dns_applied_live {
+            if let Some(prev_dns) = prev_dns_c {
+                match core.apply_dns_config(prev_config.saved_revision, prev_dns) {
+                    Ok(status) if status.error_code == RULE_CONFIG_OK => {}
+                    Ok(status) => {
+                        let msg = format!(
+                            "live DNS rollback rejected by VPP (error_code={})",
+                            status.error_code
+                        );
+                        eprintln!("policy authority: {msg}");
+                        live_errors.push(msg);
+                    }
+                    Err(err) => {
+                        let msg = format!("live DNS rollback failed: {err:?}");
+                        eprintln!("policy authority: {msg}");
+                        live_errors.push(msg);
+                    }
+                }
+            }
+        }
+        if fail_closed_applied_live {
+            if let Err(err) = core.fail_closed_config(prev_config.over_budget_fail_closed) {
+                let msg = format!("live fail_closed rollback failed: {err:?}");
+                eprintln!("policy authority: {msg}");
+                live_errors.push(msg);
+            }
+        }
+        self.config = prev_config;
+        let staged_path = self.skimg2_dir.join(staged_filename);
+        if let Err(err) = fs::remove_file(&staged_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                let msg = format!(
+                    "remove staged skimg {} failed: {err}",
+                    staged_path.display()
+                );
+                eprintln!("policy authority: {msg}");
+                disk_errors.push(msg);
+            }
+        }
+        if let Err(err) = write_dns_boot_snapshot(
+            &self.skimg2_dir,
+            self.config.saved_revision,
+            &self.config.dns,
+            self.config.dns_assoc_enforcement_enabled,
+        ) {
+            let msg = format!("restore DNS boot snapshot failed: {err}");
+            eprintln!("policy authority: {msg}");
+            disk_errors.push(msg);
+        }
+        if let Err(err) = atomic_write_json(&self.policy_path, &self.config) {
+            let msg = format!(
+                "restore canonical policy {} failed: {err}",
+                self.policy_path.display()
+            );
+            eprintln!("policy authority: {msg}");
+            disk_errors.push(msg);
+        }
+        RollbackReport {
+            disk_errors,
+            live_errors,
+        }
     }
 
     /// Synchronize the latest compiled `.skimg` and canonical `dns_config` to a
@@ -724,6 +852,9 @@ impl PolicyAuthority {
             ));
         }
 
+        core.fail_closed_config(self.config.over_budget_fail_closed)
+            .map_err(|e| format!("publish over_budget_fail_closed on connect failed: {e:?}"))?;
+
         Ok(PolicySyncResult {
             active_revision: active_rev,
             dns_synced: true,
@@ -734,7 +865,7 @@ impl PolicyAuthority {
     /// Export canonical saved configuration (works both offline when VPP is
     /// stopped and online when VPP is running).
     pub fn export_document(&self, core: Option<&mut ProductCore>) -> RulesDocumentReply {
-        let (generation, active_revision, _active_count, active_dns, live_dns_digest) =
+        let (generation, active_revision, _active_count, active_dns, live_dns_digest, _) =
             Self::query_live_state(core);
         let doc = self.config.to_rule_document();
         let active_versions = if active_revision == self.config.saved_revision {
@@ -802,6 +933,7 @@ impl PolicyAuthority {
             dns_spec_digest: saved_digest.map(|d| format!("{d:016x}")),
             dns_assoc_enforcement_enabled: self.config.dns_assoc_enforcement_enabled,
             forward_protection_enabled: self.config.forward_protection_enabled,
+            over_budget_fail_closed: self.config.over_budget_fail_closed,
             configuration,
             export_error: None,
         })
@@ -845,13 +977,20 @@ impl PolicyAuthority {
                 }
             };
         if is_legacy_v1 {
-            // Legacy v1 documents have no `forward_protection_enabled` field;
-            // preserve the persisted v2 toggle just like `dns`.
+            // Legacy v1 documents have no `forward_protection_enabled` or
+            // `over_budget_fail_closed` fields; preserve the persisted v2 toggles.
             doc.forward_protection_enabled = self.config.forward_protection_enabled;
+            doc.over_budget_fail_closed = self.config.over_budget_fail_closed;
         }
 
-        let (live_gen, live_active_rev, _live_active_count, mut live_active_dns, mut live_dns_digest) =
-            Self::query_live_state(core.as_deref_mut());
+        let (
+            live_gen,
+            live_active_rev,
+            _live_active_count,
+            mut live_active_dns,
+            mut live_dns_digest,
+            live_fail_closed,
+        ) = Self::query_live_state(core.as_deref_mut());
 
         if expected_saved_revision != self.config.saved_revision {
             return self.doc_vpp_reply(
@@ -869,11 +1008,7 @@ impl PolicyAuthority {
             );
         }
 
-        let prev_dns_digest = self
-            .config
-            .to_c_dns_config()
-            .ok()
-            .map(|c| Self::dns_config_digest(&c));
+        let prev_dns_c = self.config.to_c_dns_config().ok();
         let mut candidate = self.config.clone();
         if let Err((code, err_idx)) =
             candidate.apply_rule_document_v2(&doc, TargetPlatform::current())
@@ -931,7 +1066,11 @@ impl PolicyAuthority {
             }
         };
         let new_dns_digest = Some(Self::dns_config_digest(&candidate_dns_c));
-        let dns_changed = prev_dns_digest != new_dns_digest;
+        // Always compare against the real live VPP DNS digest (not merely the
+        // previous on-disk digest) so drift between disk and VPP is healed.
+        let dns_changed = live_dns_digest.map_or(true, |live| Some(live) != new_dns_digest);
+        let fail_closed_changed =
+            live_fail_closed.map_or(true, |live| live != candidate.over_budget_fail_closed);
 
         let (filename, summary) = match self.compile_fresh_image(&candidate) {
             Ok(pair) => pair,
@@ -997,24 +1136,39 @@ impl PolicyAuthority {
                 None,
             );
         }
-        self.config = candidate;
-        self.commit_compiled_image(filename, summary);
+        let prev_config = std::mem::replace(&mut self.config, candidate);
 
         let (generation, active_revision, result, active_versions) =
             if let Some(core) = core {
+                let mut dns_applied_live = false;
+                let mut fail_closed_applied_live = false;
                 if dns_changed {
                     match core.apply_dns_config(self.config.saved_revision, &candidate_dns_c) {
                         Ok(dns_status) if dns_status.error_code == RULE_CONFIG_OK => {
+                            dns_applied_live = true;
                             live_active_dns =
                                 Some(CanonicalDnsConfig::endpoint_state_from_c(&dns_status.dns));
                             live_dns_digest = Some(Self::dns_config_digest(&dns_status.dns));
                         }
                         Ok(dns_status) => {
+                            let rb = self.rollback_failed_live_publish(
+                                prev_config,
+                                prev_dns_c.as_ref(),
+                                &filename,
+                                false,
+                                false,
+                                core,
+                            );
+                            let save_err = if rb.has_disk_errors() {
+                                RULE_CONFIG_IO
+                            } else {
+                                RULE_CONFIG_OK
+                            };
                             return self.doc_vpp_reply(
                                 dns_status.generation,
                                 live_active_rev,
                                 dns_status.error_code,
-                                RULE_CONFIG_OK,
+                                save_err,
                                 RULE_CONFIG_OK,
                                 u32::MAX,
                                 0,
@@ -1025,32 +1179,75 @@ impl PolicyAuthority {
                             );
                         }
                         Err(err) => {
+                            let rb_detail = self
+                                .rollback_failed_live_publish(
+                                    prev_config,
+                                    prev_dns_c.as_ref(),
+                                    &filename,
+                                    false,
+                                    false,
+                                    core,
+                                )
+                                .format_detail();
                             return RulesDocumentReply::Transport {
                                 code: i64::from(err.code().raw()),
-                                error: format!("{err:?}"),
+                                error: format!("{err:?}{rb_detail}"),
                             };
                         }
                     }
                 }
-                match core.skimg2_publish(&self.current_skimg_filename, DEFAULT_MAX_BYTES) {
-                    Ok(pub_res) => (
-                        pub_res.generation,
-                        pub_res.active_revision,
-                        RULE_CONFIG_OK,
-                        self.config
-                            .active_versions()
-                            .into_iter()
-                            .map(|v| v.to_string())
-                            .collect(),
-                    ),
+                if fail_closed_changed {
+                    if let Err(err) = core.fail_closed_config(self.config.over_budget_fail_closed) {
+                        let rb_detail = self
+                            .rollback_failed_live_publish(
+                                prev_config,
+                                prev_dns_c.as_ref(),
+                                &filename,
+                                dns_applied_live,
+                                false,
+                                core,
+                            )
+                            .format_detail();
+                        return RulesDocumentReply::Transport {
+                            code: i64::from(err.raw()),
+                            error: format!("fail_closed_config failed: {err:?}{rb_detail}"),
+                        };
+                    }
+                    fail_closed_applied_live = true;
+                }
+                match core.skimg2_publish(&filename, DEFAULT_MAX_BYTES) {
+                    Ok(pub_res) => {
+                        self.commit_compiled_image(filename, summary);
+                        (
+                            pub_res.generation,
+                            pub_res.active_revision,
+                            RULE_CONFIG_OK,
+                            self.config
+                                .active_versions()
+                                .into_iter()
+                                .map(|v| v.to_string())
+                                .collect(),
+                        )
+                    }
                     Err(err) => {
+                        let rb_detail = self
+                            .rollback_failed_live_publish(
+                                prev_config,
+                                prev_dns_c.as_ref(),
+                                &filename,
+                                dns_applied_live,
+                                fail_closed_applied_live,
+                                core,
+                            )
+                            .format_detail();
                         return RulesDocumentReply::Transport {
                             code: i64::from(err.code().raw()),
-                            error: format!("{err:?}"),
+                            error: format!("{err:?}{rb_detail}"),
                         };
                     }
                 }
             } else {
+                self.commit_compiled_image(filename, summary);
                 (0, 0, RULE_CONFIG_OK, Vec::new())
             };
 
@@ -1086,7 +1283,7 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        let (live_gen, live_active_rev, live_active_count, live_active_dns, _) =
+        let (live_gen, live_active_rev, live_active_count, live_active_dns, _, _) =
             Self::query_live_state(core.as_deref_mut());
         if expected_saved_revision != self.config.saved_revision {
             return self.mutation_error_reply(
@@ -1111,7 +1308,7 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        self.persist_compile_and_publish_mutation(candidate, core, live_gen, live_active_rev, live_active_count, live_active_dns, false)
+        self.persist_compile_and_publish_mutation(candidate, core, live_gen, live_active_rev, live_active_count, live_active_dns, false, false)
     }
 
     /// Toggle a first-class per-subject network gate `(subject, network_context, blocked)`.
@@ -1134,7 +1331,7 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        let (live_gen, live_active_rev, live_active_count, live_active_dns, _) =
+        let (live_gen, live_active_rev, live_active_count, live_active_dns, _, _) =
             Self::query_live_state(core.as_deref_mut());
         if expected_saved_revision != self.config.saved_revision {
             return self.mutation_error_reply(
@@ -1164,7 +1361,7 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        self.persist_compile_and_publish_mutation(candidate, core, live_gen, live_active_rev, live_active_count, live_active_dns, false)
+        self.persist_compile_and_publish_mutation(candidate, core, live_gen, live_active_rev, live_active_count, live_active_dns, false, false)
     }
 
     /// Legacy UID convenience wrapper for `set_network_gate_subject`.
@@ -1183,6 +1380,11 @@ impl PolicyAuthority {
     /// Return the authoritative persisted hotspot/gateway `FORWARD` protection flag.
     pub fn forward_protection_enabled(&self) -> bool {
         self.config.forward_protection_enabled
+    }
+
+    /// Return the authoritative persisted 2B `over_budget_fail_closed` flag (default `true`).
+    pub fn over_budget_fail_closed(&self) -> bool {
+        self.config.over_budget_fail_closed
     }
 
     /// Toggle opt-in hotspot/gateway `FORWARD` protection (`default = false`)
@@ -1205,7 +1407,7 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        let (live_gen, live_active_rev, live_active_count, live_active_dns, _) =
+        let (live_gen, live_active_rev, live_active_count, live_active_dns, _, _) =
             Self::query_live_state(core.as_deref_mut());
         if expected_saved_revision != self.config.saved_revision {
             return self.mutation_error_reply(
@@ -1220,7 +1422,18 @@ impl PolicyAuthority {
         }
         let mut candidate = self.config.clone();
         candidate.forward_protection_enabled = enabled;
-        candidate.saved_revision = candidate.saved_revision.saturating_add(1).max(1);
+        let Some(next_rev) = candidate.saved_revision.checked_add(1) else {
+            return self.mutation_error_reply(
+                live_gen,
+                live_active_rev,
+                live_active_count,
+                live_active_dns,
+                RULE_CONFIG_INVALID,
+                RULE_CONFIG_INVALID,
+                self.last_compile_error,
+            );
+        };
+        candidate.saved_revision = next_rev;
         self.persist_compile_and_publish_mutation(
             candidate,
             core,
@@ -1229,6 +1442,65 @@ impl PolicyAuthority {
             live_active_count,
             live_active_dns,
             false,
+            false,
+        )
+    }
+
+    /// Toggle 2B `over_budget_fail_closed` (`default = true`) offline or online,
+    /// persisting `canonical-policy.json` and pushing the setting to VPP when online.
+    pub fn set_over_budget_fail_closed(
+        &mut self,
+        expected_saved_revision: u64,
+        enabled: bool,
+        mut core: Option<&mut ProductCore>,
+    ) -> RulesMutationReply {
+        if self.read_only {
+            return self.mutation_error_reply(
+                0,
+                0,
+                0,
+                None,
+                RULE_CONFIG_IO,
+                RULE_CONFIG_IO,
+                self.last_compile_error,
+            );
+        }
+        let (live_gen, live_active_rev, live_active_count, live_active_dns, _, _) =
+            Self::query_live_state(core.as_deref_mut());
+        if expected_saved_revision != self.config.saved_revision {
+            return self.mutation_error_reply(
+                live_gen,
+                live_active_rev,
+                live_active_count,
+                live_active_dns,
+                RULE_CONFIG_CONFLICT,
+                RULE_CONFIG_CONFLICT,
+                self.last_compile_error,
+            );
+        }
+        let mut candidate = self.config.clone();
+        candidate.over_budget_fail_closed = enabled;
+        let Some(next_rev) = candidate.saved_revision.checked_add(1) else {
+            return self.mutation_error_reply(
+                live_gen,
+                live_active_rev,
+                live_active_count,
+                live_active_dns,
+                RULE_CONFIG_INVALID,
+                RULE_CONFIG_INVALID,
+                self.last_compile_error,
+            );
+        };
+        candidate.saved_revision = next_rev;
+        self.persist_compile_and_publish_mutation(
+            candidate,
+            core,
+            live_gen,
+            live_active_rev,
+            live_active_count,
+            live_active_dns,
+            false,
+            true,
         )
     }
 
@@ -1289,7 +1561,7 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        let (live_gen, live_active_rev, live_active_count, live_active_dns, _) =
+        let (live_gen, live_active_rev, live_active_count, live_active_dns, _, _) =
             Self::query_live_state(core.as_deref_mut());
         if expected_saved_revision != self.config.saved_revision {
             return self.mutation_error_reply(
@@ -1330,7 +1602,7 @@ impl PolicyAuthority {
             );
         };
         candidate.saved_revision = next_rev;
-        self.persist_compile_and_publish_mutation(candidate, core, live_gen, live_active_rev, live_active_count, live_active_dns, true)
+        self.persist_compile_and_publish_mutation(candidate, core, live_gen, live_active_rev, live_active_count, live_active_dns, true, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1343,6 +1615,7 @@ impl PolicyAuthority {
         live_active_count: u32,
         live_active_dns: Option<DnsEndpointState>,
         publish_dns: bool,
+        publish_fail_closed: bool,
     ) -> RulesMutationReply {
         if self.read_only {
             return self.mutation_error_reply(
@@ -1430,10 +1703,11 @@ impl PolicyAuthority {
                 self.last_compile_error,
             );
         }
-        self.config = candidate;
-        self.commit_compiled_image(filename, summary);
+        let prev_dns_c = self.config.to_c_dns_config().ok();
+        let prev_config = std::mem::replace(&mut self.config, candidate);
 
         let Some(core) = core else {
+            self.commit_compiled_image(filename, summary);
             return RulesMutationReply {
                 stage: None,
                 code: None,
@@ -1454,43 +1728,90 @@ impl PolicyAuthority {
         };
 
         let mut active_dns_state = live_active_dns.unwrap_or_default();
+        let mut dns_applied_live = false;
+        let mut fail_closed_applied_live = false;
         if publish_dns {
             let Ok(dns_c) = self.config.to_c_dns_config() else {
+                let save_err = if self
+                    .rollback_failed_live_publish(
+                        prev_config,
+                        prev_dns_c.as_ref(),
+                        &filename,
+                        false,
+                        false,
+                        core,
+                    )
+                    .has_disk_errors()
+                {
+                    RULE_CONFIG_IO
+                } else {
+                    RULE_CONFIG_OK
+                };
                 return self.mutation_error_reply(
                     live_gen,
                     live_active_rev,
                     live_active_count,
                     Some(active_dns_state),
                     RULE_CONFIG_INVALID,
-                    RULE_CONFIG_OK,
+                    save_err,
                     RULE_CONFIG_COMPILE,
                 );
             };
             match core.apply_dns_config(self.config.saved_revision, &dns_c) {
                 Ok(dns_status) => {
                     if dns_status.error_code != RULE_CONFIG_OK {
+                        let save_err = if self
+                            .rollback_failed_live_publish(
+                                prev_config,
+                                prev_dns_c.as_ref(),
+                                &filename,
+                                false,
+                                false,
+                                core,
+                            )
+                            .has_disk_errors()
+                        {
+                            RULE_CONFIG_IO
+                        } else {
+                            RULE_CONFIG_OK
+                        };
                         return self.mutation_error_reply(
                             dns_status.generation,
                             live_active_rev,
                             live_active_count,
                             Some(CanonicalDnsConfig::endpoint_state_from_c(&dns_status.dns)),
                             dns_status.error_code,
-                            RULE_CONFIG_OK,
+                            save_err,
                             RULE_CONFIG_OK,
                         );
                     }
+                    dns_applied_live = true;
                     active_dns_state = CanonicalDnsConfig::endpoint_state_from_c(&dns_status.dns);
                 }
                 Err(err) => {
+                    let rb = self.rollback_failed_live_publish(
+                        prev_config,
+                        prev_dns_c.as_ref(),
+                        &filename,
+                        false,
+                        false,
+                        core,
+                    );
+                    let save_err = if rb.has_disk_errors() {
+                        RULE_CONFIG_IO
+                    } else {
+                        RULE_CONFIG_OK
+                    };
+                    let rb_detail = rb.format_detail();
                     return RulesMutationReply {
                         stage: Some(sakamoto_control_ipc::RuleReplyStage::Transport),
                         code: Some(i64::from(err.code().raw())),
-                        error: Some(format!("{err:?}")),
+                        error: Some(format!("{err:?}{rb_detail}")),
                         generation: live_gen,
                         saved_revision: self.config.saved_revision,
                         active_revision: live_active_rev,
                         result: RULE_CONFIG_PUBLISH,
-                        save_error: RULE_CONFIG_OK,
+                        save_error: save_err,
                         compile_error: RULE_CONFIG_OK,
                         error_index: u32::MAX,
                         compiler_status: 0,
@@ -1503,41 +1824,107 @@ impl PolicyAuthority {
             }
         }
 
-        match core.skimg2_publish(&self.current_skimg_filename, DEFAULT_MAX_BYTES) {
-            Ok(pub_res) => RulesMutationReply {
-                stage: None,
-                code: None,
-                error: None,
-                generation: pub_res.generation,
-                saved_revision: self.config.saved_revision,
-                active_revision: pub_res.active_revision,
-                result: RULE_CONFIG_OK,
-                save_error: RULE_CONFIG_OK,
-                compile_error: RULE_CONFIG_OK,
-                error_index: u32::MAX,
-                compiler_status: 0,
-                saved_rule_count: self.config.saved_rule_count() as u32,
-                active_rule_count: pub_res.rule_count,
-                dns: Some(self.config.dns.to_endpoint_state()),
-                active_dns: Some(active_dns_state),
-            },
-            Err(err) => RulesMutationReply {
-                stage: Some(sakamoto_control_ipc::RuleReplyStage::Transport),
-                code: Some(i64::from(err.code().raw())),
-                error: Some(format!("{err:?}")),
-                generation: live_gen,
-                saved_revision: self.config.saved_revision,
-                active_revision: live_active_rev,
-                result: RULE_CONFIG_PUBLISH,
-                save_error: RULE_CONFIG_OK,
-                compile_error: RULE_CONFIG_OK,
-                error_index: u32::MAX,
-                compiler_status: 0,
-                saved_rule_count: self.config.saved_rule_count() as u32,
-                active_rule_count: live_active_count,
-                dns: Some(self.config.dns.to_endpoint_state()),
-                active_dns: Some(active_dns_state),
-            },
+        if publish_fail_closed {
+            if let Err(err) = core.fail_closed_config(self.config.over_budget_fail_closed) {
+                let rb = self.rollback_failed_live_publish(
+                    prev_config,
+                    prev_dns_c.as_ref(),
+                    &filename,
+                    dns_applied_live,
+                    false,
+                    core,
+                );
+                let save_err = if rb.has_disk_errors() {
+                    RULE_CONFIG_IO
+                } else {
+                    RULE_CONFIG_OK
+                };
+                let rb_detail = rb.format_detail();
+                let effective_active_dns = rb.effective_active_dns(
+                    dns_applied_live,
+                    &self.config.dns,
+                    active_dns_state,
+                );
+                return RulesMutationReply {
+                    stage: Some(sakamoto_control_ipc::RuleReplyStage::Transport),
+                    code: Some(i64::from(err.raw())),
+                    error: Some(format!("fail_closed_config failed: {err:?}{rb_detail}")),
+                    generation: live_gen,
+                    saved_revision: self.config.saved_revision,
+                    active_revision: live_active_rev,
+                    result: RULE_CONFIG_PUBLISH,
+                    save_error: save_err,
+                    compile_error: RULE_CONFIG_OK,
+                    error_index: u32::MAX,
+                    compiler_status: 0,
+                    saved_rule_count: self.config.saved_rule_count() as u32,
+                    active_rule_count: live_active_count,
+                    dns: Some(self.config.dns.to_endpoint_state()),
+                    active_dns: Some(effective_active_dns),
+                };
+            }
+            fail_closed_applied_live = true;
+        }
+
+        match core.skimg2_publish(&filename, DEFAULT_MAX_BYTES) {
+            Ok(pub_res) => {
+                self.commit_compiled_image(filename, summary);
+                RulesMutationReply {
+                    stage: None,
+                    code: None,
+                    error: None,
+                    generation: pub_res.generation,
+                    saved_revision: self.config.saved_revision,
+                    active_revision: pub_res.active_revision,
+                    result: RULE_CONFIG_OK,
+                    save_error: RULE_CONFIG_OK,
+                    compile_error: RULE_CONFIG_OK,
+                    error_index: u32::MAX,
+                    compiler_status: 0,
+                    saved_rule_count: self.config.saved_rule_count() as u32,
+                    active_rule_count: pub_res.rule_count,
+                    dns: Some(self.config.dns.to_endpoint_state()),
+                    active_dns: Some(active_dns_state),
+                }
+            }
+            Err(err) => {
+                let rb = self.rollback_failed_live_publish(
+                    prev_config,
+                    prev_dns_c.as_ref(),
+                    &filename,
+                    dns_applied_live,
+                    fail_closed_applied_live,
+                    core,
+                );
+                let save_err = if rb.has_disk_errors() {
+                    RULE_CONFIG_IO
+                } else {
+                    RULE_CONFIG_OK
+                };
+                let rb_detail = rb.format_detail();
+                let effective_active_dns = rb.effective_active_dns(
+                    dns_applied_live,
+                    &self.config.dns,
+                    active_dns_state,
+                );
+                RulesMutationReply {
+                    stage: Some(sakamoto_control_ipc::RuleReplyStage::Transport),
+                    code: Some(i64::from(err.code().raw())),
+                    error: Some(format!("{err:?}{rb_detail}")),
+                    generation: live_gen,
+                    saved_revision: self.config.saved_revision,
+                    active_revision: live_active_rev,
+                    result: RULE_CONFIG_PUBLISH,
+                    save_error: save_err,
+                    compile_error: RULE_CONFIG_OK,
+                    error_index: u32::MAX,
+                    compiler_status: 0,
+                    saved_rule_count: self.config.saved_rule_count() as u32,
+                    active_rule_count: live_active_count,
+                    dns: Some(self.config.dns.to_endpoint_state()),
+                    active_dns: Some(effective_active_dns),
+                }
+            }
         }
     }
 
@@ -4200,5 +4587,144 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root_mig);
+    }
+
+    #[test]
+    fn over_budget_fail_closed_defaults_true_and_network_gates_respect_capacity_and_dedup() {
+        let root = std::env::temp_dir().join(format!(
+            "skm35-fail-closed-and-gates-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let policy_path = root.join("canonical-policy.json");
+        let skimg_dir = root.join("skimg2");
+
+        // 1. Default policy starts with over_budget_fail_closed = true.
+        let mut auth = PolicyAuthority::open(policy_path.clone(), skimg_dir.clone()).unwrap();
+        assert!(auth.over_budget_fail_closed());
+
+        // 2. Toggle offline via set_over_budget_fail_closed and verify persistence across reopen.
+        let rev = auth.saved_revision();
+        let reply = auth.set_over_budget_fail_closed(rev, false, None);
+        assert_eq!(reply.result, RULE_CONFIG_OK);
+        assert!(!auth.over_budget_fail_closed());
+        let reopened = PolicyAuthority::open(policy_path.clone(), skimg_dir.clone()).unwrap();
+        assert!(!reopened.over_budget_fail_closed());
+        if let RulesDocumentReply::Vpp(vpp) = reopened.export_document(None) {
+            assert!(!vpp.over_budget_fail_closed);
+            assert!(!vpp.configuration.unwrap().over_budget_fail_closed);
+        } else {
+            panic!("expected Vpp export reply");
+        }
+
+        // 3. Legacy schema=4 JSON without over_budget_fail_closed defaults to true.
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&policy_path).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("over_budget_fail_closed");
+        fs::write(&policy_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let legacy_reopened = PolicyAuthority::open(policy_path.clone(), skimg_dir.clone()).unwrap();
+        assert!(legacy_reopened.over_budget_fail_closed());
+
+        // 4. network_gates O(1) dedup + NETWORK_GATES_MAX_ENTRIES cap.
+        let mut cfg = CanonicalPolicyConfig::initial();
+        let mut doc = RuleDocumentV2::empty();
+        // Duplicate entries collapse to 1.
+        for _ in 0..5 {
+            doc.network_gates.push(sakamoto_control_ipc::NetworkGateV2 {
+                subject: "linux.uid:1000".into(),
+                network_context: NetworkContext::Wifi,
+                blocked: true,
+                name: "dup".into(),
+                foreign_platform_inactive: false,
+            });
+        }
+        cfg.apply_rule_document_v2(&doc, TargetPlatform::Linux)
+            .unwrap();
+        assert_eq!(cfg.network_gates.len(), 1);
+
+        // Exceeding NETWORK_GATES_MAX_ENTRIES returns RULE_CONFIG_LIMIT.
+        let mut over = RuleDocumentV2::empty();
+        for uid in 0..=(crate::policy::model::NETWORK_GATES_MAX_ENTRIES as u32) {
+            over.network_gates.push(sakamoto_control_ipc::NetworkGateV2 {
+                subject: format!("linux.uid:{uid}"),
+                network_context: NetworkContext::Wifi,
+                blocked: true,
+                name: format!("g-{uid}"),
+                foreign_platform_inactive: false,
+            });
+        }
+        assert_eq!(
+            cfg.apply_rule_document_v2(&over, TargetPlatform::Linux)
+                .unwrap_err()
+                .0,
+            sakamoto_control_ipc::RULE_CONFIG_LIMIT
+        );
+
+        // 5. RollbackReport surfaces live rollback failures without swallowing them
+        //    and keeps save_error = RULE_CONFIG_OK when disk rollback succeeded.
+        let mut live_only_rb = RollbackReport::default();
+        live_only_rb
+            .live_errors
+            .push("live DNS rollback rejected by VPP (error_code=5)".into());
+        assert!(!live_only_rb.has_disk_errors());
+        let detail = live_only_rb.format_detail();
+        assert!(detail.contains("live rollback failed:"), "{detail}");
+        assert!(!detail.contains("disk rollback failed:"), "{detail}");
+
+        // End-to-end rollback_failed_live_publish against a disconnected ProductCore:
+        // disk rollback succeeds (has_disk_errors() == false) while live DNS + fail_closed
+        // rollbacks fail and are both reported in live_errors / format_detail().
+        let mut fake_core = ProductCore::disconnected_for_test(1);
+        let prev_cfg = auth.config.clone();
+        let prev_dns = prev_cfg.to_c_dns_config().unwrap();
+        let rb = auth.rollback_failed_live_publish(
+            prev_cfg,
+            Some(&prev_dns),
+            "nonexistent-staged.skimg",
+            true,
+            true,
+            &mut fake_core,
+        );
+        assert!(
+            !rb.has_disk_errors(),
+            "disk rollback should succeed: {:?}",
+            rb.disk_errors
+        );
+        assert_eq!(
+            rb.live_errors.len(),
+            2,
+            "both live DNS and fail_closed rollback failures must be captured: {:?}",
+            rb.live_errors
+        );
+        let full_detail = rb.format_detail();
+        assert!(full_detail.contains("live rollback failed:"), "{full_detail}");
+        assert!(full_detail.contains("live DNS rollback failed"), "{full_detail}");
+        assert!(
+            full_detail.contains("live fail_closed rollback failed"),
+            "{full_detail}"
+        );
+
+        // When live DNS rollback succeeded (live_errors empty), effective_active_dns
+        // returns the restored saved DNS state; when live rollback failed (live_errors
+        // non-empty), it preserves the candidate active_dns_state honestly.
+        let candidate_active = DnsEndpointState {
+            enabled: true,
+            address: Some("1.1.1.1".into()),
+            port: 53,
+        };
+        let clean_rb = RollbackReport::default();
+        assert_eq!(
+            clean_rb.effective_active_dns(true, &auth.config.dns, candidate_active.clone()),
+            auth.config.dns.to_endpoint_state(),
+            "successful live DNS rollback must restore active_dns in error receipt"
+        );
+        assert_eq!(
+            rb.effective_active_dns(true, &auth.config.dns, candidate_active.clone()),
+            candidate_active,
+            "failed live DNS rollback must keep candidate active_dns in error receipt"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+if [ -n "${DPKG_MAINTSCRIPT_NAME:-}" ] && [ -n "${DPKG_MAINTSCRIPT_PACKAGE:-}" ] \
+  && command -v dpkg-maintscript-helper >/dev/null 2>&1 \
+  && dpkg-maintscript-helper supports rm_conffile 2>/dev/null; then
+  dpkg-maintscript-helper rm_conffile /etc/ld.so.conf.d/sakamoto.conf "" -- "$@"
+fi
+
+exit 0

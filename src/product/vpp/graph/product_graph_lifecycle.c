@@ -1567,6 +1567,13 @@ product_packet_graph_over_budget_fail_closed_enabled (void)
                           __ATOMIC_ACQUIRE);
 }
 
+uint64_t
+product_packet_graph_reassembly_fail_closed_drops (void)
+{
+  return __atomic_load_n (
+    &product_packet_graph_main.reassembly_fail_closed_drops, __ATOMIC_RELAXED);
+}
+
 void
 product_packet_graph_runtime_health_summary (uint32_t *flags_out,
                                              uint64_t *queue_overflows_out)
