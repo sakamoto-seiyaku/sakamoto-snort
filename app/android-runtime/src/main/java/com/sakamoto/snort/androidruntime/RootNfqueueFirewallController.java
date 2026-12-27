@@ -671,8 +671,8 @@ final class RootNfqueueFirewallController {
             c.append(filter).append("-I ").append(latch).append(" 1 -m mark --mark ")
                     .append(PRODUCT_ROOT_CT_FASTPATH_MARK).append(" -j CONNMARK --set-xmark ")
                     .append(ctVal).append("/").append(ctMask).append("; ");
-            // Insert after pos 1..2 in INPUT (REJECT ACCEPT + lo RST RETURN) and after pos 1..6
-            // in OUTPUT (REJECT ACCEPT + DNS restore + 4 DNS rules).
+            // Insert after pos 1..2 in INPUT (REJECT ACCEPT + lo RETURN) and after pos 1..7
+            // in OUTPUT (REJECT ACCEPT + DNS restore + 4 DNS rules + lo RETURN).
             String udpRule = " -p udp ! --sport 53 ! --dport 53 -m conntrack --ctstate ESTABLISHED"
                     + " -m connmark --mark " + ctVal + "/" + ctMask + " -j RETURN";
             String tcpRule = " -p tcp ! --sport 53 ! --dport 53 -m tcp --tcp-flags SYN,FIN,RST NONE"
@@ -680,8 +680,8 @@ final class RootNfqueueFirewallController {
                     + ctVal + "/" + ctMask + " -j RETURN";
             c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 3").append(udpRule).append("; ");
             c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 3").append(tcpRule).append("; ");
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 7").append(udpRule).append("; ");
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 7").append(tcpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 8").append(udpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 8").append(tcpRule).append("; ");
         }
         return c.toString();
     }
@@ -1111,9 +1111,13 @@ final class RootNfqueueFirewallController {
         commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(rejectAccept).append("; ");
         commands.append(tool).append(" -w -t mangle -A ").append(inputChain).append(rejectAccept).append("; ");
         commands.append(tool).append(" -w -t mangle -C ").append(inputChain).append(rejectAccept).append("; ");
-        String loRstReturn = " -i lo -p tcp --tcp-flags RST RST -j RETURN";
-        commands.append(tool).append(" -w -t mangle -A ").append(inputChain).append(loRstReturn).append("; ");
-        commands.append(tool).append(" -w -t mangle -C ").append(inputChain).append(loRstReturn).append("; ");
+        // Exempt inbound loopback (lo, MTU 65536) from INPUT NFQUEUE — matching
+        // SAKAMOTO_PRODUCT_FORWARD and Linux sakamoto-nfqueue-hooks — so local
+        // kernel RSTs and >4096 B non-GSO loopback IPC (adbd, uiautomator2,
+        // localhost servers) are never truncated/dropped by bounded copy_range=4096.
+        String loInputReturn = " -i lo -j RETURN";
+        commands.append(tool).append(" -w -t mangle -A ").append(inputChain).append(loInputReturn).append("; ");
+        commands.append(tool).append(" -w -t mangle -C ").append(inputChain).append(loInputReturn).append("; ");
         // These inert owner maps are installed and ACKed with the existing
         // generation-scoped NFQ hook. Only VPP's effective DNS configuration
         // and a prepared owner listener may issue a SYN redirect operation.
@@ -1137,6 +1141,11 @@ final class RootNfqueueFirewallController {
             commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
                     .append(" -p ").append(protocol).append(" --dport 53 -j RETURN; ");
         }
+        // Exempt non-DNS outbound loopback after --dport 53 rules so local
+        // DNS queries remain intercepted while localhost IPC bypasses NFQUEUE.
+        String loOutputReturn = " -o lo -j RETURN";
+        commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(loOutputReturn).append("; ");
+        commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(loOutputReturn).append("; ");
         String icmp = "ip6tables".equals(tool) ? "ipv6-icmp" : "icmp";
         String typeOption = "ip6tables".equals(tool) ? " --icmpv6-type " : " --icmp-type ";
         for (String protocol : new String[] {"udp", "tcp", icmp}) {

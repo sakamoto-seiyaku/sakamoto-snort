@@ -155,6 +155,8 @@ rootVerdictBatchMode=$root_verdict_batch_mode
 policyQualificationCounters=$policy_qualification_counters
 androidPgoMode=$android_pgo_mode
 androidPgoProfdataSha256=$android_pgo_profdata_sha256
+pgo.mode=$android_pgo_mode
+pgo.profdata.sha256=$android_pgo_profdata_sha256
 generatedVapi=generated-vapi/vapi/product_core.api.vapi.h
 bridgeSource=src/product/native/sakamoto_product_vapi.c
 EOF
@@ -488,6 +490,8 @@ PY
   echo "rootVerdictBatchExperiment=$root_verdict_batch_experiment"
   echo "rootVerdictBatchMode=$root_verdict_batch_mode"
   echo "policyQualificationCounters=$policy_qualification_counters"
+  echo "androidPgoMode=$android_pgo_mode"
+  echo "androidPgoProfdataSha256=$android_pgo_profdata_sha256"
   echo "productCore=$product_stage/lib/arm64-v8a/libsakamoto_product_core.so"
   echo "runtimeControl=$product_stage/lib/arm64-v8a/libsakamoto_runtime_control.so"
   echo "productPlugin=$product_stage/lib/arm64-v8a/$plugin_name"

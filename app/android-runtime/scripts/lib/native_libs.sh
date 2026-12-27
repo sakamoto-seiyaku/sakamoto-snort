@@ -87,10 +87,18 @@ stage_product_libraries() {
     done < <("$llvm_readelf" -lW "$elf_path" 2>/dev/null)
     (( load_count > 0 )) || \
       die "Android ELF has no PT_LOAD segments: $elf_path"
-    if "$llvm_readelf" -dW "$elf_path" | grep -q "STATIC_TLS"; then
+    local dyn_out rel_out
+    dyn_out="$("$llvm_readelf" -dW "$elf_path" 2>/dev/null)" || \
+      die "failed to inspect ELF dynamic section: $elf_path"
+    if grep -q "STATIC_TLS" <<< "$dyn_out"; then
       die "Android ELF contains forbidden STATIC_TLS (dlopen crash risk): $elf_path"
     fi
-    if "$llvm_readelf" -rW "$elf_path" | grep -q "R_AARCH64_IRELATIVE"; then
+    if grep -Eq '\(NEEDED\).*\[(libstdc\+\+|libc\+\+(_shared|abi)?|libsupc\+\+)\.so' <<< "$dyn_out"; then
+      die "Android ELF contains forbidden C++ runtime dependency (ADR-0001): $elf_path"
+    fi
+    rel_out="$("$llvm_readelf" -rW "$elf_path" 2>/dev/null)" || \
+      die "failed to inspect ELF relocations: $elf_path"
+    if grep -q "R_AARCH64_IRELATIVE" <<< "$rel_out"; then
       die "Android ELF contains forbidden R_AARCH64_IRELATIVE (IFUNC): $elf_path"
     fi
   }

@@ -1,16 +1,16 @@
 # Sakamoto Firewall `v0.1.0-preview` 发布材料索引 / Release Materials Index
 
-本目录包含 Sakamoto 个人防火墙 `v0.1.0-preview` 面向用户的直链分发说明、中英文安装与快速上手指南、发布说明，以及诊断采集与反馈入口。所有安装包均通过直链分发（不依赖第三方应用商店），安装前必须通过 `SHA256SUMS` 校验完整性。
+本目录包含 Sakamoto 个人防火墙 `v0.1.0-preview`（VPP `v26.10` V3 主线）面向用户的直链分发说明、中英文安装与快速上手指南、发布说明，以及诊断采集与反馈入口。所有安装包均通过直链分发（不依赖第三方应用商店），安装前必须通过 `SHA256SUMS` 校验完整性。
 
-This directory contains user-facing materials for the Sakamoto personal firewall `v0.1.0-preview` release: bilingual installation and quickstart guides, release notes, and the diagnostics/feedback guide. All installers are distributed via direct download (no app store required) and must be verified with `SHA256SUMS` before installation.
+This directory contains user-facing materials for the Sakamoto personal firewall `v0.1.0-preview` (VPP `v26.10` V3 mainline) release: bilingual installation and quickstart guides, release notes, and the diagnostics/feedback guide. All installers are distributed via direct download (no app store required) and must be verified with `SHA256SUMS` before installation.
 
 ## 文档导航 / Documentation Map
 
 | 文档 / Document | 语言 / Language | 用途 / Purpose |
 | --- | --- | --- |
-| [`INSTALL_AND_QUICKSTART.zh-CN.md`](INSTALL_AND_QUICKSTART.zh-CN.md) | 中文 | 支持环境、安装与原地升级、4-Tab 快速上手、误拦截恢复、紧急停机清理、隐私边界与 v1 限制 |
-| [`INSTALL_AND_QUICKSTART.en.md`](INSTALL_AND_QUICKSTART.en.md) | English | Supported environments, installation & in-place upgrade, 4-Tab quickstart, misblock recovery, emergency teardown, privacy boundary & v1 limitations |
-| [`RELEASE_NOTES_v0.1.0-preview.md`](RELEASE_NOTES_v0.1.0-preview.md) | 中文 / English | `v0.1.0-preview` 架构亮点、交付产物列表与校验值、升级与恢复说明 |
+| [`INSTALL_AND_QUICKSTART.zh-CN.md`](INSTALL_AND_QUICKSTART.zh-CN.md) | 中文 | 支持环境、安装与原地升级、V3 4-Tab 快速上手（`sakamoto-config-v2`、43 项 SVI L7 + `ECH`、`Resource Scope`、DoT/DoH Keep-Alive、可选 DNS-IP 关联执法与热点转发防护、Linux 桌面应用识别与托盘）、误拦截恢复与紧急停机清理 |
+| [`INSTALL_AND_QUICKSTART.en.md`](INSTALL_AND_QUICKSTART.en.md) | English | Supported environments, installation & in-place upgrade, V3 4-Tab quickstart (`sakamoto-config-v2`, 43 SVI L7 protocols + `ECH`, `Resource Scope`, DoT/DoH Keep-Alive, optional DNS-IP association enforcement & hotspot `FORWARD` protection, Linux app attribution & system tray), misblock recovery & emergency teardown |
+| [`RELEASE_NOTES_v0.1.0-preview.md`](RELEASE_NOTES_v0.1.0-preview.md) | 中文 / English | `v0.1.0-preview`（VPP `v26.10` V3）架构与能力亮点、交付产物列表与真实 SHA-256 校验值、升级与恢复说明 |
 | [`FEEDBACK_AND_DIAGNOSTICS.md`](FEEDBACK_AND_DIAGNOSTICS.md) | 中文 / English | 诊断信息采集步骤、隐私脱敏核查清单与三类结构化反馈模板（面向小范围试用） |
 
 相关技术契约 / Related Technical References:
@@ -24,9 +24,9 @@ This directory contains user-facing materials for the Sakamoto personal firewall
 
 | 平台 / Platform | 架构 / Arch | 系统版本与运行前提 / OS & Runtime Requirements | 流量接入方式 / Capture Path |
 | --- | --- | --- | --- |
-| **Android** | `arm64-v8a` | 推荐 Android 13+（最低 `minSdk=31` / Android 12，`targetSdk=36`；已在 Pixel 6a Android 16 真机验证） | 互斥的两种 `Runtime Profile`：`vpn`（免 Root，Android `VpnService` + `VPN Flow Stack`）或 `root`（NFQUEUE + KernelSU 超级用户授权） |
-| **Debian 13 (trixie)** | `amd64` | `libc6 >= 2.39`、`systemd`、GTK 4.14+（`libgtk-4-1 >= 4.14`）、`nftables` 或 `iptables` NFQUEUE | `Linux Host Firewall`（`sakamoto-control.service` + NFQUEUE + `VPP Packet Runtime`） |
-| **Ubuntu 26.04 LTS (resolute)** | `amd64` | `libc6 >= 2.43`、`systemd`、GTK 4.14+（`libgtk-4-1 >= 4.14`）、`nftables` 或 `iptables` NFQUEUE | `Linux Host Firewall`（`sakamoto-control.service` + NFQUEUE + `VPP Packet Runtime`） |
+| **Android** | `arm64-v8a` | 推荐 Android 13+（最低 `minSdk=31` / Android 12，`targetSdk=36`；全量 13/13 原生 `.so` 满足 16 KiB 页对齐与 PGO 优化；已在 Pixel 6a Android 16 真机验证，OnePlus 13 `9e255120` 待补验） | 互斥的两种 `Runtime Profile`：`vpn`（免 Root，Android `VpnService` + `VPN Flow Stack`）或 `root`（NFQUEUE + KernelSU 超级用户授权，支持可选热点 `FORWARD` 链防护） |
+| **Debian 13 (trixie)** | `amd64` | `libc6 >= 2.39`、`systemd`、GTK 4.14+（`libgtk-4-1 >= 4.14`）、`nftables` 或 `iptables` NFQUEUE | `Linux Host Firewall`（`sakamoto-control.service` + NFQUEUE + 零 eBPF `sock_diag` 应用识别 + `VPP Packet Runtime` + 系统托盘原生 UI） |
+| **Ubuntu 26.04 LTS (resolute)** | `amd64` | `libc6 >= 2.43`、`systemd`、GTK 4.14+（`libgtk-4-1 >= 4.14`）、`nftables` 或 `iptables` NFQUEUE | `Linux Host Firewall`（`sakamoto-control.service` + NFQUEUE + 零 eBPF `sock_diag` 应用识别 + `VPP Packet Runtime` + 系统托盘原生 UI） |
 
 ## 直链安装包命名规范 / Direct-Download Package Naming
 
@@ -34,10 +34,10 @@ This directory contains user-facing materials for the Sakamoto personal firewall
 
 | 文件名 / Filename | 适用平台 / Target | 说明 / Notes |
 | --- | --- | --- |
-| `sakamoto-firewall_0.1.0-preview_android_arm64-rc.apk` | Android `arm64-v8a` | 零调试后门预览/RC 安装包（使用预览签名密钥；正式对外签名见 [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)） |
+| `sakamoto-firewall_0.1.0-preview_android_arm64-rc.apk` | Android `arm64-v8a` | 16 KiB 页对齐、PGO 优化、零调试后门预览/RC 安装包（使用预览签名密钥；正式对外签名见 [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)） |
 | `sakamoto-firewall_0.1.0-preview_android_arm64-release.apk` | Android `arm64-v8a`（可选 / Optional） | 由离线生产 keystore 签发的正式发布包（注入正式密钥时生成） |
-| `sakamoto-firewall_0.1.0+debian13_amd64.deb` | Debian 13 (trixie) `amd64` | 含 `VPP Packet Runtime`、`Local Product Backend`、`systemd` 单元与原生 GTK4 `Product UI` |
-| `sakamoto-firewall_0.1.0+ubuntu2604_amd64.deb` | Ubuntu 26.04 LTS (resolute) `amd64` | 含 `VPP Packet Runtime`、`Local Product Backend`、`systemd` 单元与原生 GTK4 `Product UI` |
+| `sakamoto-firewall_0.1.0~preview+debian13_amd64.deb` | Debian 13 (trixie) `amd64` | 含 `VPP Packet Runtime`（VPP `v26.10`）、`Local Product Backend`、`systemd` 单元与原生 GTK4 + 系统托盘 `Product UI` |
+| `sakamoto-firewall_0.1.0~preview+ubuntu2604_amd64.deb` | Ubuntu 26.04 LTS (resolute) `amd64` | 含 `VPP Packet Runtime`（VPP `v26.10`）、`Local Product Backend`、`systemd` 单元与原生 GTK4 + 系统托盘 `Product UI` |
 | `SHA256SUMS` | 全部 / All | 标准 `sha256sum -c` 兼容摘要清单，覆盖全部安装包与随包 `docs/` 文档 |
 | `release-manifest.json` | 全部 / All | 结构化发布清单（版本、文件大小、SHA-256 与文档索引） |
 
@@ -53,7 +53,7 @@ sha256sum -c SHA256SUMS
 apksigner verify --verbose --print-certs sakamoto-firewall_0.1.0-preview_android_arm64-rc.apk
 
 # 3. （可选）检查 Linux DEB 元数据与依赖
-dpkg-deb --info sakamoto-firewall_0.1.0+debian13_amd64.deb
+dpkg-deb --info sakamoto-firewall_0.1.0~preview+debian13_amd64.deb
 ```
 
 如任何一项摘要校验失败，请立即停止安装并向发布分发方核对文件来源。

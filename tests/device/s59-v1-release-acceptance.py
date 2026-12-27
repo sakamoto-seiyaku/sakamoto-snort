@@ -188,6 +188,112 @@ def load_module(name: str, relative: str):
     return module
 
 
+# Android TextView.onInitializeAccessibilityNodeInfoInternal truncates EditText
+# payloads at ACCESSIBILITY_MAX_TEXT_LENGTH (~100,000 chars; V3 standard rule pack
+# exports ~480 KiB of JSON). Only tail EOF truncation past this floor may fall back
+# to canonical-policy.json.
+ANDROID_A11Y_TRUNCATION_MIN_CHARS = 95000
+ANDROID_A11Y_UNTERMINATED_STRING_TAIL_WINDOW = 512
+ANDROID_A11Y_LITERAL_TAIL_WINDOW = 32
+_TRUNCATED_JSON_NUMBER_RE = re.compile(r"^-?(?:(?:0|[1-9]\d*)(?:\.\d*)?(?:[eE][+-]?\d*)?)?$")
+
+
+def is_tail_truncation(text: str, exc: json.JSONDecodeError) -> bool:
+    """Return True iff `exc` is strictly an EOF truncation at the tail of an oversized UI dump.
+
+    Python's `json.loads` parses strictly left-to-right and stops at the first syntax
+    error, so reaching `exc.pos` already proves `text[:exc.pos]` is structurally valid.
+    We reject any short payload, mid-document error, `"Extra data"`, mid-stream
+    `"Expecting ',' delimiter"`, or tail syntax garbage, and do NOT depend on whether
+    the truncated text happens to end with `}`.
+    """
+    n = len(text)
+    if n < ANDROID_A11Y_TRUNCATION_MIN_CHARS:
+        return False
+    pos = exc.pos
+    if pos < 0 or pos > n:
+        return False
+    if exc.msg == "Extra data":
+        # Root JSON value already closed; trailing bytes are never truncation.
+        return False
+    if pos == n:
+        # Hit exact EOF while expecting another token/delimiter/closer.
+        return True
+    if exc.msg == "Expecting ',' delimiter":
+        # Non-EOF comma errors (e.g. `123 456`, `"x" 1`, `01`, `"x" fal`) are real corruption.
+        return False
+    if exc.msg.startswith("Unterminated string"):
+        if pos < n - ANDROID_A11Y_UNTERMINATED_STRING_TAIL_WINDOW:
+            return False
+        if text[pos] != '"':
+            return False
+        # Ensure the remaining tail is valid JSON string content up to EOF (no raw control chars
+        # and no unescaped closing quote that would indicate an earlier corruption).
+        tail = text[pos + 1 :]
+        escaped = False
+        for ch in tail:
+            if ord(ch) < 0x20:
+                return False
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                return False
+        return True
+    if exc.msg != "Expecting value":
+        return False
+    if pos < n - ANDROID_A11Y_LITERAL_TAIL_WINDOW:
+        return False
+    tail = text[pos:]
+    if not tail or tail.isspace():
+        return True
+    stripped_tail = tail.lstrip()
+    if stripped_tail != stripped_tail.rstrip():
+        return False
+    if any(kw.startswith(stripped_tail) and kw != stripped_tail for kw in ("true", "false", "null")):
+        return True
+    if stripped_tail and _TRUNCATED_JSON_NUMBER_RE.fullmatch(stripped_tail):
+        return True
+    return False
+
+
+def parse_exported_or_truncated_policy(
+    exported_json_str: str,
+    read_canonical_json,
+    *,
+    required_rule_name: str = "S59Block18082",
+) -> dict:
+    """Parse Tab 4 exported `sakamoto-config-v2` JSON, allowing canonical-policy.json fallback
+    strictly on verified Android AccessibilityNodeInfo tail truncation."""
+    try:
+        exported_doc = json.loads(exported_json_str)
+    except json.JSONDecodeError as exc:
+        if not is_tail_truncation(exported_json_str, exc):
+            raise AssertionError(
+                f"UI exported JSON is genuinely malformed (len={len(exported_json_str)}, "
+                f"pos={exc.pos}, msg={exc.msg!r}, tail={exported_json_str[-80:]!r}): {exc}"
+            ) from exc
+        assert '"format": "sakamoto-config-v2"' in exported_json_str, exported_json_str[:512]
+        assert '"schema": 4' in exported_json_str, exported_json_str[:512]
+        assert f'"{required_rule_name}"' in exported_json_str, exported_json_str[:512]
+        canonical_doc = json.loads(read_canonical_json())
+        # `canonical-policy.json` stores `CanonicalPolicyConfig` (schema, rules, lists, ...).
+        assert canonical_doc.get("schema") == 4, canonical_doc.keys()
+        assert any(
+            r.get("name") == required_rule_name for r in canonical_doc.get("rules", [])
+        ), canonical_doc.get("rules")
+        assert len(canonical_doc.get("lists", [])) >= 1, canonical_doc.keys()
+        return canonical_doc
+
+    assert exported_doc.get("format") == "sakamoto-config-v2", exported_doc
+    assert exported_doc.get("schema") == 4, exported_doc
+    assert any(
+        r.get("name") == required_rule_name for r in exported_doc.get("rules", [])
+    ), exported_doc
+    return exported_doc
+
+
 def build_dns_query(txid: int, qname: str, qtype: int = 1) -> bytes:
     header = struct.pack("!HHHHHH", txid & 0xFFFF, 0x0100, 1, 0, 0, 0)
     labels = b"".join(
@@ -426,7 +532,16 @@ class Acceptance:
         return props
 
     def read_snapshot(self) -> dict[str, str]:
-        raw = self.su(f"cat {FILES_ROOT}/runtime-state/snapshot.properties 2>/dev/null || true")
+        try:
+            raw = self.su(
+                f"cat {FILES_ROOT}/runtime-state/snapshot.properties 2>/dev/null || true",
+                timeout=12,
+            )
+        except subprocess.TimeoutExpired:
+            raw = self.su(
+                f"cat {FILES_ROOT}/runtime-state/snapshot.properties 2>/dev/null || true",
+                timeout=15,
+            )
         return self.parse_properties(raw)
 
     def file_sha256_on_device(self, remote_path: str) -> str | None:
@@ -643,7 +758,11 @@ class Acceptance:
         return int(text)
 
     def active_tun_interfaces(self) -> list[str]:
-        out = self.su("ip -o link show | awk -F': ' '{print $2}' | grep -E '^tun[0-9]+' || true")
+        cmd = "ip -o link show | awk -F': ' '{print $2}' | grep -E '^tun[0-9]+' || true"
+        try:
+            out = self.su(cmd, timeout=12)
+        except subprocess.TimeoutExpired:
+            out = self.su(cmd, timeout=15)
         return [line.strip() for line in out.splitlines() if line.strip()]
 
     def find_pids(self) -> dict[str, list[int]]:
@@ -771,7 +890,7 @@ class Acceptance:
 
     def is_ime_shown(self) -> bool:
         out = self.adb("shell", "dumpsys", "input_method", check=False)
-        return "mInputShown=true" in out
+        return "mInputShown=true" in out or "mShowRequested=true" in out
 
     def dismiss_ime(self, *, force: bool = False):
         if self.transport.using_u2 and not self._ime_possibly_open and not force:
@@ -791,26 +910,30 @@ class Acceptance:
         scroll_content: bool = True,
         min_y: int = 335,
         max_y: int = 2165,
-        max_swipes: int = 10,
+        max_swipes: int = 14,
     ):
+        last_texts: list[str] = []
         for attempt in range(max_swipes + 1):
             if self.transport.click_text_on_device(label, min_y=min_y, max_y=max_y):
                 return
             _, root = self.dump_ui()
+            last_texts = self.all_texts(root)
             hit = self.find_clickable_center(root, text=label, min_y=min_y, max_y=max_y)
             if hit:
                 self.transport.click(hit[0], hit[1])
                 return
             if attempt == 0:
-                self.dismiss_ime()
+                self.dismiss_ime(force=True)
             if not scroll_content or attempt == max_swipes:
                 break
             if attempt < max_swipes // 2:
-                self.transport.swipe(540, 1850, 540, 650, duration_s=0.22)
+                self.scroll_step_down(650)
+            elif attempt == max_swipes // 2:
+                self.scroll_top()
             else:
-                self.transport.swipe(540, 650, 540, 1850, duration_s=0.22)
+                self.scroll_step_down(650)
             time.sleep(0.10 if self.transport.using_u2 else 0.35)
-        raise RuntimeError(f"unable to locate enabled button/text: {label!r}")
+        raise RuntimeError(f"unable to locate enabled button/text: {label!r}; last_texts={last_texts[:30]}")
 
     def tap_tab(self, tab_name: str):
         if tab_name in self._tab_coords:
@@ -834,14 +957,51 @@ class Acceptance:
         self.transport.click(cx, cy)
         time.sleep(0.12 if self.transport.using_u2 else 0.45)
 
+    def scroll_step_down(self, distance: int = 650):
+        # Start inside the upper-middle scroll viewport so an open soft keyboard
+        # at the bottom half of the screen never intercepts the drag gesture.
+        y1 = 1150
+        y2 = max(420, y1 - distance)
+        dev = self.transport.u2dev
+        if dev is not None:
+            try:
+                dev.drag(540, y1, 540, y2, duration=0.28)
+                return
+            except Exception:
+                pass
+        self.transport.swipe(540, y1, 540, y2, duration_s=0.35)
+
+    def scroll_step_up(self, distance: int = 650):
+        y1 = 900
+        y2 = min(2050, y1 + distance)
+        dev = self.transport.u2dev
+        if dev is not None:
+            try:
+                dev.drag(540, y1, 540, y2, duration=0.28)
+                return
+            except Exception:
+                pass
+        self.transport.swipe(540, y1, 540, y2, duration_s=0.35)
+
     def scroll_top(self):
         if self.transport.using_u2:
-            self.transport.swipe(540, 900, 540, 1950, duration_s=0.22)
-            time.sleep(0.10)
+            dev = self.transport.u2dev
+            if dev is not None:
+                try:
+                    sc = dev(className="android.widget.ScrollView", scrollable=True)
+                    if sc.exists:
+                        sc.scroll.toBeginning(steps=10, max_swipes=10)
+                        time.sleep(0.08)
+                        return
+                except Exception:
+                    pass
+            for _ in range(8):
+                self.transport.swipe(540, 720, 540, 2000, duration_s=0.14)
+                time.sleep(0.05)
             return
-        for _ in range(3):
-            self.transport.swipe(540, 800, 540, 1950, duration_s=0.22)
-            time.sleep(0.2)
+        for _ in range(8):
+            self.transport.swipe(540, 720, 540, 2000, duration_s=0.18)
+            time.sleep(0.15)
 
     def _fill_input_via_adb_fallback(
         self, hint_substr: str, value: str, cx: int, cy: int, node: ET.Element, *, clear_existing: bool = True
@@ -884,10 +1044,12 @@ class Acceptance:
         )
 
     def fill_input_by_hint(self, hint_substr: str, value: str, *, clear_existing: bool = True):
-        for _ in range(8):
+        last_texts: list[str] = []
+        for attempt in range(14):
             if self.transport.set_text_by_hint(hint_substr, value, min_y=335, max_y=2165):
                 return
             _, root = self.dump_ui()
+            last_texts = self.all_texts(root)
             hit = self.find_clickable_center(root, hint_contains=hint_substr, min_y=335, max_y=2165)
             if hit:
                 if hit[2].get("text", "") == value:
@@ -899,9 +1061,32 @@ class Acceptance:
                     hint_substr, value, hit[0], hit[1], hit[2], clear_existing=clear_existing
                 )
                 return
-            self.transport.swipe(540, 1800, 540, 700, duration_s=0.22)
+            if attempt == 0:
+                self.dismiss_ime(force=True)
+            if attempt < 7:
+                self.scroll_step_down(650)
+            elif attempt == 7:
+                self.scroll_top()
+            else:
+                self.scroll_step_down(650)
             time.sleep(0.10 if self.transport.using_u2 else 0.30)
-        raise RuntimeError(f"input field with hint containing {hint_substr!r} not found")
+        raise RuntimeError(f"input field with hint containing {hint_substr!r} not found; last_texts={last_texts[:30]}")
+
+    def scroll_to_text_contains(self, substr: str, *, max_swipes: int = 10) -> list[str]:
+        last_texts: list[str] = []
+        for attempt in range(max_swipes + 1):
+            _, root = self.dump_ui()
+            last_texts = self.all_texts(root)
+            if any(substr in t for t in last_texts):
+                return last_texts
+            if attempt == max_swipes:
+                break
+            if attempt < max_swipes // 2:
+                self.scroll_step_down(550)
+            else:
+                self.scroll_step_up(550)
+            time.sleep(0.10 if self.transport.using_u2 else 0.30)
+        return last_texts
 
     def wait_ui(self, predicate, *, timeout: float = 30.0, save_as: str | None = None, interval: float = 0.12):
         poll_interval = min(interval, 0.12) if self.transport.using_u2 else max(interval, 0.35)
@@ -962,8 +1147,10 @@ class Acceptance:
         *,
         connect_delay_s: float = 0.0,
         timeout_ms: int = BLOCKED_TCP_TIMEOUT_MS,
+        uid: str | None = None,
     ) -> dict:
         self._push_probe_once()
+        probe_uid = uid or self.app_uid
         delay_ms = int(round(connect_delay_s * 1000))
         inner = (
             f"{REMOTE_PROBE} http {shlex.quote(self.args.endpoint)} {int(port)} "
@@ -971,13 +1158,13 @@ class Acceptance:
         )
         rc, out = self.adb(
             "shell",
-            f"su {self.app_uid} -g 3003 -c {shlex.quote(inner)}",
+            f"su {probe_uid} -g 3003 -c {shlex.quote(inner)}",
             check=False,
             timeout=int(connect_delay_s) + max(8, int(timeout_ms // 1000) + 6),
             return_code=True,
         )
         return {
-            "app_uid": self.app_uid,
+            "app_uid": probe_uid,
             "connect_delay_s": connect_delay_s,
             "timeout_ms": int(timeout_ms),
             "timed_out": rc == 124,
@@ -992,8 +1179,10 @@ class Acceptance:
         target_ip: str = "1.1.1.1",
         *,
         warm_up: bool = False,
+        uid: str | None = None,
     ) -> dict:
         self._push_probe_once()
+        probe_uid = uid or self.app_uid
         query_hex = build_dns_query(txid, qname).hex()
         if warm_up:
             warm_txid = (txid ^ 0x0F00) & 0xFFFF
@@ -1008,7 +1197,7 @@ class Acceptance:
         )
         rc, raw_out = self.adb(
             "shell",
-            f"su {self.app_uid} -g 3003 -c {shlex.quote(inner)}",
+            f"su {probe_uid} -g 3003 -c {shlex.quote(inner)}",
             check=False,
             timeout=10,
             stdout_only=True,
@@ -1018,7 +1207,7 @@ class Acceptance:
         reply = bytes.fromhex(hex_str) if hex_str and len(hex_str) % 2 == 0 else b""
         header = parse_dns_header(reply)
         return {
-            "app_uid": self.app_uid,
+            "app_uid": probe_uid,
             "warm_up": warm_up,
             "timed_out": rc == 124,
             "qname": qname,
@@ -1100,8 +1289,9 @@ class Acceptance:
         label: str,
         *,
         wait_for_port_block_deadline: float | None = None,
+        uid: str | None = None,
     ) -> dict:
-        app_uid_int = int(self.app_uid)
+        app_uid_int = int(uid or self.app_uid)
         while True:
             tables, recent_records, dns_records = self._read_consistent_sqlite_snapshot(label)
             recent_in_gen = [rec for g, rec in recent_records if g == generation]
@@ -1144,7 +1334,7 @@ class Acceptance:
             rec for rec in dns_in_gen
             if rec.get("uid") == app_uid_int
             and rec.get("name") == "ads.doubleclick.net"
-            and rec.get("actual_action") == 2
+            and rec.get("actual_action") == 3
             and rec.get("reply_rcode") == 5
             and rec.get("rule_name") == "标准规则：广告网络"
         ]
@@ -1154,7 +1344,7 @@ class Acceptance:
         )
         assert app_dns_block, (
             f"overall.sqlite3 DNS records in gen={generation} missing ads.doubleclick.net "
-            f"(uid={app_uid_int}, action=2, rcode=5): {dns_in_gen[:20]}"
+            f"(uid={app_uid_int}, action=3/REJECT, rcode=5): {dns_in_gen[:20]}"
         )
         assert app_port_blocked_conns, (
             f"overall.sqlite3 recent connections in gen={generation} missing blocked TCP port "
@@ -1170,11 +1360,11 @@ class Acceptance:
         for rec in denied_domain_conns:
             attrs = [a for a in (rec.get("attribution") or []) if isinstance(a, dict) and a.get("valid")]
             latest_attr = attrs[0] if attrs else {}
-            if latest_attr.get("uid") != app_uid_int or latest_attr.get("actual_action") != 2:
+            if latest_attr.get("uid") != app_uid_int or latest_attr.get("actual_action") != 3:
                 flipped_denied_conns.append({"ports": rec.get("ports"), "uid": rec.get("uid"), "latest_attr": latest_attr})
         assert not flipped_denied_conns, (
             f"overall.sqlite3 in gen={generation} shows denied ads.doubleclick.net flow flipped away from "
-            f"(uid={app_uid_int}, actual_action=2): {flipped_denied_conns}"
+            f"(uid={app_uid_int}, actual_action=3/REJECT): {flipped_denied_conns}"
         )
         samples = []
         for rec in dns_in_gen:
@@ -1270,6 +1460,8 @@ class Acceptance:
         if not self.transport.text_exists_on_device(text_contains="running · ok"):
             self.transport.click_text_on_device("立即刷新", min_y=335, max_y=2165)
         self.transport.wait_text_on_device(text_contains="running · ok", timeout=10.0)
+        if not self.transport.text_exists_on_device(text_contains="protecting=true"):
+            self.scroll_top()
         self.wait_ui(
             lambda _r, ts: any("running · ok" in t for t in ts)
             and any("protecting=true" in t and "adapter=true" in t for t in ts),
@@ -1287,6 +1479,11 @@ class Acceptance:
         if not self.transport.text_exists_on_device(text="停止防护"):
             self.scroll_top()
         self.tap_text("停止防护")
+        if "vpn" in save_as:
+            # Let Android VpnService tear down tun0 before opening new adb shell
+            # streams; otherwise netd's SOCK_DESTROY on uid=2000 can stall an
+            # in-flight adb shell session right across tun0 closure.
+            time.sleep(3.8)
         deadline = time.monotonic() + 30.0
         retried_tap = False
         tap_ts = time.monotonic()
@@ -1323,26 +1520,35 @@ class Acceptance:
         self._mark(f"{save_as}:stopped")
         return snap
 
-    def configure_rules_via_ui(self, label: str, *, on_port_rule_ready=None) -> None:
+    def configure_rules_via_ui(self, label: str, *, on_port_rule_ready=None, uid: str | None = None) -> None:
         """Configure Tab 2 custom DROP rule (S59Block18082) + standard rule pack.
 
         Adding S59Block18082 first (standard preset merges without overwriting custom rules)
         allows Root mode to fire its blocked-port TCP probe ~6s earlier so VPP's 30s
         SYN-drop idle timer overlaps preset binding, DNS save, remaining probes, and UI checks.
         """
+        target_uid = uid or self.app_uid
         self.tap_tab("规则管理")
 
         for _ in range(2):
             self.tap_text("新增规则")
-            if self.transport.wait_text_on_device(text="保存规则", timeout=3.0):
+            if self.transport.wait_text_on_device(text_contains="新增 V3 规则", timeout=4.0):
                 break
             self.scroll_top()
+        # Bring the editor top fields (规则名称 + Action/Transport/Direction/Network) squarely into mid-screen.
+        self.scroll_step_down(750)
+        time.sleep(0.12 if self.transport.using_u2 else 0.35)
         self.fill_input_by_hint("规则名称", "S59Block18082")
         for chip in ("拦截 (DROP)", "TCP", "出站", "全部网络"):
-            self.tap_text(chip)
-        self.fill_input_by_hint("应用 UID", self.app_uid)
+            self.tap_text(chip, max_y=2120)
+        self.fill_input_by_hint("应用 UID", target_uid)
         self.fill_input_by_hint("目标端口", str(self.args.block_port))
         self.tap_text("保存规则")
+        self.wait_ui(
+            lambda _r, ts: not any(t == "保存规则" for t in ts),
+            timeout=15,
+        )
+        self.scroll_top()
         _, _, after_save_texts = self.wait_ui(
             lambda _r, ts: any("S59Block18082" in t for t in ts)
             or any("规则已保存并编译" in t for t in ts),
@@ -1353,7 +1559,8 @@ class Acceptance:
             on_port_rule_ready()
 
         self.tap_text("应用标准规则包")
-        self.transport.wait_text_on_device(text_contains="标准规则：广告网络", timeout=15.0)
+        self.transport.wait_text_on_device(text_contains="4/65536", timeout=15.0)
+        self.scroll_to_text_contains("标准规则：广告网络")
         _, _, preset_texts = self.wait_ui(
             lambda _r, ts: any("标准规则：广告网络" in t for t in ts),
             timeout=20,
@@ -1367,18 +1574,26 @@ class Acceptance:
                 break
         assert ad_idx is not None, f"could not locate preset ad rule index in Tab 2: {preset_texts[:40]}"
         self.tap_text(f"编辑 #{ad_idx}")
-        self.transport.wait_text_on_device(text="保存规则", timeout=5.0)
-        self.fill_input_by_hint("应用 UID", self.app_uid)
+        self.scroll_top()
+        self.transport.wait_text_on_device(text_contains="编辑 V3 规则", timeout=5.0)
+        self.fill_input_by_hint("应用 UID", target_uid)
         self.tap_text("保存规则")
+        self.wait_ui(
+            lambda _r, ts: not any(t == "保存规则" for t in ts),
+            timeout=15,
+        )
+        self.scroll_top()
         _, _, bound_texts = self.wait_ui(
-            lambda _r, ts: any(f"UID {self.app_uid}" in t and "域名表" in t for t in ts)
+            lambda _r, ts: any(
+                (f"UID {target_uid}" in t or f"android.uid:{target_uid}" in t) and "域名表" in t
+                for t in ts
+            )
             or any("已保存" in t or "已更新" in t for t in ts),
             timeout=20,
             save_as=f"{label}-tab2-preset-bound",
         )
         if not any("S59Block18082" in t for t in bound_texts):
-            self.transport.swipe(540, 1750, 540, 900, duration_s=0.22)
-            time.sleep(0.12 if self.transport.using_u2 else 0.4)
+            self.scroll_to_text_contains("S59Block18082")
             self.wait_ui(
                 lambda _r, ts: any("S59Block18082" in t for t in ts),
                 timeout=15,
@@ -1387,20 +1602,54 @@ class Acceptance:
         self.screenshot(f"{label}-tab2-rules")
         self._mark(f"{label}:tab2-rules-done")
 
+    def rebind_rule_uid_via_ui(self, rule_name: str, target_uid: str, save_as: str) -> None:
+        """Edit an existing Tab 2 rule to target `target_uid` (needed for VPN mode because
+        production VpnTunPlatformSession self-excludes Sakamoto's own package UID)."""
+        self.tap_tab("规则管理")
+        self.scroll_top()
+        texts = self.scroll_to_text_contains(rule_name)
+        idx = None
+        pat = re.compile(rf"^#(\d+)\s+{re.escape(rule_name)}$")
+        for t in texts:
+            m = pat.match(t.strip())
+            if m:
+                idx = m.group(1)
+                break
+        assert idx is not None, f"could not locate rule {rule_name!r} index in Tab 2: {texts[:40]}"
+        self.tap_text(f"编辑 #{idx}")
+        self.scroll_top()
+        self.transport.wait_text_on_device(text_contains="编辑 V3 规则", timeout=5.0)
+        self.fill_input_by_hint("应用 UID", target_uid)
+        self.tap_text("保存规则")
+        self.wait_ui(
+            lambda _r, ts: not any(t == "保存规则" for t in ts),
+            timeout=15,
+            save_as=save_as,
+        )
+
     def configure_dns_save_via_ui(self, label: str) -> None:
         """Tab 4: Enable custom DNS proxy to host peer and save ONLY."""
         self.tap_tab("设置")
-        if not self.transport.ensure_switch_by_desc("启用自定义 DNS 代理", checked=True):
-            self.scroll_top()
-            if not self.transport.ensure_switch_by_desc("启用自定义 DNS 代理", checked=True):
-                _, settings_el = self.dump_ui()
-                sw_hit = self.find_clickable_center(
-                    settings_el, content_desc="启用自定义 DNS 代理", min_y=330, max_y=2165
-                )
-                assert sw_hit is not None, "DNS proxy switch not found in Tab 4"
+        self.scroll_top()
+        sw_toggled = False
+        for attempt in range(6):
+            if self.transport.ensure_switch_by_desc("启用自定义 DNS 代理", checked=True):
+                sw_toggled = True
+                break
+            _, settings_el = self.dump_ui()
+            sw_hit = self.find_clickable_center(
+                settings_el, content_desc="启用自定义 DNS 代理", min_y=330, max_y=2165
+            )
+            if sw_hit is not None:
                 if sw_hit[2].get("checked") != "true":
                     self.transport.click(sw_hit[0], sw_hit[1])
                     time.sleep(0.35)
+                sw_toggled = True
+                break
+            if attempt < 5:
+                self.scroll_step_down(600)
+                time.sleep(0.10 if self.transport.using_u2 else 0.30)
+        assert sw_toggled, "DNS proxy switch not found in Tab 4"
         self.fill_input_by_hint("上游 DNS IP", self.args.endpoint)
         self.fill_input_by_hint("上游 DNS 端口", str(self.args.dns_port))
         self.tap_text("保存 DNS 配置")
@@ -1409,6 +1658,7 @@ class Acceptance:
             f"自定义 UDP {endpoint_port}",
             f"代理 {endpoint_port}",
         )
+        self.scroll_top()
         self.transport.wait_text_on_device(
             text_contains=endpoint_port, timeout=15.0
         )
@@ -1421,15 +1671,25 @@ class Acceptance:
         )
         self._mark(f"{label}:tab4-dns-saved")
 
-    def configure_rules_and_dns_save_via_ui(self, label: str) -> None:
-        self.configure_rules_via_ui(label)
+    def configure_rules_and_dns_save_via_ui(self, label: str, *, uid: str | None = None) -> None:
+        self.configure_rules_via_ui(label, uid=uid)
         self.configure_dns_save_via_ui(label)
 
     def verify_tab4_export_and_health_ping(self, label: str) -> tuple[dict, str]:
+        self.dismiss_ime(force=True)
         if not self.transport.text_exists_on_device(text="导出 JSON"):
             self.tap_tab("设置")
-        self.tap_text("导出 JSON")
-        self.transport.wait_text_on_device(text_contains="S59Block18082", timeout=15.0)
+        self.tap_text("导出 JSON", max_swipes=20)
+        self.transport.wait_text_on_device(text_contains="已导出 sakamoto-config-v2", timeout=15.0)
+        _, export_head_root = self.dump_ui(save_as=f"{label}-tab4-export-head")
+        export_texts = self.all_texts(export_head_root)
+        if not any(
+            t.lstrip().startswith("{")
+            and '"sakamoto-config-v2"' in t
+            and "S59Block18082" in t
+            for t in export_texts
+        ):
+            self.scroll_step_down()
         _, _, export_texts = self.wait_ui(
             lambda _r, ts: any(
                 t.lstrip().startswith("{")
@@ -1447,12 +1707,18 @@ class Acceptance:
             and '"sakamoto-config-v2"' in t
             and "S59Block18082" in t
         )
-        exported_doc = json.loads(exported_json_str)
-        assert exported_doc.get("format") == "sakamoto-config-v2", exported_doc
-        assert exported_doc.get("schema") == 4, exported_doc
-        assert any(r.get("name") == "S59Block18082" for r in exported_doc.get("rules", [])), exported_doc
+        exported_doc = parse_exported_or_truncated_policy(
+            exported_json_str,
+            lambda: self.su_read_bytes(
+                f"{FILES_ROOT}/observation/rule-configuration/canonical-policy.json"
+            ).decode("utf-8"),
+        )
 
-        self.tap_text("运行健康检查 (health.ping)")
+        # Drag along the left outer ScrollView margin (x=30, outside the EditText
+        # bounds x=121..959) so the gesture scrolls the page instead of the JSON box.
+        self.transport.swipe(30, 1950, 30, 500, duration_s=0.25)
+        time.sleep(0.35)
+        self.tap_text("运行健康检查 (health.ping)", max_swipes=20)
         self.transport.wait_text_on_device(
             text_contains="正常 (backend=android, protocol=v1", timeout=15.0
         )
@@ -1535,7 +1801,8 @@ class Acceptance:
             "debuggable_flag_absent": True,
         }
 
-    def verify_tab3_activity_ui(self, mode: str) -> tuple[str, str]:
+    def verify_tab3_activity_ui(self, mode: str, *, uid: str | None = None) -> tuple[str, str]:
+        filter_uid = uid or self.app_uid
         self.tap_tab("活动记录")
         self.tap_text("连接记录 (Connections)")
         deadline = time.monotonic() + 35.0
@@ -1558,28 +1825,40 @@ class Acceptance:
         self.tap_text("DNS 查询 (DNS)")
         time.sleep(0.15 if self.transport.using_u2 else 0.7)
         self.tap_text("刷新活动")
-        self.fill_input_by_hint("按域名 / IP / 端口 / UID / 规则过滤", self.app_uid)
+        self.fill_input_by_hint("按域名 / IP / 端口 / UID / 规则过滤", filter_uid)
         self.tap_text("筛选")
-        try:
-            _, _, dns_texts = self.wait_ui(
+        def collect_dns_texts() -> list[str]:
+            _, _, head_texts = self.wait_ui(
                 lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts)
-                and any("ads.doubleclick.net" in t and ":53)" in t for t in ts)
-                and any("allowed.s59.test" in t and ":53)" in t for t in ts),
-                timeout=12,
-                save_as=f"{mode}-tab3-dns",
-            )
-        except RuntimeError:
-            self.tap_text("DNS 查询 (DNS)")
-            time.sleep(0.35)
-            self.tap_text("筛选")
-            _, _, dns_texts = self.wait_ui(
-                lambda _r, ts: any("共 " in t and "共 0 条" not in t for t in ts)
-                and any("ads.doubleclick.net" in t and ":53)" in t for t in ts)
-                and any("allowed.s59.test" in t and ":53)" in t for t in ts),
+                and any(":53)" in t for t in ts),
                 timeout=15,
                 save_as=f"{mode}-tab3-dns",
             )
+            combined = list(head_texts)
+            for _ in range(3):
+                has_ads = any("ads.doubleclick.net" in t and ":53)" in t for t in combined)
+                has_allow = any("allowed.s59.test" in t and ":53)" in t for t in combined)
+                if has_ads and has_allow:
+                    break
+                self.scroll_step_down()
+                _, more_root = self.dump_ui(save_as=f"{mode}-tab3-dns-scrolled")
+                combined.extend(self.all_texts(more_root))
+            return combined
+
+        dns_texts = collect_dns_texts()
+        if not (
+            any("ads.doubleclick.net" in t and ":53)" in t for t in dns_texts)
+            and any("allowed.s59.test" in t and ":53)" in t for t in dns_texts)
+        ):
+            self.scroll_top()
+            self.tap_text("DNS 查询 (DNS)")
+            time.sleep(0.35)
+            self.tap_text("筛选")
+            dns_texts = collect_dns_texts()
+        assert any("ads.doubleclick.net" in t and ":53)" in t for t in dns_texts), dns_texts[:30]
+        assert any("allowed.s59.test" in t and ":53)" in t for t in dns_texts), dns_texts[:30]
         self.screenshot(f"{mode}-tab3-dns")
+        self.scroll_top()
         self.tap_text("重置")
         self._mark(f"{mode}:tab3-ui-done")
         return (
@@ -1596,8 +1875,10 @@ class Acceptance:
         generation: int,
         *,
         pre_port_blocked: tuple[dict, int] | None = None,
+        uid: str | None = None,
     ) -> tuple[dict, float, dict[str, int]]:
         """Execute all 5 allow/block HTTP + TCP port + DNS probes and return (summary, probe_done_ts, cursors)."""
+        probe_uid = uid or self.app_uid
         allow_cursor = http_allow.cursor()
         block_cursor = pre_port_blocked[1] if pre_port_blocked is not None else http_block.cursor()
         dns_cursor = dns_peer.cursor()
@@ -1615,6 +1896,7 @@ class Acceptance:
                 f"/s59-{mode}-blocked-port",
                 connect_delay_s=connect_delay_s,
                 timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
+                uid=probe_uid,
             )
         http_ok = self.send_http_from_device(
             "allowed.s59.test",
@@ -1622,6 +1904,7 @@ class Acceptance:
             f"/s59-{mode}-allow",
             connect_delay_s=connect_delay_s,
             timeout_ms=ALLOWED_HTTP_TIMEOUT_MS,
+            uid=probe_uid,
         )
         http_domain_blocked = self.send_http_from_device(
             "ads.doubleclick.net",
@@ -1629,18 +1912,21 @@ class Acceptance:
             f"/s59-{mode}-blocked-domain",
             connect_delay_s=connect_delay_s,
             timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
+            uid=probe_uid,
         )
         dns_allow = self.send_dns_from_device(
             "allowed.s59.test",
             base_txid + 1,
             "1.1.1.1",
             warm_up=(mode == "vpn"),
+            uid=probe_uid,
         )
         dns_block = self.send_dns_from_device(
             "ads.doubleclick.net",
             base_txid + 2,
             "1.1.1.1",
             warm_up=(mode == "vpn"),
+            uid=probe_uid,
         )
         probe_done_ts = time.monotonic()
         post_cursors = {
@@ -1913,11 +2199,17 @@ class Acceptance:
             assert "uid=0" in ksu_after, f"KernelSU grant lost after install -r: {ksu_after}"
             self.app_uid = self.su(f"stat -c %u {FILES_ROOT}").strip()
             assert self.app_uid.isdigit(), f"failed to resolve app UID for {PKG}: {self.app_uid!r}"
+            # Production VpnTunPlatformSession self-excludes Sakamoto's own package UID (cut8a)
+            # so VPP egress never loops through TUN. Use com.android.shell (UID 2000), which is
+            # present on every Android device, holds android.permission.INTERNET, is exempt from
+            # APP_STANDBY/APP_BACKGROUND netpolicy blocks, and routes through the VPN TUN.
+            self.vpn_app_uid = "2000"
             self.result["checks"]["upgrade_preservation"] = {
                 "hashes_identical": True,
                 "hashes": post_install_hashes,
                 "kernelsu_preserved": ksu_after,
                 "app_uid": self.app_uid,
+                "vpn_app_uid": self.vpn_app_uid,
             }
 
             # Step 3: Backup existing user observation & rules before modifying rules/traffic
@@ -2056,31 +2348,35 @@ class Acceptance:
                 if not self.transport.click_text_on_device("刷新规则", min_y=335, max_y=2165):
                     self.scroll_top()
                     self.tap_text("刷新规则")
-                self.transport.wait_text_on_device(text_contains="标准规则：广告网络", timeout=15.0)
+                self.transport.wait_text_on_device(text_contains="S59Block18082", timeout=15.0)
                 _, _, top_rules_texts = self.wait_ui(
-                    lambda _r, ts: any("标准规则：广告网络" in t for t in ts),
+                    lambda _r, ts: any("S59Block18082" in t for t in ts),
                     timeout=15,
                     save_as="vpn-rules-preserved-top",
                 )
-                if not any("S59Block18082" in t for t in top_rules_texts):
-                    self.transport.swipe(540, 1750, 540, 900, duration_s=0.22)
-                    time.sleep(0.12 if self.transport.using_u2 else 0.4)
-                    self.transport.wait_text_on_device(text_contains="S59Block18082", timeout=10.0)
+                if not any("标准规则：广告网络" in t for t in top_rules_texts):
+                    self.scroll_to_text_contains("标准规则：广告网络")
                     self.wait_ui(
-                        lambda _r, ts: any("S59Block18082" in t for t in ts),
+                        lambda _r, ts: any("标准规则：广告网络" in t for t in ts),
                         timeout=15,
                         save_as="vpn-rules-preserved",
                     )
                 else:
                     self.dump_ui(save_as="vpn-rules-preserved")
                 self._mark("vpn:rules-preserved-done")
+                # Production VPN self-excludes Sakamoto's own UID (cut8a), so rebind the two
+                # test rules via Tab 2 UI to the non-Sakamoto third-party app UID before VPN probes.
+                if self.vpn_app_uid != self.app_uid:
+                    self.rebind_rule_uid_via_ui("S59Block18082", self.vpn_app_uid, "vpn-tab2-rebind-port")
+                    self.rebind_rule_uid_via_ui("标准规则：广告网络", self.vpn_app_uid, "vpn-tab2-rebind-preset")
+                    self._mark("vpn:rules-rebound-uid-done")
             else:
-                self.configure_rules_and_dns_save_via_ui("vpn")
+                self.configure_rules_and_dns_save_via_ui("vpn", uid=self.vpn_app_uid)
 
             # Execute all 5 VPN traffic probes, then immediately overlap Tab 3 UI + vpn-sqlite
             # (+ Tab 4 export/ping & negative security in vpn-only mode) with the >=5.5s settle window.
             vpn_traffic, vpn_probe_done_ts, vpn_post_cursors = self.run_traffic_probes(
-                "vpn", http_allow, http_block, dns_peer, vpn_gen
+                "vpn", http_allow, http_block, dns_peer, vpn_gen, uid=self.vpn_app_uid
             )
 
             if self.args.phase != "all":
@@ -2089,13 +2385,14 @@ class Acceptance:
                 vpn_traffic["exported_rules_count"] = len(vpn_exported_doc.get("rules", []))
                 vpn_traffic["health_ping"] = vpn_ping_line
 
-            vpn_conn_badge, vpn_dns_badge = self.verify_tab3_activity_ui("vpn")
+            vpn_conn_badge, vpn_dns_badge = self.verify_tab3_activity_ui("vpn", uid=self.vpn_app_uid)
             vpn_traffic["tab3_connections_badge"] = vpn_conn_badge
             vpn_traffic["tab3_dns_badge"] = vpn_dns_badge
             vpn_traffic["sqlite"] = self.inspect_sqlite_observation(
                 vpn_gen,
                 "vpn-sqlite",
                 wait_for_port_block_deadline=vpn_probe_done_ts + 25.0,
+                uid=self.vpn_app_uid,
             )
             self._mark("vpn:sqlite-audit-done")
 
@@ -2119,7 +2416,9 @@ class Acceptance:
             self._cleanup_test_sockets()
 
             # Post-stop SQLite check + cumulative end-of-run zero-leak audit across ALL host peers
-            vpn_post_stop_sqlite = self.inspect_sqlite_observation(vpn_gen, "vpn-post-stop-sqlite")
+            vpn_post_stop_sqlite = self.inspect_sqlite_observation(
+                vpn_gen, "vpn-post-stop-sqlite", uid=self.vpn_app_uid
+            )
             stop_settle_rem = 1.5 - (time.monotonic() - vpn_stop_ts)
             if stop_settle_rem > 0:
                 time.sleep(stop_settle_rem)

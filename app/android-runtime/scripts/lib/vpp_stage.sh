@@ -983,6 +983,12 @@ build_vpp_plugin() {
     echo "Android PGO cache does not match requested SAKAMOTO_PRODUCT_ANDROID_PGO_MODE=$android_pgo_mode" >&2
     return 2
   fi
+  if [[ "$android_pgo_mode" == USE ]]; then
+    if ! grep -Fxq "SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA:FILEPATH=$android_pgo_profdata" "$plugin_build/CMakeCache.txt"; then
+      echo "Android PGO cache does not match requested SAKAMOTO_PRODUCT_ANDROID_PGO_PROFDATA=$android_pgo_profdata" >&2
+      return 2
+    fi
+  fi
   plugin_source="$plugin_build/lib/vpp_plugins/$plugin_build_name"
   [[ -f "$plugin_source" ]] || \
     die "production VPP plugin was not built: $plugin_source"

@@ -41,8 +41,8 @@ pub fn historical_protocol_label(id: u32) -> Option<&'static str> {
     }
 }
 
-/// Normalize a user-supplied L7 protocol name or common alias to its canonical
-/// active catalog key (from the single generated `APPLICATION_PROTOCOL_CATALOG`).
+/// Normalize a user-supplied L7 protocol name, generated `catalog.tsv` migration
+/// alias, or common shorthand alias to its canonical active catalog key.
 pub fn canonical_protocol_key_from_name(name: &str) -> Option<&'static str> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -50,12 +50,11 @@ pub fn canonical_protocol_key_from_name(name: &str) -> Option<&'static str> {
     }
     let normalized = trimmed.to_ascii_lowercase().replace('_', "-");
     let alias = match normalized.as_str() {
-        "ssl" => "tls",
-        "postgres" | "pg" | "pgsql" => "postgresql",
+        "pg" | "pgsql" => "postgresql",
         "ws" | "wss" => "websocket",
         "http1" | "http-1" | "http1.1" => "http",
         "http2" | "http-2" | "h2" => "http2",
-        "http3" | "http-3" | "h3" => "quic",
+        "http-3" | "h3" => "quic",
         "smb2" | "smb3" => "smb",
         "wire-guard" | "wg" => "wireguard",
         "open-vpn" => "openvpn",
@@ -64,7 +63,13 @@ pub fn canonical_protocol_key_from_name(name: &str) -> Option<&'static str> {
     protocol_catalog::APPLICATION_PROTOCOL_CATALOG
         .iter()
         .filter(|entry| entry.status == "active")
-        .find(|entry| entry.key.eq_ignore_ascii_case(alias))
+        .find(|entry| {
+            entry.key.eq_ignore_ascii_case(alias)
+                || entry
+                    .migration_aliases
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(alias))
+        })
         .map(|entry| entry.key)
 }
 
@@ -882,5 +887,44 @@ impl Overview {
         records[index] = Some(Box::new(record));
         self.accepted += 1;
         true
+    }
+}
+
+#[cfg(test)]
+mod protocol_alias_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_protocol_key_accepts_all_catalog_migration_aliases() {
+        let mut checked = 0usize;
+        for entry in protocol_catalog::APPLICATION_PROTOCOL_CATALOG
+            .iter()
+            .filter(|e| e.status == "active")
+        {
+            assert_eq!(canonical_protocol_key_from_name(entry.key), Some(entry.key));
+            let bit = protocol_bit_from_name(entry.key).expect("active key must map to a valid bitmap bit");
+            assert!(bit < 64, "active key {} bit {bit} must fit in u64 bitmap", entry.key);
+            for &alias in entry.migration_aliases {
+                assert_eq!(
+                    canonical_protocol_key_from_name(alias),
+                    Some(entry.key),
+                    "alias {alias} must resolve to {}",
+                    entry.key
+                );
+                assert_eq!(
+                    canonical_protocol_key_from_name(&alias.to_ascii_uppercase()),
+                    Some(entry.key),
+                    "uppercase alias {alias} must resolve to {}",
+                    entry.key
+                );
+                assert_eq!(
+                    protocol_bit_from_name(alias),
+                    protocol_bit_from_name(entry.key)
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 9, "expected all catalog.tsv migration aliases");
+        assert!(protocol_bit_from_name("resp").is_some());
     }
 }

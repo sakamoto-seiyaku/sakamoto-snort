@@ -73,6 +73,46 @@ public final class RootNfqueueFirewallControllerTest {
         String installCmd = runner.commands.get(0);
         assertTrue(installCmd.contains("SAKAMOTO_PRODUCT_INPUT"), "must install INPUT chain");
         assertTrue(installCmd.contains("SAKAMOTO_PRODUCT_OUTPUT"), "must install OUTPUT chain");
+        for (String tool : new String[] {"iptables", "ip6tables"}) {
+            int inputRejectIdx = installCmd.indexOf(
+                    tool + " -w -t mangle -A SAKAMOTO_PRODUCT_INPUT -m mark --mark 0x20000000/0x20000000 -j ACCEPT");
+            int inputLoIdx = installCmd.indexOf(
+                    tool + " -w -t mangle -A SAKAMOTO_PRODUCT_INPUT -i lo -j RETURN");
+            int inputUdpNfqIdx = installCmd.indexOf(
+                    tool + " -w -t mangle -A SAKAMOTO_PRODUCT_INPUT -p udp -j NFQUEUE");
+            int inputTcpNfqIdx = installCmd.indexOf(
+                    tool + " -w -t mangle -A SAKAMOTO_PRODUCT_INPUT -p tcp -j NFQUEUE");
+            assertTrue(inputRejectIdx >= 0 && inputRejectIdx < inputLoIdx
+                            && inputLoIdx < inputUdpNfqIdx && inputUdpNfqIdx < inputTcpNfqIdx,
+                    tool + " INPUT ordering must be REJECT_MARK ACCEPT -> -i lo RETURN -> UDP/TCP NFQUEUE");
+
+            int outputDnsUdpReturnIdx = installCmd.indexOf(
+                    tool + " -w -t mangle -A SAKAMOTO_PRODUCT_OUTPUT -p udp --dport 53 -j RETURN");
+            int outputDnsTcpReturnIdx = installCmd.indexOf(
+                    tool + " -w -t mangle -A SAKAMOTO_PRODUCT_OUTPUT -p tcp --dport 53 -j RETURN");
+            int outputLoIdx = installCmd.indexOf(
+                    tool + " -w -t mangle -A SAKAMOTO_PRODUCT_OUTPUT -o lo -j RETURN");
+            int outputUdpNfqIdx = installCmd.indexOf(
+                    tool + " -w -t mangle -A SAKAMOTO_PRODUCT_OUTPUT -p udp -m owner --uid-owner");
+            int outputTcpNfqIdx = installCmd.indexOf(
+                    tool + " -w -t mangle -A SAKAMOTO_PRODUCT_OUTPUT -p tcp -m owner --uid-owner");
+            assertTrue(outputDnsUdpReturnIdx >= 0 && outputDnsUdpReturnIdx < outputDnsTcpReturnIdx
+                            && outputDnsTcpReturnIdx < outputLoIdx
+                            && outputLoIdx < outputUdpNfqIdx && outputUdpNfqIdx < outputTcpNfqIdx,
+                    tool + " OUTPUT ordering must be UDP/TCP --dport 53 RETURN -> -o lo RETURN -> uid UDP/TCP NFQUEUE");
+        }
+        for (String tool : new String[] {"iptables", "ip6tables"}) {
+            String ctEpochCmd = RootNfqueueFirewallController.productRootCtFastpathEpochCommands(
+                    tool, 0xf0000000, 28, 1);
+            assertTrue(ctEpochCmd.contains("-I SAKAMOTO_PRODUCT_INPUT 3 -p udp"),
+                    tool + " ct-fastpath UDP INPUT rule must insert at pos 3 (after REJECT ACCEPT + lo RETURN)");
+            assertTrue(ctEpochCmd.contains("-I SAKAMOTO_PRODUCT_INPUT 3 -p tcp"),
+                    tool + " ct-fastpath TCP INPUT rule must insert at pos 3 (after REJECT ACCEPT + lo RETURN)");
+            assertTrue(ctEpochCmd.contains("-I SAKAMOTO_PRODUCT_OUTPUT 8 -p udp"),
+                    tool + " ct-fastpath UDP OUTPUT rule must insert at pos 8 (after REJECT ACCEPT + DNS rules + lo RETURN)");
+            assertTrue(ctEpochCmd.contains("-I SAKAMOTO_PRODUCT_OUTPUT 8 -p tcp"),
+                    tool + " ct-fastpath TCP OUTPUT rule must insert at pos 8 (after REJECT ACCEPT + DNS rules + lo RETURN)");
+        }
         assertFalse(installCmd.contains("-N SAKAMOTO_PRODUCT_FORWARD"),
                 "must NOT create SAKAMOTO_PRODUCT_FORWARD when forward=false");
         assertFalse(installCmd.contains("-I FORWARD 1 -j SAKAMOTO_PRODUCT_FORWARD"),

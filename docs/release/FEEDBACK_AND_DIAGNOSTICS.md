@@ -19,14 +19,14 @@ This guide applies to `v0.1.0-preview` usage and small-group trials (`SAKAMOTO-3
 1. 打开 **Tab 4（设置 / Settings）**，点击 **`运行健康检查 (health.ping)`**，记录输出中的：
    - 控制 Socket 路径 / Control socket path
    - `health.ping` 结果（`backend`、`protocol_version`、`server_pid`）
-   - 平台权限与服务状态摘要（含告警码，如有）
-2. 如涉及规则匹配或误拦截，点击 **Tab 4** 中的 **`导出 JSON`** 获取 `sakamoto-config-v1` 规则配置，并**按第 2 节先完成脱敏**。
+   - 平台权限与服务状态摘要（含告警码与 `forward_hook_state`，如有）
+2. 如涉及规则匹配、L7 协议识别、`Resource Scope` 或误拦截，点击 **Tab 4** 中的 **`导出 JSON`** 获取 `sakamoto-config-v2` 规则配置（历史导出文件为 `sakamoto-config-v1`），并**按第 2 节先完成脱敏**。
 3. 记录问题发生的时间点、受影响应用/网站及最小复现步骤。
 
 ### 1.2 Android 端补充信息
 
-- 设备型号、Android 系统版本（如 `Pixel 6a / Android 16`）、APK 文件名与版本号。
-- 当前使用的 `Runtime Profile`：`root`（NFQUEUE + KernelSU）或 `vpn`（免 Root `VpnService`）。
+- 设备型号、Android 系统版本（如 `Pixel 6a / Android 16`）、APK 文件名与版本号（含 APK `assets/product-stage.properties` 中的 `pgo.mode` 与版本信息）。
+- 当前使用的 `Runtime Profile`：`root`（NFQUEUE + KernelSU）或 `vpn`（免 Root `VpnService`），以及是否启用了热点 `FORWARD` 转发防护或 `Domain-IP Association` 执法。
 - 权限状态：通知权限是否已授予；`vpn` 模式下系统 VPN 图标是否正常显示；`root` 模式下 KernelSU 超级用户开关是否保持开启。
 - 如问题无法复现且维护者明确请求服务状态或日志，可在电脑端提取服务快照与最近日志片段（分享前务必按第 2 节脱敏）：
   ```bash
@@ -40,7 +40,7 @@ This guide applies to `v0.1.0-preview` usage and small-group trials (`SAKAMOTO-3
 
 ### 1.3 Linux 端补充信息
 
-在终端采集系统版本、服务状态与最近 200 行服务日志：
+在终端采集系统版本、服务状态、控制状态与最近 200 行服务日志：
 
 ```bash
 # 发行版与内核版本 / Distro & kernel version
@@ -49,6 +49,9 @@ uname -r
 
 # 服务运行状态 / Service status
 systemctl status sakamoto-control.service --no-pager
+
+# 通过本地控制面查看脱敏状态 / Local control status check
+sakamoto-product-core-host control --socket "/run/sakamoto/control.sock.uid-$(id -u)" status
 
 # 最近 200 行控制服务日志 / Recent 200 lines of service logs
 journalctl -u sakamoto-control.service -n 200 --no-pager
@@ -61,12 +64,12 @@ cat /etc/default/sakamoto
 
 ## 2. 隐私脱敏核查清单 / Privacy Scrubbing Checklist
 
-在发送任何日志、截图或导出的 JSON 配置前，请逐项核对：
+在发送任何日志、截图或导出的 JSON 配置前，请逐项核对（redact sensitive values before sharing）：
 
 - [ ] **已脱敏私有/内网域名与敏感访问记录**：将公司内网域名、个人自建域名或敏感站点替换为 `example-private.invalid`。
 - [ ] **已脱敏个人公网 IP 与局域网拓扑**：将非示例公网 IP 或敏感内网段替换为 `203.0.113.x` / `192.0.2.x`。
 - [ ] **已脱敏本机用户名与主机名**：检查 `journalctl`、控制路径及截图中是否包含个人用户名或主机名。
-- [ ] **已脱敏自定义 DNS 上游地址**：若在 Tab 4 配置了私人 DNS 服务器，请替换为 `<CUSTOM_DNS_IP>`。
+- [ ] **已脱敏自定义 DNS 上游地址**：若在 Tab 4 配置了私人 Plain / DoT / DoH DNS 服务器，请替换为 `<CUSTOM_DNS_ENDPOINT>`。
 - [ ] **未误附原始 SQLite 数据库**：默认**不要**上传 `overall.sqlite3` 原始活动历史库文件，仅摘录与问题直接相关的脱敏条目即可。
 
 ---
@@ -82,7 +85,7 @@ Title: [UX / Understanding] <简短概括困惑或卡点 / Short summary>
 
 - Platform & Version / 平台与版本: Android (<model>, Android <ver>, profile=<root|vpn>) / Linux (<Debian 13|Ubuntu 26.04>)
 - Release Artifact / 安装包版本: v0.1.0-preview
-- Where confusion happened / 困惑发生位置: (Install / Tab 1 Status / Tab 2 Rules / Tab 3 Activity / Tab 4 Settings / Docs)
+- Where confusion happened / 困惑发生位置: (Install / Tab 1 Status / Tab 2 Rules / Tab 3 Activity / Tab 4 Settings / System Tray / Docs)
 - What I expected / 我的预期:
 - What actually happened / 实际看到的文案或流程:
 - Suggested improvement / 改进建议:
@@ -95,7 +98,7 @@ Title: [Bug / Misblock] <受影响应用或功能 + 现象 / Affected app or fea
 
 - Platform & Version / 平台与版本: Android (<model>, Android <ver>, profile=<root|vpn>) / Linux (<Debian 13|Ubuntu 26.04>)
 - Release Artifact / 安装包版本: v0.1.0-preview
-- Trigger / 触发场景: (e.g. Standard preset `sakamoto-standard-v1` / Custom rule / Network Gate / DNS Proxy / Upgrade)
+- Trigger / 触发场景: (e.g. Standard preset `sakamoto-standard-v1` / `sakamoto-config-v2` rule / L7 or ECH / Resource Scope / Network Gate / DoT or DoH / FORWARD protection / Upgrade)
 - Reproduction Steps / 复现步骤:
   1.
   2.

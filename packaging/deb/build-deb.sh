@@ -177,7 +177,8 @@ install -m 0644 "${DEB_SRC_DIR}/copyright" \
 install -m 0644 "${DEB_SRC_DIR}/THIRD_PARTY_NOTICES" \
   "${PKG_ROOT}/usr/share/doc/sakamoto-firewall/THIRD_PARTY_NOTICES"
 
-# Reject any packaged ELF carrying a libstdc++.so DT_NEEDED entry (ADR-0001 / ADR-0009).
+# Reject any packaged ELF carrying a direct C++ runtime DT_NEEDED entry
+# (libstdc++/libc++/libc++_shared/libc++abi/libsupc++, ADR-0001 / ADR-0009).
 LC_ALL=C PYTHONDONTWRITEBYTECODE=1 python3 -B - "${PKG_ROOT}" <<'PY'
 import os, pathlib, re, subprocess, sys
 
@@ -202,7 +203,7 @@ for path in sorted(pkg_root.rglob("*")):
         )
     for match in needed_re.finditer(out):
         lib = match.group(1)
-        if lib.startswith("libstdc++.so"):
+        if lib.startswith(("libstdc++.so", "libc++.so", "libc++_shared.so", "libc++abi.so", "libsupc++.so")):
             offenders.append(f"{path.relative_to(pkg_root)}: NEEDED [{lib}]")
 if offenders:
     sys.exit("build-deb.sh: forbidden C++ runtime dependency detected:\n" + "\n".join(offenders))

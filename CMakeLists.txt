@@ -417,7 +417,10 @@ target_compile_options(sakamoto-product-ct-policy-test PRIVATE -Wall -Wextra -We
 add_test(NAME sakamoto-product-ct-policy-test COMMAND sakamoto-product-ct-policy-test)
 add_test(NAME sakamoto-vpn-packet-profile-test
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/vpn_packet_profile_test.py")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build-output/pinned-vpp-clean/src/vlib/buffer.c")
+if((NOT "${SAKAMOTO_VPP_SOURCE_DIR}" STREQUAL "" AND EXISTS "${SAKAMOTO_VPP_SOURCE_DIR}/src/vlib/buffer.c")
+   OR (NOT "$ENV{SAKAMOTO_VPP_SOURCE_DIR}" STREQUAL "" AND EXISTS "$ENV{SAKAMOTO_VPP_SOURCE_DIR}/src/vlib/buffer.c")
+   OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build-output/pinned-vpp-2610-clean/src/vlib/buffer.c"
+   OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build-output/v3-vpp2610-host-stage/source/src/vlib/buffer.c")
   add_test(NAME sakamoto-vpp-virtual-buffer-test
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/vpp_virtual_buffer_test.py")
 endif()

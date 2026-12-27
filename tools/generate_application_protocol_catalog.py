@@ -337,15 +337,18 @@ def write_rust(entries: list[Entry], out_root: Path) -> None:
         "    pub key: &'static str,",
         "    pub status: &'static str,",
         "    pub category: &'static str,",
+        "    pub migration_aliases: &'static [&'static str],",
         "}",
         "",
         "pub const APPLICATION_PROTOCOL_CATALOG: &[ApplicationProtocolEntry] = &[",
     ])
     for entry in entries:
         category = "" if entry.category == "-" else entry.category
+        aliases = ", ".join(f'"{alias}"' for alias in entry.migration_aliases)
         lines.append(
             f"    ApplicationProtocolEntry {{ id: {entry.id}, key: \"{entry.key}\", "
-            f"status: \"{entry.status}\", category: \"{category}\" }},"
+            f"status: \"{entry.status}\", category: \"{category}\", "
+            f"migration_aliases: &[{aliases}] }},"
         )
     lines.extend([
         "];",

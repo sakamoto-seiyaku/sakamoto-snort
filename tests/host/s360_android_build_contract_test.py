@@ -2,6 +2,7 @@
 """Exercise Android stage admission and cache inputs without constructing an APK."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -98,6 +99,52 @@ class AndroidStageContract(unittest.TestCase):
         final = self.stage_command("validate_apk_stage", "final-release")
         self.assertEqual(final.returncode, 0, final.stderr)
         self.rejected("testFaultHooks", "debug")
+
+    def test_android_pgo_manifest_metadata(self):
+        self.assertIn("androidPgoMode=OFF\n", self.original)
+        self.assertIn("androidPgoProfdataSha256=none\n", self.original)
+        self.assertIn("pgo.mode=OFF\n", self.original)
+        self.assertIn("pgo.profdata.sha256=none\n", self.original)
+        self.manifest.write_text(self.original.replace("pgo.mode=OFF", "pgo.mode=USE", 1))
+        self.rejected("pgo.mode")
+        self.manifest.write_text(self.original)
+        profdata = self.stage / "sample.profdata"
+        profdata.write_bytes(b"sakamoto-pgo-test-profile-v3")
+        expected_sha = hashlib.sha256(profdata.read_bytes()).hexdigest()
+        env = dict(os.environ)
+        env["SAKAMOTO_ANDROID_PGO_MODE"] = "USE"
+        env["SAKAMOTO_ANDROID_PGO_PROFDATA"] = str(profdata)
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c",
+             self.SETUP + """
+                nsh_git_rev=$(nsh_java_revision)
+                product_stage_candidate=$product_stage
+                product_artifact_id=$(strict_manifest_value "$product_source_manifest" artifact.id)
+                product_api_identity=$(strict_manifest_value "$product_source_manifest" product.api.identity)
+                product_abi_version=$(strict_manifest_value "$product_source_manifest" product.abi.version)
+                product_api_version=$(strict_manifest_value "$product_source_manifest" product.api.version)
+                vpp_profile=android-api31-arm64
+                vpp_patch_series_count=$expected_vpp_patch_series_count
+                vpp_patch_series_sha256=$expected_vpp_patch_series_sha256
+                vpp_core_patch_series_count=$expected_vpp_core_patch_series_count
+                vpp_core_patch_series_sha256=$expected_vpp_core_patch_series_sha256
+                vpp_runtime_payload_bytes=1000
+                measure_native_digests
+                vpp_binary_sha256=${native_digests[libvpp_runtime.so]}
+                vpp_runtime_closure_sha256=$4
+                write_product_manifest
+                validate_apk_stage
+             """,
+             "stage", ROOT / ENTRY, self.stage, "release-candidate",
+             hashlib.sha256("".join(hashlib.sha256(n.encode()).hexdigest() + "\n" for n in VPP).encode()).hexdigest()],
+            capture_output=True, text=True, timeout=15, env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        updated = self.manifest.read_text()
+        self.assertIn("pgo.mode=USE\n", updated)
+        self.assertIn(f"pgo.profdata.sha256={expected_sha}\n", updated)
+        self.assertIn("androidPgoMode=USE\n", updated)
+        self.assertIn(f"androidPgoProfdataSha256={expected_sha}\n", updated)
         self.manifest.write_text(self.original.replace("nativeVariant=release", "nativeVariant=debug"))
         self.rejected("nativeVariant")
         for replacement in ("", "testFaultHooks=ON\n", "testFaultHooks=OFF\ntestFaultHooks=ON\n",

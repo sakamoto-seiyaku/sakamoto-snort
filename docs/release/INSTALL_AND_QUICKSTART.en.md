@@ -2,7 +2,7 @@
 
 > 中文版：[`INSTALL_AND_QUICKSTART.zh-CN.md`](INSTALL_AND_QUICKSTART.zh-CN.md) | Release Notes: [`RELEASE_NOTES_v0.1.0-preview.md`](RELEASE_NOTES_v0.1.0-preview.md) | Diagnostics & Feedback: [`FEEDBACK_AND_DIAGNOSTICS.md`](FEEDBACK_AND_DIAGNOSTICS.md)
 
-Sakamoto Firewall is an on-device personal firewall for Android and Linux built on a single shared `VPP Packet Runtime` (VPP-native C datapath), a persistent privileged `Local Product Backend`, and a decoupled pure-Rust native `NSH` 4-Tab `Product UI`.
+Sakamoto Firewall is an on-device personal firewall for Android and Linux built on a single shared `VPP Packet Runtime` (VPP `v26.10` native C datapath with zero C++ code and zero `libstdc++`/`libc++` linkage across the datapath and control backend; the Linux GTK4 shell binary itself has zero direct `DT_NEEDED` C++ runtime dependency, with only system GTK4/Mesa GUI libraries pulling transitive `libstdc++`), a persistent privileged `Local Product Backend`, and a decoupled pure-Rust native `NSH` 4-Tab `Product UI`.
 
 ---
 
@@ -10,15 +10,16 @@ Sakamoto Firewall is an on-device personal firewall for Android and Linux built 
 
 ### Android
 
-- **OS & Architecture**: **Android 13+** on `arm64-v8a` recommended (`minSdk=31` / Android 12+, `targetSdk=36`; verified on Pixel 6a running Android 16).
+- **OS & Architecture**: **Android 13+** on `arm64-v8a` recommended (`minSdk=31` / Android 12+, `targetSdk=36`; all 13 native `.so` libraries satisfy 16 KiB page alignment with Release PGO optimization; verified on Pixel 6a running Android 16, OnePlus 13 `9e255120` pending supplemental verification).
 - **Mutually Exclusive `Runtime Profile` Options**:
   - **`vpn` (Unrooted)**: Works without root via Android `VpnService` and the flow-owner-local `VPN Flow Stack` (direct egress without an external proxy).
-  - **`root` (NFQUEUE)**: Uses kernel NFQUEUE and `iptables` hooks; requires a **KernelSU** superuser grant.
+  - **`root` (NFQUEUE)**: Uses kernel NFQUEUE and `iptables` hooks; requires a **KernelSU** superuser grant, supports `ct-fastpath` acceleration, and supports optional hotspot / tethering `FORWARD` chain protection (disabled by default).
 
 ### Linux (`Linux Host Firewall`)
 
 - **Distributions & Architecture**: `amd64` on **Debian 13 (trixie)** (`libc6 >= 2.39`) and **Ubuntu 26.04 LTS (resolute)** (`libc6 >= 2.43`).
 - **System Requirements**: `systemd`, GTK 4.14+ (`libgtk-4-1 >= 4.14`), and `nftables` or `iptables` NFQUEUE support.
+- **Zero-eBPF App Attribution & System Tray**: Uses Netlink `sock_diag` + `.desktop` / Flatpak / Snap / `systemd` application attribution; the native GTK4 desktop shell provides a system tray icon and hides to the tray by default when the window is closed (without stopping background protection).
 
 ---
 
@@ -41,19 +42,19 @@ sha256sum -c SHA256SUMS
      (Inside the repository workspace, use `./dev/adb install -r ...`.)
 2. **In-Place Upgrade (Important: Do NOT Uninstall First)**:
    - Upgrade same-key builds in place with `adb install -r` or by opening the newer APK directly.
-   - **Never uninstall before upgrading**: uninstalling deletes your local `RuleConfiguration` and SQLite `Activity Store` history and **resets your KernelSU root grant**. If you accidentally uninstall and see `root_authorization_required` in `root` profile, re-enable superuser access for Sakamoto inside the KernelSU manager.
+   - **Never uninstall before upgrading**: uninstalling deletes your local `sakamoto-config-v2` policy store and SQLite `Activity Store` history and **resets your KernelSU root grant**. If you accidentally uninstall and see `root_authorization_required` in `root` profile, re-enable superuser access for Sakamoto inside the KernelSU manager.
 3. **Signing Key Cutover Note**:
-   - The preview APK uses the preview/RC signing key. When migrating later to an offline production-signed release APK, Android blocks cross-signature in-place upgrades. Export your `sakamoto-config-v1` JSON backup in **Tab 4 (Settings)** first, then perform a clean install and import it back (see [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)).
+   - The preview APK uses the preview/RC signing key. When migrating later to an offline production-signed release APK, Android blocks cross-signature in-place upgrades. Export your `sakamoto-config-v2` JSON backup in **Tab 4 (Settings)** first (legacy `sakamoto-config-v1` backups also import losslessly), then perform a clean install and import it back (see [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)).
 
 ### 2.2 Linux DEB Installation, Service Activation & Upgrade
 
 1. **Install the Distribution-Specific `.deb` Package**:
    ```bash
    # Debian 13 (trixie)
-   sudo apt install ./sakamoto-firewall_0.1.0+debian13_amd64.deb
+   sudo apt install ./sakamoto-firewall_0.1.0~preview+debian13_amd64.deb
 
    # Ubuntu 26.04 LTS (resolute)
-   sudo apt install ./sakamoto-firewall_0.1.0+ubuntu2604_amd64.deb
+   sudo apt install ./sakamoto-firewall_0.1.0~preview+ubuntu2604_amd64.deb
    ```
 2. **Configure Allowed Desktop UID(s) in `/etc/default/sakamoto`**:
    - Check your desktop user's numeric UID with `id -u` (commonly `1000`).
@@ -74,8 +75,9 @@ sha256sum -c SHA256SUMS
      ```bash
      sakamoto-ui-linux
      ```
+   - Closing the main window hides the UI to the system tray by default (use the tray menu to restore the window or quit the UI cleanly without disrupting background protection).
 5. **In-Place Upgrade**:
-   - Run `sudo apt install ./sakamoto-firewall_<new-version>_amd64.deb` directly; `/etc/default/sakamoto` and persistent state under `/var/lib/sakamoto` are preserved.
+   - Run `sudo apt install ./sakamoto-firewall_<new-version>_amd64.deb` directly; `/etc/default/sakamoto` and persistent state under `/var/lib/sakamoto` (`policy/canonical-policy.json` and SQLite history) are preserved.
 
 ---
 
@@ -83,7 +85,7 @@ sha256sum -c SHA256SUMS
 
 Android and Linux share the same pure-Rust native `NSH` 4-Tab `Product UI`, strictly decoupled from the background protection service (closing or force-killing the UI does not stop active protection).
 
-### Tab 1: Status (`状态开关`)
+### Tab 1: Overview / Status (`状态开关`)
 
 1. **Select `Runtime Profile` (Android only)**:
    - Choose `vpn` (`VPN 模式 (免 Root)`) or `root` (`Root 模式 (NFQUEUE)`). Linux automatically uses `linux_host` and hides this selector.
@@ -91,33 +93,37 @@ Android and Linux share the same pure-Rust native `NSH` 4-Tab `Product UI`, stri
    - If a fault banner appears on first start, use its action buttons to grant notification permission (required for the independent `:runtime` foreground service) or Android `VpnService` consent. For `root`, confirm superuser access in KernelSU.
 3. **Lifecycle Controls & Live Counters**:
    - Use **Start** (`启动防护`), **Pause** (`暂停拦截`), **Resume** (`恢复拦截`), and **Stop** (`停止防护`).
-   - Inspect live `Runtime Health`, Unix socket connectivity, session generation, active policy revision, effective rule count, and live `logical_hits` / `actual_drops` counters.
+   - Inspect live `Runtime Health`, Unix socket connectivity, session generation, active policy revision, effective rule count, optional `FORWARD` protection hook state, and live `logical_hits` / `actual_drops` counters.
 
 ### Tab 2: Rules (`规则管理`)
 
-1. **One-Tap Standard Preset Pack**:
-   - Click **Apply Standard Rule Pack** (`应用标准规则包`) to safely merge the built-in `sakamoto-standard-v1` preset without overwriting existing custom rules (VPP authoritative `RuleConfiguration` enforces a cap of `<= 256` `Policy Rule` entries and `256` domain entries).
-2. **Custom Rules & `Network Gate`**:
-   - Click **Add Rule** (`新增规则`) to create custom `ALLOW` / `DROP` rules matched by application UID, direction, protocol, network context, CIDR, port, and priority; the rule list provides **Edit `#N`** (`编辑 #N`) and **Delete `#N`** (`删除 #N`) actions (there is no per-rule toggle switch in the list). Domain-based rules are managed via **Apply Standard Rule Pack** (`sakamoto-standard-v1`), **Tab 3 (Activity)** Quick Allow/Block actions on DNS items, or **Tab 4 (Settings)** `sakamoto-config-v1` JSON import.
+1. **One-Tap Standard Preset Pack & Structured `sakamoto-config-v2` Policy**:
+   - Click **Apply Standard Rule Pack** (`应用标准规则包`) to safely merge the built-in `sakamoto-standard-v1` preset without overwriting existing custom rules. The V3 `PolicyAuthority` supports up to `65,536` structured `PolicyRuleV2` entries, `1,024` `Resource Scope` definitions, and `262,144` domain entries compiled into atomic `SKIMG002` images both offline and online.
+2. **Cross-Platform Subjects, 43 SVI L7 Protocols & `Resource Scope` Controls**:
+   - Browse the local `apps.catalog` directory to target canonical cross-platform `Application Subject` identifiers (`android.app:<pkg>`, `linux.app:<id>`, `linux.svc:<unit>`, `linux.uid:<uid>`, and hotspot client `device.ip:` / `subnet:`).
+   - Create custom `ALLOW` / `BLOCK` / `REJECT` rules matching IP CIDRs, ports, domains, **43 SVI L7 application protocols** (core `1001..=1020` such as `dns`, `http`, `tls`, `quic` (alias `http3`), `ssh`, `openvpn`, `wireguard`, `socks5`, `rdp`, `dtls`, and extended `2001..=2023` such as `mqtt`, `http2`, `redis`, `mysql`, `postgresql`, `smb`, `bittorrent`, `websocket`), **`ECH` (`ech-seen`) / `QUIC v2` (`quic-v2-seen`) / `gRPC` (`grpc-seen`) handshake signals**, and **`Resource Scope`** limits (token-bucket `rate_bps`/`burst_bytes`, byte `quota_bytes`, and concurrent `max_conns`).
    - Use the **`Network Gate`** card to block an application per `Network Context` (`Wi-Fi`, `Mobile`, `VPN`) via highest-priority DROP rules.
-   - Use **Clear All Rules** (`清空全部规则`, protected by a confirmation dialog) to wipe rules and domain lists while keeping DNS settings intact.
+   - Use **Clear All Rules** (`清空全部规则`, protected by a confirmation dialog) to wipe rules, scopes, and domain lists while keeping DNS settings intact.
 
 ### Tab 3: Activity (`活动记录`)
 
 1. **Paginated SQLite History**:
-   - Switch between **Connections** (`连接记录 (Connections)`) and **DNS** (`DNS 查询 (DNS)`) backed by the bounded local SQLite `Activity Store`.
+   - Switch between **Connections** (`连接记录 (Connections)`) and **DNS** (`DNS 查询 (DNS)`) backed by the bounded local SQLite `Activity Store`. Connection entries display attributed application subjects, classified SVI L7 protocols, `ECH` / `QUIC v2` / `gRPC` flags, and `Resource Scope` enforcement drop reasons.
 2. **Search & One-Tap Quick Rules**:
-   - Filter by domain, IP, port, UID, or rule name and page forward/backward.
+   - Filter by domain, IP, port, application `subject`, or `l7_protocol` and page forward/backward.
    - Click **Quick Allow** (`快捷允许 (ALLOW)`) or **Quick Block** (`快捷拦截 (DROP)`) on any observed entry to create a matching rule immediately.
 
 ### Tab 4: Settings (`设置`)
 
-1. **DNS Configuration**:
+1. **Encrypted DNS (DoT / DoH Keep-Alive Reuse) & Optional `Domain-IP Association` Enforcement**:
    - Uses the **system default resolver** by default (direct pass-through).
-   - Optionally enable the custom `DNS Proxy` toggle and configure an upstream IPv4/IPv6 resolver address and port (default `53`), then click **Save DNS Settings** (`保存 DNS 配置`).
-2. **JSON Rule Import / Export (`sakamoto-config-v1`)**:
-   - Export the authoritative VPP `RuleConfiguration` as `sakamoto-config-v1` JSON for backup or migration, or paste edited JSON to validate and import (validation errors report the exact `error_index` and reject invalid input).
-3. **Control Diagnostics (`health.ping`)**:
+   - Configure either a simple UDP upstream or multi-endpoint encrypted DNS routing (Plain / **DoT** / **DoH** with persistent TLS Keep-Alive connection reuse, per-domain routing, and bypass exceptions).
+   - Toggle optional **`Domain-IP Association`** enforcement (`SAKAMOTO-333`, **disabled by default** so association data remains observation-only until you opt in).
+2. **Optional Hotspot / Gateway `FORWARD` Protection**:
+   - Toggle **`FORWARD` Protection** (**disabled by default** so no `FORWARD` hooks are attached unless explicitly enabled). When enabled on Android Root or Linux Host, `FORWARD` hooks attach dynamically to protect tethered/routed client traffic and cleanly detach on disable or stop.
+3. **JSON Rule Import / Export (`sakamoto-config-v2`, Legacy `sakamoto-config-v1` Compatible)**:
+   - Export the canonical `sakamoto-config-v2` (`schema = 4`) document for backup or cross-platform transfer, or paste edited `sakamoto-config-v2` / legacy `sakamoto-config-v1` JSON to validate and import (compile-before-commit validation rejects invalid input without mutating disk state; rules targeting another OS are preserved as `foreign_platform_inactive`).
+4. **Control Diagnostics (`health.ping`)**:
    - Run **`health.ping`** (`运行健康检查 (health.ping)`) to verify the local control socket path, backend identity, IPC protocol version, and server PID.
 
 ---
@@ -128,9 +134,9 @@ Android and Linux share the same pure-Rust native `NSH` 4-Tab `Product UI`, stri
 
 - **Immediate Full Connectivity Recovery**: Open **Tab 1 (Status)** and click **Pause** (`暂停拦截`) or **Stop** (`停止防护`) to let all traffic flow unimpeded.
 - **Targeted Unblock**:
-  1. Open **Tab 3 (Activity)** and filter for the blocked domain, IP, or application UID;
+  1. Open **Tab 3 (Activity)** and filter for the blocked domain, IP, application subject, or L7 protocol;
   2. Click **Quick Allow** (`快捷允许 (ALLOW)`) on the blocked entry; or
-  3. Open **Tab 2 (Rules)** to edit or delete the offending custom rule, or turn off the matching `Network Gate` switch.
+  3. Open **Tab 2 (Rules)** to edit or delete the offending custom rule, adjust its `Resource Scope`, or turn off the matching `Network Gate` switch.
 
 ### 4.2 Emergency Teardown & Clean Removal
 
@@ -144,7 +150,7 @@ If the UI is unresponsive or you need guaranteed zero-residue cleanup:
    ```bash
    adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService
    ```
-   (Inside the repository workspace, use `./dev/adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService`.) Stopping removes `SAKAMOTO_PRODUCT_OUTPUT` / `SAKAMOTO_PRODUCT_INPUT` `iptables` chains in `root` profile and tears down the local `tun` interface in `vpn` profile.
+   (Inside the repository workspace, use `./dev/adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService`.) Stopping removes `SAKAMOTO_PRODUCT_OUTPUT` / `SAKAMOTO_PRODUCT_INPUT` (and `FORWARD` when enabled) `iptables` chains in `root` profile and tears down the local `tun` interface in `vpn` profile.
 
 #### Linux
 
@@ -161,7 +167,7 @@ If the UI is unresponsive or you need guaranteed zero-residue cleanup:
      ```bash
      sudo apt remove sakamoto-firewall
      ```
-     Stops/disables the service, cleans up NFQUEUE hooks, and removes binaries while **preserving** `/etc/default/sakamoto` and `/var/lib/sakamoto` (saved `rules.conf` and SQLite `Activity Store`).
+     Stops/disables the service, cleans up NFQUEUE hooks, and removes binaries while **preserving** `/etc/default/sakamoto` and `/var/lib/sakamoto` (saved `policy/canonical-policy.json` and SQLite `Activity Store`).
    - **Wipe all local state (`apt purge`)**:
      ```bash
      sudo apt purge sakamoto-firewall
@@ -172,17 +178,17 @@ If the UI is unresponsive or you need guaranteed zero-residue cleanup:
 
 ## 5. Privacy & Data Boundary
 
-- **100% On-Device Processing**: All packet inspection, rule compilation, and DNS filtering happen locally inside the `VPP Packet Runtime`.
+- **100% On-Device Processing**: All packet inspection, 43-protocol SVI L7 classification, rule compilation, and encrypted DNS filtering happen locally inside the `VPP Packet Runtime`.
 - **Bounded Local Storage ([`ADR-0004`](../adr/0004-control-sqlite-bounded-observation.md))**: Connection and DNS observations are written exclusively to a local embedded SQLite `Activity Store` managed by the `Local Product Backend`, with bounded retention and automatic space reclamation that never backpressures packets.
 - **Zero Cloud Accounts, Zero Telemetry, Zero Background Upload**: No registration, no analytics, and no automatic upload of rules, DNS queries, or traffic logs to any remote server.
-- **User-Controlled Export Only**: Exported `sakamoto-config-v1` JSON or manually collected diagnostics leave your device only if you scrub and share them yourself (see [`FEEDBACK_AND_DIAGNOSTICS.md`](FEEDBACK_AND_DIAGNOSTICS.md)).
+- **User-Controlled Export Only**: Exported `sakamoto-config-v2` JSON (or legacy `sakamoto-config-v1` backups) and manually collected diagnostics leave your device only if you scrub and share them yourself (see [`FEEDBACK_AND_DIAGNOSTICS.md`](FEEDBACK_AND_DIAGNOSTICS.md)).
 
 ---
 
-## 6. Known `v0.1.0-preview` Tech Preview Limitations
+## 6. Known `v0.1.0-preview` Tech Preview Boundaries
 
-1. **Advanced DNS UI Not Yet Exposed in Tab 4**: Tab 4 currently exposes switching between the system default resolver and an optional custom IPv4/IPv6 upstream resolver (`IP:port`). Advanced DoT, DoH, and multi-upstream ordered-routing UI editing are not yet exposed in Tab 4, and HTTP/2- or HTTP/3-only DoH endpoints are out of scope for v1.
-2. **`Domain-IP Association` Enforcement Deferred**: `Domain-IP Association` (`SAKAMOTO-333`) records are collected as bounded observation facts only and are not yet enforced for automatic blocking.
+1. **DoH Transport Scope**: Built-in encrypted DNS supports Plain UDP, DoT (TLS Keep-Alive), and HTTP/1.1 Keep-Alive DoH; HTTP/2- or HTTP/3-only DoH endpoints are out of scope for this preview release.
+2. **Conservative Opt-In Defaults (`Domain-IP Association` & `FORWARD`)**: Both `Domain-IP Association` (`SAKAMOTO-333`) enforcement and hotspot / gateway `FORWARD` chain protection default to disabled until explicitly enabled in Tab 4 (Settings).
 3. **Android Preview/RC Signing Key**: `sakamoto-firewall_0.1.0-preview_android_arm64-rc.apk` is signed with the preview/RC key until offline production keystore cutover (see [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)).
 4. **Linux Service Is Not Started Immediately on Fresh Install**: DEB `postinst` runs `systemctl enable` and `try-restart` (enabled for next boot, but not started immediately during installation), and VPP/NFQUEUE capture stays inactive until you review `/etc/default/sakamoto` (`SAKAMOTO_ALLOWED_UIDS`), start `sakamoto-control.service` (`sudo systemctl start sakamoto-control.service`), and trigger protection in the UI.
 5. **Android `vpn` Async UID Attribution Window**: Per [`ADR-0008`](../adr/0008-platform-android-vpn-async-uid.md), asynchronous system UID resolution in `vpn` profile has a brief initial-packet window.

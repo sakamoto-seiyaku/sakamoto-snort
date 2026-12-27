@@ -39,5 +39,15 @@ SAKAMOTO_NFQUEUE_MAXLEN=1024
 SAKAMOTO_NFQUEUE_UID=0
 SAKAMOTO_DNS_BYPASS_MARK=0x40000000
 
+# Opt-in hotspot/gateway FORWARD hook protection is controlled by persisted
+# policy (`rules.set_forward_protection`, default false). In managed mode
+# `sakamoto-product-core-host` always overrides `SAKAMOTO_FORWARD_PROTECTION`
+# for VPP hooks from persisted policy rather than this file.
+#
+# Zero-eBPF Linux `sock_diag` application attribution TSV paths (optional;
+# defaults live under /run/sakamoto/vpp/):
+# SAKAMOTO_LINUX_SOCK_DIAG_EXE_MAP=/run/sakamoto/vpp/sock-diag-exe-map.tsv
+# SAKAMOTO_LINUX_SOCK_DIAG_DISCOVERED=/run/sakamoto/vpp/sock-diag-discovered.tsv
+
 # External VPP mode settings (used only when SAKAMOTO_VPP_MODE=external).
 # SAKAMOTO_VPP_GENERATION=1

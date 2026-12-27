@@ -729,7 +729,7 @@ static void query_identity (vlib_main_t *vm,
   refill_tokens(owner, now);
   if (owner->tokens == 0) return;
   /* Respect per-frame micro-batch cap (16 queries per SEQPACKET burst). */
-  if (owner->frame_depth && owner->batch_count >= UID_BATCH_MAX) return;
+  if (owner->batch_count >= UID_BATCH_MAX) return;
   uid_tuple_t key = tuple_for(facts);
   u32 set = slot_index(&key);
   u32 slot_idx = UINT32_MAX;

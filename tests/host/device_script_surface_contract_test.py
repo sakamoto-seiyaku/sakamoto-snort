@@ -8,6 +8,8 @@ writing any __pycache__/.pyc files.
 from __future__ import annotations
 
 import ast
+import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -41,6 +43,8 @@ CONTROL_IPC_CLI = ROOT / "crates/control-ipc/src/cli.rs"
 S59_FORMATTED_STATUS_TOKENS: dict[str, tuple[str, ...]] = {
     "running · ok": ("running", " · "),
     "stopped ·": ("stopped", " · "),
+    "protecting=true": ("protecting={}",),
+    "4/65536": ("/{MAX_RULES}",),
     "正常 (backend=android, protocol=v1": ("正常 (backend={}, protocol=v{}",),
 }
 
@@ -394,6 +398,132 @@ class DeviceScriptSurfaceContractTest(unittest.TestCase):
             set(),
             f"CLI --help checks created bytecode artifacts: {sorted(after_pyc - before_pyc)}",
         )
+
+    def test_s59_export_truncation_detector_and_canonical_fallback(self) -> None:
+        prev_dont_write_bytecode = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = importlib.util.spec_from_file_location("s59_trunc_unit", S59_SCRIPT)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = prev_dont_write_bytecode
+
+        canonical_payload = json.dumps(
+            {
+                "schema": 4,
+                "saved_revision": 42,
+                "rules": [{"name": "S59Block18082", "spec": {"action": "drop"}}],
+                "lists": [{"name": "standard-ads", "entries": ["exact ads.doubleclick.net"]}],
+            }
+        )
+        # 1) Full valid sakamoto-config-v2 JSON parses directly without fallback.
+        full_doc = json.dumps(
+            {
+                "format": "sakamoto-config-v2",
+                "schema": 4,
+                "rules": [{"name": "S59Block18082"}],
+                "domain_lists": [{"name": "standard-ads", "entries": ["exact ads.doubleclick.net"]}],
+            }
+        )
+        called = {"n": 0}
+
+        def read_canonical() -> str:
+            called["n"] += 1
+            return canonical_payload
+
+        parsed_full = mod.parse_exported_or_truncated_policy(full_doc, read_canonical)
+        self.assertEqual(parsed_full["format"], "sakamoto-config-v2")
+        self.assertEqual(called["n"], 0)
+
+        # Build a >100 KiB valid exported JSON payload to slice cleanly at EOF.
+        big_entries = [f"exact d{i:05d}.ads.example.test" for i in range(4000)]
+        big_export = json.dumps(
+            {
+                "format": "sakamoto-config-v2",
+                "schema": 4,
+                "rules": [{"name": "S59Block18082"}],
+                "domain_lists": [{"name": "standard-ads", "entries": big_entries}],
+            },
+            indent=2,
+        )
+        self.assertGreater(len(big_export), 120000)
+
+        # 2) Oversized truncation mid-string at 100,000 chars falls back to CanonicalPolicyConfig.
+        trunc_mid_str = big_export[:100000]
+        parsed_trunc = mod.parse_exported_or_truncated_policy(trunc_mid_str, read_canonical)
+        self.assertEqual(called["n"], 1)
+        self.assertEqual(parsed_trunc["schema"], 4)
+        self.assertGreaterEqual(len(parsed_trunc["lists"]), 1)
+
+        # 3) Oversized truncation right after a nested `}` (outer object still open) is still accepted.
+        nested_export = json.dumps(
+            {
+                "format": "sakamoto-config-v2",
+                "schema": 4,
+                "rules": [{"name": "S59Block18082"}],
+                "domain_lists": [{"name": f"l{i}", "entries": ["exact a.test"]} for i in range(2500)],
+            },
+            indent=2,
+        )
+        brace_cut = nested_export.find("}", 96000) + 1
+        self.assertGreaterEqual(brace_cut, 96000)
+        self.assertTrue(nested_export[:brace_cut].endswith("}"))
+        parsed_brace = mod.parse_exported_or_truncated_policy(
+            nested_export[:brace_cut], read_canonical
+        )
+        self.assertEqual(called["n"], 2)
+        self.assertEqual(parsed_brace["schema"], 4)
+        self.assertGreaterEqual(len(parsed_brace["lists"]), 1)
+
+        # 4) Oversized truncation mid-literal (`tru` inside an open array -> Expecting value at tail).
+        arr_comma = big_export.find(",", 96000)
+        self.assertGreaterEqual(arr_comma, 96000)
+        trunc_literal = big_export[: arr_comma + 1] + " tru"
+        parsed_lit = mod.parse_exported_or_truncated_policy(trunc_literal, read_canonical)
+        self.assertEqual(called["n"], 3)
+        self.assertEqual(parsed_lit["schema"], 4)
+
+        # 5) Mid-document corruption inside a >100 KiB payload MUST fail (even if tail is truncated).
+        mid_corrupt = big_export[:50000] + "@@@CORRUPT@@@" + big_export[50000:100000]
+        with self.assertRaises(AssertionError):
+            mod.parse_exported_or_truncated_policy(mid_corrupt, read_canonical)
+        self.assertEqual(called["n"], 3)
+
+        # 6) Tail syntax garbage (`truex`) inside a >100 KiB payload MUST fail.
+        tail_garbage = big_export[: arr_comma + 1] + " truex"
+        with self.assertRaises(AssertionError):
+            mod.parse_exported_or_truncated_policy(tail_garbage, read_canonical)
+        self.assertEqual(called["n"], 3)
+
+        # 7) Extra data after a closed root object (`" tru"`, `" 123"`) MUST fail fail-closed.
+        for extra in (" tru", " 123"):
+            with self.subTest(extra_data=extra):
+                with self.assertRaises(AssertionError):
+                    mod.parse_exported_or_truncated_policy(big_export + extra, read_canonical)
+        self.assertEqual(called["n"], 3)
+
+        # 8) Non-EOF `Expecting ',' delimiter` errors at tail MUST fail fail-closed.
+        for bad_tail in (", 123 456", ', "x" 1', ", 01", ', "x" fal'):
+            with self.subTest(bad_comma_tail=bad_tail):
+                with self.assertRaises(AssertionError):
+                    mod.parse_exported_or_truncated_policy(
+                        big_export[:arr_comma] + bad_tail, read_canonical
+                    )
+        self.assertEqual(called["n"], 3)
+
+        # 9) Short truncated JSON (<95,000 chars) MUST fail immediately without fallback.
+        with self.assertRaises(AssertionError):
+            mod.parse_exported_or_truncated_policy(big_export[:1000], read_canonical)
+        self.assertEqual(called["n"], 3)
+
+        # 10) Canonical fallback with empty `lists` MUST fail assertion.
+        empty_lists_canonical = json.dumps(
+            {"schema": 4, "rules": [{"name": "S59Block18082"}], "lists": []}
+        )
+        with self.assertRaises(AssertionError):
+            mod.parse_exported_or_truncated_policy(trunc_mid_str, lambda: empty_lists_canonical)
 
 
 if __name__ == "__main__":

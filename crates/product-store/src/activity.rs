@@ -345,8 +345,9 @@ fn flow_matches_l7(baseline: &Baseline, filter_lower: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let canonical = match trimmed {
-        "postgres" | "pg" | "pgsql" => "postgresql",
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "pg" | "pgsql" => "postgresql",
         "http/2" | "h2" => "http2",
         "ws" | "wss" => "websocket",
         "wg" => "wireguard",
@@ -356,8 +357,8 @@ fn flow_matches_l7(baseline: &Baseline, filter_lower: &str) -> bool {
     let (l7s, ech, qv2, grpc) = decode_protocol_bitmap_labels(bitmap);
     if l7s.iter().any(|l| {
         l.eq_ignore_ascii_case(canonical)
-            || l.eq_ignore_ascii_case(trimmed)
-            || (canonical == "ftp"
+            || l.eq_ignore_ascii_case(&lower)
+            || (lower == "ftp"
                 && matches!(l.as_str(), "ftp-control" | "ftp-data" | "ftps"))
     }) {
         return true;
@@ -711,12 +712,33 @@ mod l7_filter_tests {
         assert!(flow_matches_l7(&pg_flow, "postgresql"));
         assert!(flow_matches_l7(&pg_flow, "postgres"));
         assert!(flow_matches_l7(&pg_flow, "pg"));
+        assert!(flow_matches_l7(&pg_flow, "PG"));
         assert!(!flow_matches_l7(&pg_flow, "mysql"));
 
         let ftp_flow = make_baseline(1u64 << ftp_bit);
         assert!(flow_matches_l7(&ftp_flow, "ftp-control"));
         assert!(flow_matches_l7(&ftp_flow, "ftp_control"));
         assert!(flow_matches_l7(&ftp_flow, "ftp"));
+        assert!(flow_matches_l7(&ftp_flow, "FTP"));
         assert!(!flow_matches_l7(&ftp_flow, "ssh"));
+
+        let redis_bit = sakamoto_product_observation::protocol_bit_from_name("redis").unwrap();
+        let redis_flow = make_baseline(1u64 << redis_bit);
+        assert!(flow_matches_l7(&redis_flow, "redis"));
+        assert!(flow_matches_l7(&redis_flow, "resp"));
+        assert!(flow_matches_l7(&redis_flow, "RESP"));
+        assert!(!flow_matches_l7(&redis_flow, "memcached"));
+
+        let http2_bit = sakamoto_product_observation::protocol_bit_from_name("http2").unwrap();
+        let http2_flow = make_baseline(1u64 << http2_bit);
+        assert!(flow_matches_l7(&http2_flow, "HTTP/2"));
+        assert!(flow_matches_l7(&http2_flow, "H2"));
+        assert!(!flow_matches_l7(&http2_flow, "http"));
+
+        let quic_bit = sakamoto_product_observation::protocol_bit_from_name("quic").unwrap();
+        let quic_flow = make_baseline(1u64 << quic_bit);
+        assert!(flow_matches_l7(&quic_flow, "quic"));
+        assert!(flow_matches_l7(&quic_flow, "http3"));
+        assert!(!flow_matches_l7(&quic_flow, "http2"));
     }
 }

@@ -75,18 +75,69 @@ done
 desktop-file-validate /usr/share/applications/io.sakamoto.firewall.desktop
 echo "[PASS] installed files and desktop entry validated"
 
-# 3. Verify ldd has zero missing dynamic libraries (using ldconfig, no LD_LIBRARY_PATH!).
+# 3. Verify ldd has zero missing dynamic libraries and zero direct C++ runtime
+# (libstdc++/libc++/libc++_shared/libc++abi/libsupc++) DT_NEEDED (ADR-0001).
+# Note: system GTK4/Mesa/Vulkan transitive libraries on Linux desktops may reference C++ runtimes,
+# so direct DT_NEEDED is checked for all Sakamoto ELFs while VPP/control ELFs also forbid any transitive C++ runtime.
 for bin in \
   /usr/bin/sakamoto-product-core-host \
   /usr/bin/sakamoto-ui-linux \
   /usr/lib/sakamoto/vpp/bin/vpp \
   /usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so; do
-  if ldd "$bin" | grep -E "not found" >&2; then
+  ldd_out="$(ldd "$bin")"
+  if grep -E "not found" <<<"$ldd_out" >&2; then
     echo "FAIL: missing shared library for $bin" >&2
     exit 1
   fi
+  if [[ "$bin" != "/usr/bin/sakamoto-ui-linux" ]] && grep -Eq '(libstdc\+\+|libc\+\+(_shared|abi)?|libsupc\+\+)\.so' <<<"$ldd_out"; then
+    echo "FAIL: forbidden C++ runtime linkage detected in $bin (ADR-0001)" >&2
+    exit 1
+  fi
 done
-echo "[PASS] ldd zero missing libraries for all binaries and plugin"
+python3 - <<'PYEOF'
+import struct, sys
+
+def direct_needed(path: str) -> list[str]:
+    with open(path, "rb") as fh:
+        data = fh.read()
+    assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, f"unsupported ELF: {path}"
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    sections = [
+        struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
+        for i in range(e_shnum)
+    ]
+    for sh in sections:
+        if sh[1] == 6:  # SHT_DYNAMIC
+            dyn_off, dyn_size, str_idx = sh[4], sh[5], sh[6]
+            str_off, str_size = sections[str_idx][4], sections[str_idx][5]
+            strtab = data[str_off : str_off + str_size]
+            needed = []
+            for pos in range(dyn_off, dyn_off + dyn_size, 16):
+                d_tag, d_val = struct.unpack_from("<qQ", data, pos)
+                if d_tag == 0:
+                    break
+                if d_tag == 1:  # DT_NEEDED
+                    end = strtab.index(0, d_val)
+                    needed.append(strtab[d_val:end].decode("utf-8", errors="replace"))
+            return needed
+    return []
+
+for path in (
+    "/usr/bin/sakamoto-product-core-host",
+    "/usr/bin/sakamoto-ui-linux",
+    "/usr/lib/sakamoto/vpp/bin/vpp",
+    "/usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so",
+):
+    libs = direct_needed(path)
+    bad = [
+        lib for lib in libs
+        if lib.startswith(("libstdc++.so", "libc++.so", "libc++_shared.so", "libc++abi.so", "libsupc++.so"))
+    ]
+    if bad:
+        sys.exit(f"FAIL: direct DT_NEEDED C++ runtime in {path}: {bad}")
+PYEOF
+echo "[PASS] ldd zero missing libraries and zero direct C++ runtime (libstdc++/libc++/libc++_shared/libc++abi/libsupc++) DT_NEEDED for all binaries and plugin"
 
 # 4. Verify systemd unit syntax via systemd-analyze verify.
 if command -v systemd-analyze >/dev/null 2>&1; then
@@ -183,6 +234,16 @@ def rpc(method, params=None):
 
 st = rpc("status")
 assert st["outcome"] == "ok" and st["result"]["state"] == "stopped", st
+assert st["result"].get("forward_protection_enabled") in (False, None), st
+
+# Verify apps.catalog returns Linux subject directory and honors limit bounds.
+cat = rpc("apps.catalog", {"refresh": True, "offset": 0, "limit": 64})
+assert cat["outcome"] == "ok", cat
+assert cat["result"]["platform"] == "linux", cat
+assert cat["result"]["total"] >= 1 and len(cat["result"]["items"]) >= 1, cat
+first_item = cat["result"]["items"][0]
+assert first_item["subject"].startswith(("linux.app:", "linux.svc:", "linux.uid:")), first_item
+assert first_item["subject_id"] > 0, first_item
 
 started = rpc("runtime.start")
 assert started["outcome"] == "ok" and started["result"]["state"] == "running", started
@@ -195,21 +256,72 @@ exp = rpc("rules.export")
 assert exp["outcome"] == "ok", exp
 saved_rev = exp["result"]["saved_revision"]
 doc = exp["result"]["configuration"]
-doc["rules"].append({
-    "name": "DEB acceptance rule",
+assert doc.get("format") == "sakamoto-config-v2" and doc.get("schema") == 4, doc
+
+# Commit a structured sakamoto-config-v2 rule with subject, L7 protocol, and inline Resource Scope,
+# then re-read independently via rules.export to verify lossless persistence.
+doc.setdefault("rules", []).append({
+    "name": "DEB V3 acceptance rule",
     "source": "deb-verify",
-    "definition": "0 0 19999 1 4294967295 20 20 17 3 1 192.0.2.1/32 192.0.2.2/32 55233 55233 55234 55234",
+    "enabled": True,
+    "priority": 100,
+    "subject": first_item["subject"],
+    "direction": "outbound",
+    "transport": "tcp",
+    "dst_ip_selector": {"cidrs": ["192.0.2.0/24"]},
+    "dst_ports": [{"start": 443, "end": 443}],
+    "l7_protocols": ["tls"],
+    "action": "block",
+    "observe": True,
+    "resource_scope": {
+        "mode": 1,
+        "rate_bps": 1048576,
+        "burst_bytes": 65536,
+        "quota_bytes": 0,
+        "max_conns": 16,
+    },
 })
 imp = rpc("rules.import", {"expected_saved_revision": saved_rev, "document": doc})
-assert imp["outcome"] == "ok" and imp["result"]["saved_revision"] > saved_rev, imp
+assert imp["outcome"] == "ok", imp
+assert imp["result"].get("stage") == "vpp" and imp["result"].get("result") == 0, imp
+assert imp["result"]["saved_revision"] > saved_rev, imp
+
+reread = rpc("rules.export")
+assert reread["outcome"] == "ok", reread
+assert reread["result"]["saved_revision"] == imp["result"]["saved_revision"], reread
+reread_doc = reread["result"]["configuration"]
+assert reread_doc["format"] == "sakamoto-config-v2" and reread_doc["schema"] == 4, reread_doc
+matching = [r for r in reread_doc.get("rules", []) if r.get("name") == "DEB V3 acceptance rule"]
+assert len(matching) == 1, reread_doc
+assert matching[0]["subject"] == first_item["subject"], matching[0]
+assert matching[0].get("l7_protocols") == ["tls"], matching[0]
+scope_ref = matching[0].get("resource_scope") or {}
+if "rate_bps" in scope_ref:
+    assert scope_ref["rate_bps"] == 1048576, matching[0]
+else:
+    sid = scope_ref.get("scope_id")
+    scopes = [s for s in reread_doc.get("scopes", []) if s.get("scope_id") == sid]
+    assert len(scopes) == 1 and scopes[0].get("rate_bps") == 1048576, (matching[0], reread_doc.get("scopes"))
+
+# Verify optional FORWARD protection toggle defaults false and round-trips cleanly.
+fwd_rev = reread["result"]["saved_revision"]
+fwd_on = rpc("rules.set_forward_protection", {"expected_saved_revision": fwd_rev, "enabled": True})
+assert fwd_on["outcome"] == "ok" and fwd_on["result"]["saved_revision"] > fwd_rev, fwd_on
+fwd_check = rpc("rules.export")
+assert fwd_check["outcome"] == "ok" and fwd_check["result"]["configuration"].get("forward_protection_enabled") is True, fwd_check
+fwd_off = rpc("rules.set_forward_protection", {"expected_saved_revision": fwd_check["result"]["saved_revision"], "enabled": False})
+assert fwd_off["outcome"] == "ok", fwd_off
+fwd_reset = rpc("rules.export")
+assert fwd_reset["outcome"] == "ok" and bool(fwd_reset["result"]["configuration"].get("forward_protection_enabled", False)) is False, fwd_reset
 
 act = rpc("observations.activity_page", {"kind": "connections", "limit": 10})
 assert act["outcome"] == "ok" and act["result"]["kind"] == "connections", act
-print("[PASS] non-root UDS start, rules.import, and observations.activity_page succeeded")
+print("[PASS] non-root UDS apps.catalog, start, sakamoto-config-v2 rules.import/export, forward protection toggle, and activity_page succeeded")
 PYEOF
 
 # 8. Launch real /usr/bin/sakamoto-ui-linux as non-root user under xvfb-run WITHOUT SAKAMOTO_CONTROL_SOCKET!
 # Verifies auto-discovery of /run/sakamoto/control.sock.uid-<uid>, GTK4 startup, and zero crash/panic.
+# shellcheck disable=SC2016
 su -s /bin/bash sakamoto-user -c '
   set -euo pipefail
   unset SAKAMOTO_CONTROL_SOCKET
@@ -290,8 +402,8 @@ grep -q "SAKAMOTO_UPGRADE_SENTINEL=keep-me" /etc/default/sakamoto \
   || { echo "FAIL: /etc/default/sakamoto was overwritten on upgrade" >&2; exit 1; }
 [[ -f /var/lib/sakamoto/upgrade-sentinel.txt ]] \
   || { echo "FAIL: /var/lib/sakamoto state was lost on upgrade" >&2; exit 1; }
-[[ -f /var/lib/sakamoto/rules.conf ]] \
-  || { echo "FAIL: /var/lib/sakamoto/rules.conf was lost on upgrade" >&2; exit 1; }
+[[ -f /var/lib/sakamoto/policy/canonical-policy.json ]] \
+  || { echo "FAIL: /var/lib/sakamoto/policy/canonical-policy.json was lost on upgrade" >&2; exit 1; }
 echo "[PASS] upgrade preserved /etc/default/sakamoto and /var/lib/sakamoto state"
 
 # 10. Verify dpkg -r preserves conffile & state while removing binaries, then dpkg --purge cleans everything.

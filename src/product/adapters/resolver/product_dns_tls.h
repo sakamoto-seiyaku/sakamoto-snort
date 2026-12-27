@@ -12,7 +12,11 @@
 #define PRODUCT_DNS_TLS_OWNER_BYTES (1024U*1024U)
 #define PRODUCT_DNS_TLS_CONNECTION_BYTES (256U*1024U)
 #define PRODUCT_DNS_TLS_CERTIFICATE_BYTES 16384U
-#define PRODUCT_DNS_TLS_TRUST_INPUT_BYTES (512U*1024U)
+/* Android Conscrypt APEX cacerts (~150 .0 files with OpenSSL text dumps)
+ * already exceed 770 KiB on Android 15/16; keep 2 MiB input cap while
+ * parsed heap remains bounded by PRODUCT_DNS_TLS_TRUST_BYTES (1 MiB) and
+ * PRODUCT_DNS_TLS_TRUST_CERTIFICATES (256). */
+#define PRODUCT_DNS_TLS_TRUST_INPUT_BYTES (2048U*1024U)
 #define PRODUCT_DNS_TLS_TRUST_CERTIFICATES 256U
 typedef struct product_dns_tls_owner product_dns_tls_owner_t;
 typedef struct product_dns_tls product_dns_tls_t;

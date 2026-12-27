@@ -350,18 +350,6 @@ fn config_import_export_card(store: Store, app: Coordinator) -> impl IntoElement
             .text_color(move || theme().muted_foreground),
         )
         .child(
-            styled_input(
-                move || store.json_buffer.get(),
-                "在此查看导出的 JSON，或粘贴待导入的 sakamoto-config-v2 JSON",
-                move |v: &str| {
-                    store.json_dirty.set(true);
-                    store.json_buffer.set(v.to_owned());
-                },
-            )
-            .multiline(true)
-            .min_h(px(140.0)),
-        )
-        .child(
             view()
                 .flex_row()
                 .gap_2()
@@ -390,6 +378,18 @@ fn config_import_export_card(store: Store, app: Coordinator) -> impl IntoElement
                 .text_color(move || theme().destructive)
             },
         ))
+        .child(
+            styled_input(
+                move || store.json_buffer.get(),
+                "在此查看导出的 JSON，或粘贴待导入的 sakamoto-config-v2 JSON",
+                move |v: &str| {
+                    store.json_dirty.set(true);
+                    store.json_buffer.set(v.to_owned());
+                },
+            )
+            .multiline(true)
+            .h(px(180.0)),
+        )
 }
 
 fn diagnostics_card(store: Store, app: Coordinator) -> impl IntoElement {

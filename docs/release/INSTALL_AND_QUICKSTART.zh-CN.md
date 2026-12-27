@@ -2,7 +2,7 @@
 
 > English version: [`INSTALL_AND_QUICKSTART.en.md`](INSTALL_AND_QUICKSTART.en.md) ｜ 发布说明：[`RELEASE_NOTES_v0.1.0-preview.md`](RELEASE_NOTES_v0.1.0-preview.md) ｜ 诊断与反馈：[`FEEDBACK_AND_DIAGNOSTICS.md`](FEEDBACK_AND_DIAGNOSTICS.md)
 
-Sakamoto 防火墙是一款面向 Android 与 Linux 的本地端侧个人防火墙，采用单一共享的 `VPP Packet Runtime`（VPP-native C 数据面）、本地特权控制服务（`Local Product Backend`）以及解耦的纯 Rust 原生 `NSH` 4-Tab `Product UI`。
+Sakamoto 防火墙是一款面向 Android 与 Linux 的本地端侧个人防火墙，采用单一共享的 `VPP Packet Runtime`（基于 VPP `v26.10` 的 VPP-native C 数据面，零 C++ 代码，数据面与控制服务二进制零 `libstdc++`/`libc++` 依赖；Linux GTK4 桌面壳自身零直接 `DT_NEEDED` C++ 运行时依赖，仅由系统 GTK4/Mesa 图形栈传递依赖）、本地特权控制服务（`Local Product Backend`）以及解耦的纯 Rust 原生 `NSH` 4-Tab `Product UI`。
 
 ---
 
@@ -10,15 +10,16 @@ Sakamoto 防火墙是一款面向 Android 与 Linux 的本地端侧个人防火�
 
 ### Android
 
-- **系统与架构**：推荐 **Android 13+**、`arm64-v8a`（最低 `minSdk=31` / Android 12，`targetSdk=36`；已在 Pixel 6a Android 16 真机完成双配置验收）。
+- **系统与架构**：推荐 **Android 13+**、`arm64-v8a`（最低 `minSdk=31` / Android 12，`targetSdk=36`；全部 13 个原生 `.so` 均满足 16 KiB 页对齐并启用 Release PGO 优化；已在 Pixel 6a Android 16 真机完成双配置验收，OnePlus 13 `9e255120` 待补验）。
 - **两种互斥的 `Runtime Profile`**：
   - **`vpn`（免 Root）**：无需 Root，通过 Android 系统 `VpnService` 与流属主本地 `VPN Flow Stack` 转发放行流量，无需外置代理。
-  - **`root`（NFQUEUE）**：基于内核 NFQUEUE 与 `iptables` 链挂载，需要 **KernelSU** 超级用户授权。
+  - **`root`（NFQUEUE）**：基于内核 NFQUEUE 与 `iptables` 链挂载，需要 **KernelSU** 超级用户授权，支持 `ct-fastpath` 硬件/连接跟踪加速与可选的热点/网络共享 `FORWARD` 转发防护（默认关闭）。
 
 ### Linux（`Linux Host Firewall`）
 
 - **发行版与架构**：`amd64` 平台上的 **Debian 13 (trixie)**（`libc6 >= 2.39`）与 **Ubuntu 26.04 LTS (resolute)**（`libc6 >= 2.43`）。
 - **运行依赖**：`systemd`、GTK 4.14+（`libgtk-4-1 >= 4.14`）以及 `nftables` 或 `iptables` NFQUEUE 支持。
+- **桌面应用识别与系统托盘**：采用零 eBPF 的 Netlink `sock_diag` + `.desktop` / Flatpak / Snap / `systemd` 应用归因；原生 GTK4 桌面壳提供系统托盘图标，点击窗口关闭按钮默认隐藏至系统托盘并在后台持续运行（不中断后台防护）。
 
 ---
 
@@ -41,19 +42,19 @@ sha256sum -c SHA256SUMS
      （在仓库开发环境中统一使用 `./dev/adb install -r ...`。）
 2. **原地覆盖升级（重要：切勿先卸载）**：
    - 升级同源签名的新版本时，请直接使用 `adb install -r` 或文件管理器覆盖安装。
-   - **不要先卸载旧版本**：卸载会清空本地 `RuleConfiguration`、SQLite `Activity Store` 历史记录，并且**会重置 KernelSU 超级用户授权**。如误卸载重装后在 `root` 模式下遇到 `root_authorization_required`，请打开 KernelSU 管理器重新开启 Sakamoto 的超级用户授权。
+   - **不要先卸载旧版本**：卸载会清空本地 `sakamoto-config-v2` 持久化策略与 SQLite `Activity Store` 历史记录，并且**会重置 KernelSU 超级用户授权**。如误卸载重装后在 `root` 模式下遇到 `root_authorization_required`，请打开 KernelSU 管理器重新开启 Sakamoto 的超级用户授权。
 3. **签名切换迁移提示**：
-   - 当前预览包采用 RC 签名密钥；未来迁移到离线生产 keystore 签发的正式包时，Android 系统不允许跨签名覆盖安装。请先在 **Tab 4（设置）** 导出 `sakamoto-config-v1` JSON 备份规则，再全新安装正式包并导入恢复（详见 [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)）。
+   - 当前预览包采用 RC 签名密钥；未来迁移到离线生产 keystore 签发的正式包时，Android 系统不允许跨签名覆盖安装。请先在 **Tab 4（设置）** 导出 `sakamoto-config-v2` JSON 备份规则（同时向后兼容导入历史 `sakamoto-config-v1` 备份并自动无损升级），再全新安装正式包并导入恢复（详见 [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)）。
 
 ### 2.2 Linux DEB 安装、服务启用与升级
 
 1. **安装对应发行版的 DEB 包**：
    ```bash
    # Debian 13 (trixie)
-   sudo apt install ./sakamoto-firewall_0.1.0+debian13_amd64.deb
+   sudo apt install ./sakamoto-firewall_0.1.0~preview+debian13_amd64.deb
 
    # Ubuntu 26.04 LTS (resolute)
-   sudo apt install ./sakamoto-firewall_0.1.0+ubuntu2604_amd64.deb
+   sudo apt install ./sakamoto-firewall_0.1.0~preview+ubuntu2604_amd64.deb
    ```
 2. **配置授权桌面用户 UID（`/etc/default/sakamoto`）**：
    - 查看当前桌面用户的数字 UID：`id -u`（通常为 `1000`）。
@@ -74,8 +75,9 @@ sha256sum -c SHA256SUMS
      ```bash
      sakamoto-ui-linux
      ```
+   - 关闭主窗口时默认隐藏至系统托盘（通过托盘菜单可随时重新显示窗口或彻底退出 UI，后台防护服务不受影响）。
 5. **原地升级**：
-   - 直接运行 `sudo apt install ./sakamoto-firewall_<新版本>_amd64.deb` 即可覆盖升级，已修改的 `/etc/default/sakamoto` 与 `/var/lib/sakamoto` 下的规则和 SQLite 历史均自动保留。
+   - 直接运行 `sudo apt install ./sakamoto-firewall_<新版本>_amd64.deb` 即可覆盖升级，已修改的 `/etc/default/sakamoto` 与 `/var/lib/sakamoto` 下的策略文件（`policy/canonical-policy.json`）和 SQLite 历史均自动保留。
 
 ---
 
@@ -83,7 +85,7 @@ sha256sum -c SHA256SUMS
 
 Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进程与后台特权防护服务严格解耦（关闭或强杀 UI 不会中断后台正在运行的防护）。
 
-### Tab 1：`状态开关`（Status）
+### Tab 1：`状态开关`（Overview / Status）
 
 1. **选择运行配置（仅 Android）**：
    - 在 `Android 运行模式` 卡片中选择 `VPN 模式 (免 Root)`（`vpn`）或 `Root 模式 (NFQUEUE)`（`root`）。Linux 端自动使用 `linux_host`，不显示此切换器。
@@ -91,33 +93,37 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
    - 首次启动时，若顶部出现告警横幅，可点击按钮申请通知权限（用于保持独立前台 `:runtime` 服务可见）或系统 `VpnService` 授权；若使用 `root` 模式，请确认已在 KernelSU 管理器授予超级用户权限。
 3. **控制防护生命周期与查看状态**：
    - 点击 **`启动防护`** 开启包过滤；需要临时排障时点击 **`暂停拦截`**（保持服务待命但放行流量）或 **`恢复拦截`**；彻底退出数据面点击 **`停止防护`**。
-   - 卡片实时展示 `Runtime Health`、Unix 域套接字连接状态、当前代次（Generation）、生效策略修订与规则条数，以及 `logical_hits` / `actual_drops` 计数。
+   - 卡片实时展示 `Runtime Health`、Unix 域套接字连接状态、当前代次（Generation）、生效策略修订与规则条数、`FORWARD` 转发防护状态，以及 `logical_hits` / `actual_drops` 计数。
 
 ### Tab 2：`规则管理`（Rules）
 
-1. **一键启用标准规则包**：
-   - 点击 **`应用标准规则包`**，以安全合入方式加载内置 `sakamoto-standard-v1` 标准规则包（不会覆盖已有自定义规则；VPP 权威 `RuleConfiguration` 总容量上限为 `<= 256` 条 `Policy Rule` 与 `256` 条域名条目）。
-2. **自定义规则与 `Network Gate`**：
-   - 点击 **`新增规则`** 创建按应用 UID、方向、协议、网络上下文、CIDR、端口与优先级匹配的自定义 `ALLOW` / `DROP` 规则；规则列表提供 **`编辑 #N`** 与 **`删除 #N`** 操作（列表不提供单条开关切换）。基于域名的规则可通过 **`应用标准规则包`**（`sakamoto-standard-v1`）、**Tab 3（活动记录）** DNS 条目一键快捷规则，或 **Tab 4（设置）** `sakamoto-config-v1` JSON 导入管理。
+1. **一键启用标准规则包与结构化 `sakamoto-config-v2` 策略**：
+   - 点击 **`应用标准规则包`**，以安全合入方式加载内置 `sakamoto-standard-v1` 标准规则包（不会覆盖已有自定义规则；V3 `PolicyAuthority` 支持最多 `65,536` 条结构化 `PolicyRuleV2` 规则、`1,024` 个 `Resource Scope` 及 `262,144` 条域名条目，并通过离线/在线 `SKIMG002` 编译原子热发布）。
+2. **跨平台应用主体、L7 协议识别与 `Resource Scope` 限速配额**：
+   - 支持从本机 `apps.catalog` 直接按应用名检索并选中规范跨平台 `Application Subject`（Android `android.app:<pkg>`、Linux `linux.app:<id>` / `linux.svc:<unit>` / `linux.uid:<uid>` 以及热点客户端 `device.ip:` / `subnet:`）。
+   - 创建自定义 `ALLOW` / `BLOCK` / `REJECT` 规则时，除 IP CIDR、端口与域名外，还可匹配 **43 项 SVI L7 应用协议**（核心 `1001..=1020` 如 `dns`/`http`/`tls`/`quic`（别名 `http3`）/`ssh`/`openvpn`/`wireguard`/`socks5`/`rdp`/`dtls` 等，扩展 `2001..=2023` 如 `mqtt`/`http2`/`redis`/`mysql`/`postgresql`/`smb`/`bittorrent`/`websocket` 等）与 **`ECH` (`ech-seen`) / `QUIC v2` (`quic-v2-seen`) / `gRPC` (`grpc-seen`) 握手信号**，并附加 **`Resource Scope`**（令牌桶限速 `rate_bps`/`burst_bytes`、流量配额 `quota_bytes`、最大并发连接数 `max_conns`）。
    - 在 **`Network Gate`** 卡片中，可按网络上下文（`Wi-Fi`、`Mobile`、`VPN`）一键开关单个应用的最高优先级阻断规则。
-   - 需要重置时可点击 **`清空全部规则`**（需二次弹窗确认，仅清空规则与域名列表，保留 DNS 配置）。
+   - 需要重置时可点击 **`清空全部规则`**（需二次弹窗确认，仅清空规则、作用域与域名列表，保留 DNS 配置）。
 
 ### Tab 3：`活动记录`（Activity）
 
 1. **分页查看本地历史**：
-   - 通过顶部切换 **`连接记录 (Connections)`** 与 **`DNS 查询 (DNS)`**，分页查询本地 SQLite `Activity Store` 中的历史记录。
+   - 通过顶部切换 **`连接记录 (Connections)`** 与 **`DNS 查询 (DNS)`**，分页查询本地 SQLite `Activity Store` 中的历史记录；每条连接记录展示归因应用主体、识别到的 SVI L7 协议列表、`ECH` / `QUIC v2` / `gRPC` 标记以及 `Resource Scope` 限流/配额处置原因。
 2. **筛选与快捷处置**：
-   - 在搜索框输入域名、IP、端口、UID 或规则名后点击 **`筛选`** 快速定位条目。
+   - 支持按域名、IP、端口、应用主体（`subject`）与 L7 协议（`l7_protocol`）筛选定位条目。
    - 每条记录下方均提供 **`快捷允许 (ALLOW)`** 与 **`快捷拦截 (DROP)`** 按钮，可直接基于真实观测流量一键生成规则。
 
 ### Tab 4：`设置`（Settings）
 
-1. **DNS 策略配置**：
+1. **加密 DNS（DoT / DoH Keep-Alive 连接复用）与可选 `Domain-IP Association` 执法**：
    - 默认使用**系统默认解析器**（直连放行）。
-   - 如需统一经指定解析器出站，可打开自定义 `DNS Proxy` 开关，填写上游 IPv4/IPv6 地址与端口（默认 `53`）后点击 **`保存 DNS 配置`**。
-2. **JSON 配置导入 / 导出（`sakamoto-config-v1`）**：
-   - 点击 **`导出 JSON`** 读取当前 VPP 权威规则文档用于备份或迁移；粘贴编辑后的 JSON 后点击 **`校验并导入 JSON`**（如存在格式或约束错误会定位具体 `error_index` 并拒绝写入）。
-3. **健康检查与平台诊断**：
+   - 支持在 Tab 4 配置简单 UDP 上游或高级多端点加密 DNS（Plain / **DoT** / **DoH**，支持持久 TLS Keep-Alive 连接池复用、按域名分流路由与例外规则）。
+   - 提供独立的 **`Domain-IP Association` 关联执法**开关（对应 `SAKAMOTO-333`，**默认关闭**，开启后将基于近期本地 DNS 解析关联对未解析直连/域名规则执行强制校验）。
+2. **可选热点 / 网关 `FORWARD` 转发防护**：
+   - 提供独立的 **`FORWARD` 转发防护**开关（**默认关闭**，默认不挂载 `FORWARD` 链，零性能与兼容性开销）；开启后（Android Root 模式与 Linux 主机模式）动态挂载 `FORWARD` 链对共享热点/网关转发流量应用规则与 `device.ip:` / `subnet:` 策略，关闭后立即卸载零残留。
+3. **JSON 配置导入 / 导出（`sakamoto-config-v2`，兼容 `sakamoto-config-v1`）**：
+   - 点击 **`导出 JSON`** 读取当前权威 `sakamoto-config-v2`（`schema = 4`）规则文档用于备份或跨平台迁移；粘贴编辑后的 `sakamoto-config-v2` 或历史 `sakamoto-config-v1` JSON 后点击 **`校验并导入 JSON`**（编译前校验失败会拒绝写入且不破坏已有配置；跨操作系统规则自动保留并标记为 `foreign_platform_inactive`）。
+4. **健康检查与平台诊断**：
    - 点击 **`运行健康检查 (health.ping)`** 验证控制套接字路径、后端身份、协议版本与服务端 PID。
 
 ---
@@ -128,9 +134,9 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
 
 - **10 秒全机恢复联网**：打开 **Tab 1（状态开关）**，点击 **`暂停拦截`** 或 **`停止防护`**，流量立即恢复直通。
 - **精确放行单个目标**：
-  1. 进入 **Tab 3（活动记录）**，搜索被拦截的域名、IP 或应用 UID；
+  1. 进入 **Tab 3（活动记录）**，搜索被拦截的域名、IP、应用主体或 L7 协议；
   2. 对误拦截条目点击 **`快捷允许 (ALLOW)`**；
-  3. 或在 **Tab 2（规则管理）** 中编辑/删除对应自定义规则，或关闭对应的 `Network Gate` 开关。
+  3. 或在 **Tab 2（规则管理）** 中编辑/删除对应自定义规则，调整 `Resource Scope`，或关闭对应的 `Network Gate` 开关。
 
 ### 4.2 紧急停机与零残留清理
 
@@ -144,7 +150,7 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
    ```bash
    adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService
    ```
-   （仓库开发机使用 `./dev/adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService`。）停机后 `root` 模式会清除 `SAKAMOTO_PRODUCT_OUTPUT` / `SAKAMOTO_PRODUCT_INPUT` `iptables` 链，`vpn` 模式会释放本地 `tun` 接口。
+   （仓库开发机使用 `./dev/adb shell am stopservice com.sakamoto.snort.androidruntime/.RuntimeService`。）停机后 `root` 模式会清除 `SAKAMOTO_PRODUCT_OUTPUT` / `SAKAMOTO_PRODUCT_INPUT`（及启用时的 `FORWARD`）`iptables` 链，`vpn` 模式会释放本地 `tun` 接口。
 
 #### Linux
 
@@ -161,7 +167,7 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
      ```bash
      sudo apt remove sakamoto-firewall
      ```
-     会停止并禁用服务、清理 NFQUEUE 规则并移除二进制程序，但**保留** `/etc/default/sakamoto` 配置文件与 `/var/lib/sakamoto`（已保存的 `rules.conf` 与 SQLite `Activity Store` 历史）。
+     会停止并禁用服务、清理 NFQUEUE 规则并移除二进制程序，但**保留** `/etc/default/sakamoto` 配置文件与 `/var/lib/sakamoto`（已保存的 `policy/canonical-policy.json` 与 SQLite `Activity Store` 历史）。
    - **彻底清除全部本地状态**：
      ```bash
      sudo apt purge sakamoto-firewall
@@ -172,17 +178,17 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
 
 ## 5. 隐私与数据边界
 
-- **100% 本地端侧处理**：所有数据包检测、策略编译与 DNS 过滤均在设备本地的 `VPP Packet Runtime` 内执行。
+- **100% 本地端侧处理**：所有数据包检测、43 项 SVI L7 协议识别、策略编译与加密 DNS 过滤均在设备本地的 `VPP Packet Runtime` 内执行。
 - **有界本地存储（[`ADR-0004`](../adr/0004-control-sqlite-bounded-observation.md)）**：连接与 DNS 观测记录仅存于本机 `Local Product Backend` 管理的嵌入式 SQLite `Activity Store` 中，具有明确容量上限与自动有界回收机制，不反压数据包路径。
 - **零云端账号、零遥测、零自动上传**：无需注册登录，不含任何遥测埋点、广告 SDK 或自动上报逻辑；规则与流量历史永不自动离开本机。
 - **导出完全受用户控制**：仅当您在 Tab 4 手动导出 JSON 配置或主动采集诊断日志并发送给维护者时，相应文本才会离开设备（分享前请参阅 [`FEEDBACK_AND_DIAGNOSTICS.md`](FEEDBACK_AND_DIAGNOSTICS.md) 的隐私脱敏清单）。
 
 ---
 
-## 6. `v0.1.0-preview` 已知限制
+## 6. `v0.1.0-preview` 已知边界与注意事项
 
-1. **Tab 4 暂未暴露高级 DNS 编排界面**：Tab 4 当前仅提供“系统默认解析器”与“可选自定义上游 IPv4/IPv6 解析器（IP:端口）”配置；DoT / DoH 与多上游主备有序路由的高级 UI 编辑尚未在 Tab 4 开放（仅支持 HTTP/2 或 HTTP/3 的 DoH 端点亦不在 v1 支持范围内）。
-2. **`Domain-IP Association` 尚未启用自动执法**：`SAKAMOTO-333` 对应的域名-IP 关联数据在 v1 中仅作为有界观测事实采集，不会触发自动阻断执法。
+1. **DoH 传输协议范围**：内置加密 DNS 支持 Plain UDP、DoT（TLS Keep-Alive）与基于 HTTP/1.1 Keep-Alive 的 DoH；仅支持 HTTP/2 或 HTTP/3 的 DoH 端点暂不在当前预览版支持范围内。
+2. **`Domain-IP Association` 与 `FORWARD` 转发防护默认关闭**：为兼顾保守兼容与零额外开销，`Domain-IP Association`（`SAKAMOTO-333`）自动执法与热点/网关 `FORWARD` 链防护默认均处于关闭状态，需在 Tab 4（设置）中显式开启。
 3. **Android 预览签名密钥**：`sakamoto-firewall_0.1.0-preview_android_arm64-rc.apk` 使用预览/RC 签名密钥签发，待正式对外发布时切换为离线生产 keystore（见 [`ANDROID_V1_RELEASE_GATE.md`](../product/ANDROID_V1_RELEASE_GATE.md)）。
 4. **Linux DEB 首次安装不会立即启动服务与拦截**：DEB `postinst` 仅执行 `systemctl enable` 与 `try-restart`（设为下次开机自启，但不立即启动服务），且 VPP/NFQUEUE 拦截需核对 `/etc/default/sakamoto`、执行 `sudo systemctl start sakamoto-control.service` 后再由用户在 UI 中点击 `启动防护` 才会激活。
 5. **Android `vpn` 模式异步归因窗口**：遵循 [`ADR-0008`](../adr/0008-platform-android-vpn-async-uid.md)，`vpn` 模式下系统服务异步解析连接 UID 存在极短首包窗口。

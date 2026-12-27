@@ -44,8 +44,9 @@ pub fn l7_protocol_key_from_id(catalog_id: u16) -> Option<&'static str> {
         .map(|entry| entry.key)
 }
 
-/// Resolve a canonical L7 protocol name (case-insensitive) or legacy `lpi:*` migration
-/// alias to its catalog ID (`1001..=1020`, `2001..=2023`). Does not accept handshake signals.
+/// Resolve a canonical L7 protocol name (case-insensitive), generated `catalog.tsv`
+/// `migration_aliases`, or legacy `lpi:*` migration alias to its catalog ID
+/// (`1001..=1020`, `2001..=2023`). Does not accept handshake signals.
 pub fn l7_protocol_id_from_name(raw: &str) -> Option<u16> {
     let normalized = raw.trim().to_ascii_lowercase();
     if normalized.is_empty() {
@@ -55,7 +56,7 @@ pub fn l7_protocol_id_from_name(raw: &str) -> Option<u16> {
     let canonical = match normalized.as_str() {
         "lpi:dns" => "dns",
         "lpi:http" => "http",
-        "lpi:ssl" | "lpi:tls" | "ssl" => "tls",
+        "lpi:ssl" | "lpi:tls" => "tls",
         "lpi:quic" => "quic",
         "lpi:ssh" => "ssh",
         "ftp_control" => "ftp-control",
@@ -64,7 +65,14 @@ pub fn l7_protocol_id_from_name(raw: &str) -> Option<u16> {
     };
     APPLICATION_PROTOCOL_CATALOG
         .iter()
-        .find(|entry| entry.status == "active" && entry.key == canonical)
+        .find(|entry| {
+            entry.status == "active"
+                && (entry.key == canonical
+                    || entry
+                        .migration_aliases
+                        .iter()
+                        .any(|&alias| alias == canonical))
+        })
         .and_then(|entry| u16::try_from(entry.id).ok())
 }
 
@@ -107,4 +115,57 @@ pub fn active_l7_protocol_entries() -> impl Iterator<Item = &'static Application
     APPLICATION_PROTOCOL_CATALOG
         .iter()
         .filter(|entry| entry.status == "active")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_generated_migration_aliases_resolve_to_canonical_protocol_id() {
+        let mut checked = 0usize;
+        for entry in active_l7_protocol_entries() {
+            assert_eq!(l7_protocol_id_from_name(entry.key), Some(entry.id as u16));
+            for &alias in entry.migration_aliases {
+                assert_eq!(
+                    l7_protocol_id_from_name(alias),
+                    Some(entry.id as u16),
+                    "alias {alias} must resolve to {} ({})",
+                    entry.key,
+                    entry.id
+                );
+                assert_eq!(
+                    l7_protocol_id_from_name(&alias.to_ascii_uppercase()),
+                    Some(entry.id as u16),
+                    "uppercase alias {alias} must resolve case-insensitively"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 9, "expected all catalog.tsv migration aliases");
+        assert_eq!(l7_protocol_id_from_name("http3"), Some(APPLICATION_PROTOCOL_ID_QUIC as u16));
+        assert_eq!(l7_protocol_id_from_name("ftp"), Some(APPLICATION_PROTOCOL_ID_FTP_CONTROL as u16));
+        assert_eq!(l7_protocol_id_from_name("resp"), Some(APPLICATION_PROTOCOL_ID_REDIS as u16));
+        assert_eq!(l7_protocol_id_from_name("postgres"), Some(APPLICATION_PROTOCOL_ID_POSTGRESQL as u16));
+    }
+
+    #[test]
+    fn rule_document_v2_normalizes_catalog_migration_aliases() {
+        let mut doc: crate::RuleDocumentV2 = serde_json::from_value(serde_json::json!({
+            "format": "sakamoto-config-v2",
+            "schema": 4,
+            "rules": [{
+                "name": "alias-test",
+                "action": "drop",
+                "l7_protocols": ["http3", "ftp", "resp", "postgres"]
+            }]
+        }))
+        .expect("parse v2 doc");
+        doc.validate_and_normalize(crate::TargetPlatform::Linux)
+            .expect("catalog migration aliases must validate cleanly");
+        assert_eq!(
+            doc.rules[0].l7_protocols,
+            vec!["quic", "ftp-control", "redis", "postgresql"]
+        );
+    }
 }

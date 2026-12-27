@@ -1250,6 +1250,12 @@ static int root_dns_intercept (vlib_main_t *vm, u32 buffer_index, product_packet
             clib_panic ("Root DNS original terminal identity rejected");
           lease->runtime_drop_reason = PRODUCT_PACKET_DROP_DNS_TAKEOVER;
         }
+      else if (lease->runtime_drop_reason == PRODUCT_PACKET_DROP_POLICY_L4_REJECT)
+        {
+          /* Built-in DNS proxy took over and will emit an RFC DNS REFUSED reply;
+           * suppress transport-level ICMP REJECT so it does not race/override REFUSED. */
+          lease->runtime_drop_reason = PRODUCT_PACKET_DROP_POLICY_L4;
+        }
     }
   return intercepted;
 }

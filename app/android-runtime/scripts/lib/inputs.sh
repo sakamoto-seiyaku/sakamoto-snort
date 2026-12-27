@@ -181,6 +181,8 @@ validate_product_manifest() {
   require_unique_product_manifest_value policyQualificationCounters "$policy_qualification_counters"
   require_unique_product_manifest_value androidPgoMode "$android_pgo_mode"
   require_unique_product_manifest_value androidPgoProfdataSha256 "$android_pgo_profdata_sha256"
+  require_unique_product_manifest_value pgo.mode "$android_pgo_mode"
+  require_unique_product_manifest_value pgo.profdata.sha256 "$android_pgo_profdata_sha256"
   product_artifact_id="$(strict_manifest_value "$product_source_manifest" artifact.id)"
   product_api_identity="$(strict_manifest_value "$product_source_manifest" product.api.identity)"
   product_abi_version="$(strict_manifest_value "$product_source_manifest" product.abi.version)"
