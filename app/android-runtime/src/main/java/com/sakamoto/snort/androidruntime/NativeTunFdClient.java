@@ -44,6 +44,12 @@ final class NativeTunFdClient {
             throw new IOException("native TUN unknown-identity handoff rejected");
     }
 
+    static void reattachUnknownIdentity(String runtimePath, long generation, int rawFd)
+            throws IOException {
+        if (call(runtimePath, generation, 7, rawFd, 0) != 0)
+            throw new IOException("native TUN unknown-identity reattach rejected");
+    }
+
     static int call(String runtimePath, long generation, int command,
                             int rawFd, int uid) throws IOException {
         ParcelFileDescriptor descriptor = rawFd >= 0 ? ParcelFileDescriptor.adoptFd(rawFd) : null;

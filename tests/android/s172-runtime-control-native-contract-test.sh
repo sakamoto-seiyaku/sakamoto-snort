@@ -29,6 +29,7 @@ for symbol in \
   sakamoto_product_control_server_prepare_session \
   sakamoto_product_control_server_attach_session \
   sakamoto_product_control_server_detach_session \
+  sakamoto_product_control_server_invalidate_app_catalog \
   sakamoto_product_control_status; do
   grep -Fq "$symbol" "$ffi_header"
   grep -Fq "$symbol" "${rust_sources[@]}"
@@ -53,6 +54,7 @@ for symbol in \
   nativeControlPrepareSession \
   nativeControlAttachSession \
   nativeControlDetachSession \
+  nativeControlInvalidateAppCatalog \
   nativeControlStatus; do
   grep -Fq "$symbol" "$jni_source"
   grep -Fq "$symbol" "$java_source"

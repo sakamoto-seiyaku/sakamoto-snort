@@ -72,11 +72,14 @@ public final class RuntimeRecoveryPolicy {
                 || "product_core_session_missing".equals(code)
                 || "vpn_socket_broker_failed".equals(code)
                 || "vpn_tun_abnormal_close".equals(code)
+                || "vpn_tun_reattach_failed".equals(code)
+                || "vpn_self_exclusion_changed".equals(code)
                 || "platform_network_publish_failed".equals(code);
     }
 
     static String afterCleanup(String code, boolean clean) {
-        return clean || "root_authorization_required".equals(code) ? code : "cleanup_failed";
+        return clean || "root_authorization_required".equals(code)
+                || "vpn_authorization_required".equals(code) ? code : "cleanup_failed";
     }
 
     public boolean recoverable(String code) {

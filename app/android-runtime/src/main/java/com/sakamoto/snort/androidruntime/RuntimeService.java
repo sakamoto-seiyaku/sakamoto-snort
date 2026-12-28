@@ -43,6 +43,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Sole Android lifecycle authority for one profile-owned VPP runtime.
@@ -147,7 +148,8 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
     private volatile int latestStartId;
     private volatile int pendingHealthQueryStartId;
     volatile RuntimeSnapshot snapshot;
-    private long controlServer;
+    private volatile long controlServer;
+    private final ReentrantReadWriteLock controlServerLock = new ReentrantReadWriteLock();
     private volatile boolean controlServiceRequested;
     private final Set<CompletableFuture<byte[]>> pendingControlCalls =
             ConcurrentHashMap.newKeySet();
@@ -161,12 +163,13 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
     private static final int IPC_APPS_CATALOG = 7;
     private static final int IPC_SET_FORWARD_PROTECTION = 8;
     private volatile ApplicationCatalogSnapshot appCatalogSnapshot;
+    private volatile PackageCatalogRefreshCoordinator packageCatalogSync;
     private android.content.BroadcastReceiver packageCatalogReceiver;
     final VppProcessSupervisor vpp = new VppProcessSupervisor(this::appendLog);
     private RootNfqueueFirewallController firewall;
     ProductRuntimeOwnership ownership;
     private RootFaultChannel rootFaultChannel;
-    private RuntimeControlNative.Session productCoreSession;
+    private volatile RuntimeControlNative.Session productCoreSession;
     volatile RuntimeProfile activeProfile;
     private File profileRoot;
     private File pidFile;
@@ -178,9 +181,17 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         diagnostics = new AndroidRuntimeLog(getFilesDir());
         firewall = new RootNfqueueFirewallController(getApplicationInfo().uid, this::appendLog);
         ownership = new ProductRuntimeOwnership(this, firewall, this::appendLog);
-        vpnCapture = new VpnCaptureSession(this, this::appendLog);
+        vpnCapture = new VpnCaptureSession(this, this::appendLog,
+                gen -> enqueueLifecycle(() -> reattachVpnForDnsChange(gen)));
         appCatalogSnapshot = new ApplicationCatalogSnapshot(
                 new PackageManagerApplicationCatalogProvider(this));
+        // Pre-warm the catalog asynchronously off the main thread so cold
+        // startup policy/subject_map sync does not wait on PackageManager.
+        appCatalogSnapshot.warmUp();
+        packageCatalogSync = new PackageCatalogRefreshCoordinator(
+                this::hasLiveControlSession,
+                this::invalidateControlAppCatalogLocked,
+                this::appendLog);
         registerPackageCatalogInvalidation();
         placementPreferences = new WorkerPlacementPreferences(
                 getSharedPreferences("worker-placement", MODE_PRIVATE));
@@ -237,7 +248,24 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             // Resolve the platform alias, not any child socket path.
             String path = RuntimePaths.controlSocket(getFilesDir().getCanonicalFile()).getPath();
             String store = observationStorePath().getAbsolutePath();
-            controlServer = RuntimeControlNative.startControl(path, store, this::dispatchControl);
+            long started = RuntimeControlNative.startControl(path, store, this::dispatchControl);
+            if (started != 0L) {
+                boolean stopImmediately = false;
+                controlServerLock.writeLock().lock();
+                try {
+                    if (destroying || !isCurrentServiceInstance()) {
+                        stopImmediately = true;
+                    } else {
+                        controlServer = started;
+                    }
+                } finally {
+                    controlServerLock.writeLock().unlock();
+                }
+                if (stopImmediately) {
+                    RuntimeControlNative.stopControl(started);
+                    return;
+                }
+            }
         } catch (java.io.IOException error) {
             appendLog("control_ipc=files_dir_unavailable " + messageOf(error));
             return;
@@ -259,12 +287,22 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
     }
 
     private boolean prepareControlSession(RuntimeControlNative.Session session) {
-        long server = controlServer;
-        if (server == 0L || session == null || !session.isConnected()) {
-            appendLog("control_ipc=prepare_session_unavailable server=" + server);
+        if (session == null || !session.isConnected()) {
+            appendLog("control_ipc=prepare_session_unavailable server=" + controlServer);
             return false;
         }
-        int code = session.prepareForCapture(server);
+        int code;
+        controlServerLock.readLock().lock();
+        try {
+            long server = controlServer;
+            if (server == 0L) {
+                appendLog("control_ipc=prepare_session_unavailable server=0");
+                return false;
+            }
+            code = session.prepareForCapture(server);
+        } finally {
+            controlServerLock.readLock().unlock();
+        }
         if (code != 0) {
             appendLog("control_ipc=prepare_session_failed code=" + code
                     + " generation=" + session.generation());
@@ -274,20 +312,30 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
     }
 
     private boolean attachControlSession(RuntimeControlNative.Session session) {
-        long server = controlServer;
-        if (server == 0L || session == null || !session.isConnected()) {
-            appendLog("control_ipc=attach_session_unavailable server=" + server);
+        if (session == null || !session.isConnected()) {
+            appendLog("control_ipc=attach_session_unavailable server=" + controlServer);
             return false;
         }
-        if (activeProfile == RuntimeProfile.ROOT && firewall != null) {
-            RootNfqueueFirewallController.CtFastpathSlot slot = firewall.activeCtFastpathSlot();
-            RuntimeControlNative.setControlCtFastpath(
-                    server, true, slot.enabled, slot.slotMask, slot.shift, slot.width,
-                    slot.epoch, slot.maxEpoch, slot.degradedReason);
-        } else {
-            RuntimeControlNative.setControlCtFastpath(server, false, false, 0, 0, 0, 0, 0, "");
+        int code;
+        controlServerLock.readLock().lock();
+        try {
+            long server = controlServer;
+            if (server == 0L) {
+                appendLog("control_ipc=attach_session_unavailable server=0");
+                return false;
+            }
+            if (activeProfile == RuntimeProfile.ROOT && firewall != null) {
+                RootNfqueueFirewallController.CtFastpathSlot slot = firewall.activeCtFastpathSlot();
+                RuntimeControlNative.setControlCtFastpath(
+                        server, true, slot.enabled, slot.slotMask, slot.shift, slot.width,
+                        slot.epoch, slot.maxEpoch, slot.degradedReason);
+            } else {
+                RuntimeControlNative.setControlCtFastpath(server, false, false, 0, 0, 0, 0, 0, "");
+            }
+            code = session.attachToControlServer(server, observationStorePath().getAbsolutePath());
+        } finally {
+            controlServerLock.readLock().unlock();
         }
-        int code = session.attachToControlServer(server, observationStorePath().getAbsolutePath());
         if (code != 0) {
             appendLog("control_ipc=attach_session_failed code=" + code
                     + " generation=" + session.generation());
@@ -297,8 +345,23 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
     }
 
     private void detachControlSession() {
-        long server = controlServer;
-        if (server != 0L) RuntimeControlNative.detachControlSession(server);
+        controlServerLock.readLock().lock();
+        try {
+            long server = controlServer;
+            if (server != 0L) RuntimeControlNative.detachControlSession(server);
+        } finally {
+            controlServerLock.readLock().unlock();
+        }
+    }
+
+    private String[] controlPolicyBootPathsLocked() {
+        controlServerLock.readLock().lock();
+        try {
+            long server = controlServer;
+            return server == 0L ? null : RuntimeControlNative.controlPolicyBootPaths(server);
+        } finally {
+            controlServerLock.readLock().unlock();
+        }
     }
 
     private void cancelPendingControlCalls() {
@@ -308,12 +371,44 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         }
     }
 
+    private boolean hasLiveControlSession() {
+        RuntimeSnapshot current = snapshot;
+        RuntimeControlNative.Session session = productCoreSession;
+        return !destroying && isCurrentServiceInstance()
+                && productCaptureStarted
+                && session != null && session.isConnected()
+                && current != null && RuntimeSnapshot.STATE_RUNNING.equals(current.state);
+    }
+
+    private int invalidateControlAppCatalogLocked(boolean refreshNow) {
+        controlServerLock.readLock().lock();
+        try {
+            long server = controlServer;
+            if (destroying || !isCurrentServiceInstance() || server == 0L) {
+                return 0;
+            }
+            return RuntimeControlNative.invalidateControlAppCatalog(server, refreshNow);
+        } finally {
+            controlServerLock.readLock().unlock();
+        }
+    }
+
     private void closeControlListener() {
         detachControlSession();
         cancelPendingControlCalls();
-        long server = controlServer;
-        controlServer = 0;
-        RuntimeControlNative.stopControl(server);
+        closePackageCatalogSync();
+        closeAppCatalogSnapshot();
+        long server;
+        controlServerLock.writeLock().lock();
+        try {
+            server = controlServer;
+            controlServer = 0;
+        } finally {
+            controlServerLock.writeLock().unlock();
+        }
+        if (server != 0L) {
+            RuntimeControlNative.stopControl(server);
+        }
     }
 
     private void initializeDurableState() {
@@ -347,13 +442,14 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                     currentMayBeActive(), currentPid()));
             return START_NOT_STICKY;
         }
+        final boolean alwaysOnVpn = VpnService.SERVICE_INTERFACE.equals(action);
         if (intent != null && intent.hasExtra(RuntimeControlProtocol.EXTRA_ACTION)
                 && !action.equals(intent.getStringExtra(RuntimeControlProtocol.EXTRA_ACTION))) {
             enqueueLifecycle(() -> publishError("runtime_action_mismatch",
                     "intent action and versioned action disagree", currentMayBeActive(), currentPid()));
             return START_NOT_STICKY;
         }
-        int protocolVersion = intent == null ? RuntimeControlProtocol.VERSION
+        int protocolVersion = (intent == null || alwaysOnVpn) ? RuntimeControlProtocol.VERSION
                 : intent.getIntExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION, -1);
         if (protocolVersion != RuntimeControlProtocol.VERSION) {
             enqueueLifecycle(() -> publishError("unsupported_control_protocol",
@@ -366,20 +462,21 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             controlServiceRequested = true;
             return START_STICKY;
         }
-        if (latestServiceInstance != this && (ACTION_START.equals(action)
+        if (latestServiceInstance != this && (ACTION_START.equals(action) || alwaysOnVpn
                 || ACTION_STOP.equals(action) || ACTION_PROTECTION_PAUSE.equals(action)
                 || ACTION_PROTECTION_RESUME.equals(action))) {
             return START_NOT_STICKY;
         }
         if (destroying
-                && (ACTION_START.equals(action) || ACTION_PROTECTION_RESUME.equals(action))) {
-            repostStartAfterDestroy(intent, action);
+                && (ACTION_START.equals(action) || alwaysOnVpn || ACTION_PROTECTION_RESUME.equals(action))) {
+            repostStartAfterDestroy(intent, alwaysOnVpn ? ACTION_START : action, alwaysOnVpn);
             return START_STICKY;
         }
 
-        long requestTimeMillis = intent == null ? 0L
-                : intent.getLongExtra(RuntimeControlProtocol.EXTRA_REQUEST_TIME_MILLIS, 0L);
-        if (ACTION_START.equals(action) || ACTION_STOP.equals(action)
+        long requestTimeMillis = alwaysOnVpn ? SystemClock.elapsedRealtime()
+                : (intent == null ? 0L
+                        : intent.getLongExtra(RuntimeControlProtocol.EXTRA_REQUEST_TIME_MILLIS, 0L));
+        if (ACTION_START.equals(action) || alwaysOnVpn || ACTION_STOP.equals(action)
                 || ACTION_PROTECTION_PAUSE.equals(action)
                 || ACTION_PROTECTION_RESUME.equals(action)) {
             RuntimeControlOrdering.Decision ordering = controlOrdering.observe(
@@ -391,8 +488,8 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                 return START_NOT_STICKY;
             }
         }
-        RuntimeProfile requested = null;
-        if (intent != null && intent.hasExtra(RuntimeControlProtocol.EXTRA_PROFILE)) {
+        RuntimeProfile requested = alwaysOnVpn ? RuntimeProfile.VPN : null;
+        if (!alwaysOnVpn && intent != null && intent.hasExtra(RuntimeControlProtocol.EXTRA_PROFILE)) {
             try {
                 requested = RuntimeProfile.parse(
                         intent.getStringExtra(RuntimeControlProtocol.EXTRA_PROFILE));
@@ -431,7 +528,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             return START_STICKY;
         }
         final boolean resuming = ACTION_PROTECTION_RESUME.equals(action);
-        if (ACTION_START.equals(action) || resuming) {
+        if (ACTION_START.equals(action) || alwaysOnVpn || resuming) {
             final RuntimeProfile profile = resuming
                     ? (activeProfile == null ? RuntimeProfile.ROOT : activeProfile)
                     : (requested == null ? activeProfile : requested);
@@ -442,10 +539,10 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             submitExplicitLifecycle(-1, false, true, requestEpoch -> {
                 markExplicitStartPending();
                 generationRequestEpoch = requestEpoch;
-                if (!resuming && !selectWorkerPlacement(profile, intent != null
+                if (!resuming && !selectWorkerPlacement(profile, !alwaysOnVpn && intent != null
                         && intent.hasExtra(RuntimeControlProtocol.EXTRA_WORKER_CPU_IDS)
                         ? intent.getStringExtra(RuntimeControlProtocol.EXTRA_WORKER_CPU_IDS)
-                        : null, intent != null
+                        : null, !alwaysOnVpn && intent != null
                         && intent.hasExtra(RuntimeControlProtocol.EXTRA_TUN_IO_CPU_ID)
                         ? intent.getStringExtra(RuntimeControlProtocol.EXTRA_TUN_IO_CPU_ID)
                         : null)) return;
@@ -607,12 +704,15 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                 current.artifact, current.generation));
     }
 
-    private void repostStartAfterDestroy(Intent source, String action) {
+    private void repostStartAfterDestroy(Intent source, String action, boolean forceVpnProfile) {
         Intent replacement = new Intent(getApplicationContext(), RuntimeService.class)
                 .setAction(action);
-        if (source != null && source.getExtras() != null) {
+        if (!forceVpnProfile && source != null && source.getExtras() != null) {
             replacement.putExtras(source.getExtras());
             replacement.setAction(action);
+        }
+        if (forceVpnProfile) {
+            replacement.putExtra(RuntimeControlProtocol.EXTRA_PROFILE, RuntimeProfile.VPN.wireName);
         }
         replacement.putExtra(RuntimeControlProtocol.EXTRA_PROTOCOL_VERSION,
                 RuntimeControlProtocol.VERSION);
@@ -1037,7 +1137,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             }
             if ((selected == RuntimeProfile.ROOT || ownerDecision.shouldClean(RuntimeProfile.ROOT))
                     && !firewall.productRootNfqueueResidueClean()) {
-                publishError(startErrorCode("cleanup_failed"),
+                publishError(rootNfqueueCleanupErrorCode("cleanup_failed"),
                         "Root NFQUEUE residue could not be verified clean before launch", true,
                         ProductCoreLifecycle.UNKNOWN_PID);
                 return;
@@ -1072,7 +1172,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                         "Local control server must be ready before launching Product Core");
                 return;
             }
-            String[] bootPolicy = RuntimeControlNative.controlPolicyBootPaths(controlServer);
+            String[] bootPolicy = controlPolicyBootPathsLocked();
             File skimg2Dir;
             String skimg2BootPath;
             if (bootPolicy != null && bootPolicy.length == 2
@@ -1174,7 +1274,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         }
     }
 
-    private boolean productCaptureStarted;
+    private volatile boolean productCaptureStarted;
 
     /** Resume only the platform phase; a healthy repair session keeps its identity. */
     private void continueProductCoreStartup() {
@@ -1185,7 +1285,12 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         try {
             File runtime = new File(profileRoot, "runtime");
             RuntimeControlNative.Status status = readiness.awaitInitialPolicy(session, process, activeProfile,
-                    generation, this::failProductCoreGeneration, this::publishProductManagement);
+                    generation, this::failProductCoreGeneration,
+                    (policyStatus, config) -> failProductCoreGeneration(
+                            config.activeRevision == 0 ? "rule_configuration_not_active" : "capture_not_started",
+                            config.activeRevision == 0
+                                    ? "VPP source configuration requires correction"
+                                    : "Policy ready; start to enable platform capture"));
             if (status == null) return;
             boolean adapterReadinessExact = status != null
                     && status.adapterAvailable == adapter.adapterReadyOnStart;
@@ -1242,12 +1347,11 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                         hevUnknownContext, hevUnknownIdentity, vpnFaultMode,
                         (id, identity) -> enqueueVpnBrokerFailure(session, id, identity));
                 if (capture.status == null) {
-                    if (capture.establishFailed) {
-                        failSelectedProfileWithoutRuntime(capture.code, capture.message);
-                        failProductCoreGeneration("vpn_tun_establish_failed", "VPN platform session is unavailable");
-                    } else {
-                        failProductCoreGeneration(capture.code, capture.message);
-                    }
+                    String failureCode = (capture.code == null || capture.code.isEmpty())
+                            ? "vpn_tun_establish_failed" : capture.code;
+                    String failureMessage = (capture.message == null || capture.message.isEmpty())
+                            ? "VPN platform session is unavailable" : capture.message;
+                    failProductCoreGeneration(failureCode, failureMessage);
                     return;
                 }
                 status = capture.status;
@@ -1402,6 +1506,36 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         return published;
     }
 
+    private void reattachVpnForDnsChange(long expectedGeneration) {
+        if (stopRequested || destroying || !isCurrentServiceInstance()
+                || activeProfile != RuntimeProfile.VPN || !productCaptureStarted
+                || generation != expectedGeneration || underlayNetworkTracker == null
+                || vpnCapture == null) {
+            return;
+        }
+        RuntimeControlNative.Session session = productCoreSession;
+        if (session == null || !session.isConnected() || !processAlive(this.vpp.process())) {
+            return;
+        }
+        VpnCaptureSession.ReattachResult result =
+                vpnCapture.reattachForDnsChange(underlayNetworkTracker, expectedGeneration);
+        if (result.outcome == VpnCaptureSession.ReattachResult.Outcome.FAILED) {
+            failProductCoreGeneration(result.code, result.message);
+        }
+    }
+
+    private String rootNfqueueCleanupErrorCode(String fallbackCode) {
+        return (firewall != null && !firewall.isRootAvailable())
+                ? "root_authorization_required"
+                : fallbackCode;
+    }
+
+    private String cleanRootNfqueueResidueError(String fallbackCode) {
+        if (firewall == null) return null;
+        if (firewall.productRootNfqueueResidueClean()) return null;
+        return rootNfqueueCleanupErrorCode(fallbackCode);
+    }
+
     private String startErrorCode(String code) {
         return activeProfile == RuntimeProfile.ROOT && !rootCommandAvailable()
                 ? "root_authorization_required" : code;
@@ -1451,13 +1585,18 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                     ? closeCode : closeStatus.errorDetail;
         }
         ProductCoreOwner.GlobalDecision rollback = ownership.auditProductCoreOwnerForStop(activeProfile);
-        if ("root_authorization_required".equals(rollback.errorCode)) {
+        if ("root_authorization_required".equals(rollback.errorCode)
+                && !"vpn_authorization_required".equals(code)) {
             code = "root_authorization_required";
         }
-        boolean ownerStopped = (!ENABLE_TEST_FAULTS || !cleanupFaultInjected)
+        boolean allowTerminate = !ENABLE_TEST_FAULTS || !cleanupFaultInjected;
+        boolean ownerStopped = allowTerminate
                 && ownership.verifiedGenerationForStop(rollback, activeProfile, generation)
                 && ownership.terminateProductCoreOwnerProcess(rollback, activeProfile);
-        boolean processStopped = ownerStopped && vpp.terminateProductCoreProcess();
+        // Always terminate our directly-spawned VPP child process on failure
+        // (unless a cleanup fault is explicitly injected) so startup/teardown
+        // failures can never strand an orphan VPP child process.
+        boolean processStopped = allowTerminate && vpp.terminateProductCoreProcess();
         if (ENABLE_TEST_FAULTS && (vpnHevValidation || activeBrokerTiming))
             vpp.archiveNativeLog(getFilesDir(), profileRoot, "s237-last-failure.log");
         if (activeProfile == RuntimeProfile.ROOT)
@@ -1476,12 +1615,21 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                 ? ownerStopped : processStopped && ownerStopped) && !closeFailed;
         if (clean) {
             ProductCoreOwner.GlobalDecision postKill = ownership.auditProductCoreOwnerForStop(activeProfile);
-            if ("root_authorization_required".equals(postKill.errorCode)) {
+            if ("root_authorization_required".equals(postKill.errorCode)
+                    && !"vpn_authorization_required".equals(code)) {
+                code = "root_authorization_required";
+            }
+            String nfqueueCleanErr = null;
+            if (activeProfile == RuntimeProfile.ROOT || postKill.shouldClean(RuntimeProfile.ROOT)) {
+                nfqueueCleanErr = cleanRootNfqueueResidueError("cleanup_failed");
+            }
+            if ("root_authorization_required".equals(nfqueueCleanErr)
+                    && !"vpn_authorization_required".equals(code)) {
                 code = "root_authorization_required";
             }
             clean = postKill.action != ProductCoreOwner.Action.BLOCK_UNKNOWN
                     && postKill.action != ProductCoreOwner.Action.BLOCK_LIVE
-                    && (activeProfile != RuntimeProfile.ROOT || firewall.productRootNfqueueResidueClean());
+                    && nfqueueCleanErr == null;
         }
         if (clean && profileRoot != null && profileRoot.exists()) {
             clean = ownership.cleanProductCoreProfile(profileRoot);
@@ -1491,6 +1639,11 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             vpp.clearExitedProcess();
             productCaptureStarted = false;
             clearProfileHandles();
+        }
+        if (!clean && activeProfile == RuntimeProfile.ROOT
+                && !"vpn_authorization_required".equals(code)
+                && !rootCommandAvailable()) {
+            code = "root_authorization_required";
         }
         publishError(RuntimeRecoveryPolicy.afterCleanup(code, clean),
                 clean ? message : code + ": " + message + "; generation cleanup failed",
@@ -1808,7 +1961,12 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             String revision = ProductRuntimeOwnership.requiredProductProperty(manifest, "vppRevision");
             File nativeDir = new File(getApplicationInfo().nativeLibraryDir).getCanonicalFile();
             File vpp = new File(nativeDir, VPP_BINARY).getCanonicalFile();
-            ownerDecision = ownership.auditProductCoreOwners(selected, artifactId, revision, vpp, false);
+            RuntimeProfile auditProfile = (snapshot == null || !snapshot.isActive())
+                    && selected == RuntimeProfile.ROOT
+                    && !rootCommandAvailable()
+                    && !ownership.profileDirectory(RuntimeProfile.ROOT).exists()
+                    ? RuntimeProfile.VPN : selected;
+            ownerDecision = ownership.auditProductCoreOwners(auditProfile, artifactId, revision, vpp, false);
         } catch (Exception error) {
             ProductCoreOwner.ProfileFact root = ProductCoreOwner.ProfileFact.unknown(
                     RuntimeProfile.ROOT,
@@ -1873,9 +2031,11 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             }
             ProductCoreOwner.GlobalDecision preKill = ownership.auditProductCoreOwnerForStop(activeProfile);
             if (!ownership.verifiedGenerationForStop(preKill, activeProfile, generation)) {
-                publishError("product_core_owner_unverified",
-                        "STOP could not verify the active Product Core generation", true,
-                        ProductCoreLifecycle.UNKNOWN_PID);
+                String code = "root_authorization_required".equals(preKill.errorCode)
+                        ? "root_authorization_required" : "product_core_owner_unverified";
+                String detail = "root_authorization_required".equals(code)
+                        ? preKill.detail : "STOP could not verify the active Product Core generation";
+                publishError(code, detail, true, ProductCoreLifecycle.UNKNOWN_PID);
                 return false;
             }
             RuntimeControlNative.Status closeStatus = closeProductCoreSession();
@@ -1884,6 +2044,7 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
             boolean clean = ownerStopped && vpp.terminateProductCoreProcess();
             clean = (activeProfile == RuntimeProfile.ROOT
                     ? ownerStopped : clean && ownerStopped) && !closeFailed;
+            String nfqueueCleanErr = null;
             if (clean) {
                 ProductCoreOwner.GlobalDecision postKill = ownership.auditProductCoreOwnerForStop(activeProfile);
                 if (postKill.action == ProductCoreOwner.Action.BLOCK_LIVE
@@ -1892,9 +2053,11 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                             ProductCoreLifecycle.UNKNOWN_PID);
                     return false;
                 }
-                clean = ((activeProfile != null && activeProfile != RuntimeProfile.ROOT
-                        && !postKill.shouldClean(RuntimeProfile.ROOT))
-                        || firewall.productRootNfqueueResidueClean())
+                if (activeProfile == null || activeProfile == RuntimeProfile.ROOT
+                        || postKill.shouldClean(RuntimeProfile.ROOT)) {
+                    nfqueueCleanErr = cleanRootNfqueueResidueError("cleanup_failed");
+                }
+                clean = nfqueueCleanErr == null
                         && ownership.cleanProductCoreResidue(postKill);
                 if (clean) {
                     // A final global executable/profile audit is the barrier
@@ -1911,10 +2074,16 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                 }
             }
             if (!clean) {
-                String detail = closeFailed
-                        ? "Product Core control disconnect or generation cleanup failed"
-                        : "generation-owned profile cleanup failed";
-                publishError("cleanup_failed", detail, true,
+                boolean rootAuthLost = "root_authorization_required".equals(nfqueueCleanErr)
+                        || (activeProfile == RuntimeProfile.ROOT && !rootCommandAvailable());
+                String errorCode = rootAuthLost
+                        ? "root_authorization_required" : "cleanup_failed";
+                String detail = rootAuthLost
+                        ? "Root NFQUEUE hook/queue residue could not be removed without root authorization"
+                        : closeFailed
+                                ? "Product Core control disconnect or generation cleanup failed"
+                                : "generation-owned profile cleanup failed";
+                publishError(errorCode, detail, true,
                         ProductCoreLifecycle.UNKNOWN_PID);
                 return false;
             }
@@ -2234,6 +2403,10 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
                 if (snap != null) {
                     snap.invalidate();
                 }
+                PackageCatalogRefreshCoordinator sync = packageCatalogSync;
+                if (sync != null) {
+                    sync.onPackageChanged();
+                }
             }
         };
         try {
@@ -2267,11 +2440,30 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         }
     }
 
+    private void closePackageCatalogSync() {
+        PackageCatalogRefreshCoordinator sync = packageCatalogSync;
+        packageCatalogSync = null;
+        if (sync != null) {
+            sync.closeAndWait(3_000L);
+        }
+    }
+
+    private void closePackageCatalogSyncAsync() {
+        PackageCatalogRefreshCoordinator sync = packageCatalogSync;
+        packageCatalogSync = null;
+        if (sync != null) {
+            sync.closeAsync();
+        }
+    }
+
     @Override
     public void onDestroy() {
         final boolean ownsServiceInstance = isCurrentServiceInstance();
         destroying = true;
         unregisterPackageCatalogReceiver();
+        if (vpnCapture != null) {
+            vpnCapture.shutdownPermanently();
+        }
         explicitLifecycle.invalidate();
         stopRequested = true;
         cancelPendingControlCalls();
@@ -2321,7 +2513,15 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
         }
         if (!enqueueLifecycle(teardown)) {
             appendLog("lifecycle_teardown_rejected");
+            // Never block the Android main thread during onDestroy() fallback:
+            // cancel background sync & catalog loaders non-blockingly and detach/stop
+            // the control listener off-thread under controlServerLock.
+            closePackageCatalogSyncAsync();
             closeAppCatalogSnapshot();
+            Thread fallbackClose = new Thread(this::closeControlListener,
+                    "sakamoto-control-fallback-close");
+            fallbackClose.setDaemon(true);
+            fallbackClose.start();
         }
         super.onDestroy();
     }
@@ -2337,6 +2537,9 @@ public final class RuntimeService extends VpnService implements VpnSocketBroker.
 
     @Override
     public IBinder onBind(Intent intent) {
+        if (intent != null && VpnService.SERVICE_INTERFACE.equals(intent.getAction())) {
+            return super.onBind(intent);
+        }
         return null;
     }
 

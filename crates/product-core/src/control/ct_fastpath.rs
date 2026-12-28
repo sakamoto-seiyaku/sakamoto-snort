@@ -39,7 +39,7 @@ pub type KernelEpochFn<'a> = dyn FnMut(u32) -> Result<(), String> + 'a;
 /// - `0x000fffff`: Android `netd` / vendor network & permission mark bits
 /// - `0x00100000`: reserved separator bit between `netd` and DNS owner bits
 /// - `0x07e00000`: Sakamoto Android Root DNS TCP owner mark bits
-/// - `0x08000000`: Sakamoto Android Root orphan TCP connmark bit
+/// - `0x08000000`: Sakamoto Android Root exempt-flow connmark bit (reused from retired orphan TCP mark)
 pub const ANDROID_FORBIDDEN_CT_MASK: u32 = 0x0fff_ffff;
 
 /// Preferred 4-bit high-nibble slot (`shift = 28, width = 4, max_epoch = 15`).

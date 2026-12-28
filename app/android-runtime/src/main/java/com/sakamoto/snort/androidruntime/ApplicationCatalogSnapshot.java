@@ -20,7 +20,7 @@ import java.util.concurrent.TimeoutException;
  */
 public final class ApplicationCatalogSnapshot {
     static final long DEFAULT_TTL_MS = 60_000L;
-    static final long DEFAULT_TIMEOUT_MS = 3_000L;
+    static final long DEFAULT_TIMEOUT_MS = 10_000L;
     static final int MAX_ITEMS = 4_096;
     static final int MAX_LABEL_CHARS = 128;
 
@@ -62,7 +62,9 @@ public final class ApplicationCatalogSnapshot {
     private final Object lock = new Object();
     private final ExecutorService loader;
     private SnapshotState cached;
+    private long cachedSeq = -1L;
     private Future<SnapshotState> inFlight;
+    private long inFlightSeq = -1L;
     private long invalidationSeq;
     private boolean invalidated;
     private boolean closed;
@@ -93,6 +95,25 @@ public final class ApplicationCatalogSnapshot {
         }
     }
 
+    /**
+     * Trigger an asynchronous background catalog load without blocking the
+     * caller (safe to invoke from RuntimeService.onCreate on the main thread).
+     */
+    public void warmUp() {
+        synchronized (lock) {
+            if (closed) return;
+            if (cached != null && !invalidated) return;
+            if (inFlight != null && !inFlight.isDone() && inFlightSeq == invalidationSeq) return;
+            final long startSeq = invalidationSeq;
+            try {
+                inFlight = loader.submit(() -> loadAndStore(startSeq));
+                inFlightSeq = startSeq;
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                // Closing concurrently; next query handles degradation.
+            }
+        }
+    }
+
     public void close() {
         synchronized (lock) {
             closed = true;
@@ -102,71 +123,97 @@ public final class ApplicationCatalogSnapshot {
 
     /** Returns a UTF-8 {@code ControlResponse} JSON frame ready for Rust FFI. */
     public byte[] queryControlResponse(boolean forceRefresh) {
-        long nowMs = clock.monotonicMillis();
-        Future<SnapshotState> task;
-        synchronized (lock) {
-            SnapshotState current = cached;
-            boolean fresh = current != null && !invalidated && !forceRefresh
-                    && (nowMs - current.fetchedAtMs) < ttlMs;
-            if (fresh) {
-                return encodeOkResponse(current, "cache", false);
-            }
-            if (closed) {
-                if (current != null) {
-                    return encodeOkResponse(current, "cache", true);
+        final int maxAttempts = 4;
+        final long deadlineMs = clock.monotonicMillis() + timeoutMs;
+        SnapshotState lastLoaded = null;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            long nowMs = clock.monotonicMillis();
+            Future<SnapshotState> task;
+            long expectedSeq;
+            synchronized (lock) {
+                SnapshotState current = cached;
+                boolean fresh = current != null && !invalidated && !forceRefresh
+                        && (nowMs - current.fetchedAtMs) < ttlMs;
+                if (fresh) {
+                    return encodeOkResponse(current, "cache", false);
                 }
-                return encodeErrorResponse("catalog_unavailable",
-                        "Android application catalog service is shutting down");
-            }
-            if (inFlight == null || inFlight.isDone()) {
-                final long startSeq = invalidationSeq;
-                try {
-                    inFlight = loader.submit(() -> loadAndStore(startSeq));
-                } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                if (closed) {
                     if (current != null) {
                         return encodeOkResponse(current, "cache", true);
                     }
                     return encodeErrorResponse("catalog_unavailable",
-                            "Android application catalog loader rejected request");
+                            "Android application catalog service is shutting down");
                 }
+                // Never reuse an in-flight scan started before the latest invalidate().
+                if (inFlight == null || inFlight.isDone() || inFlightSeq < invalidationSeq) {
+                    final long startSeq = invalidationSeq;
+                    try {
+                        inFlight = loader.submit(() -> loadAndStore(startSeq));
+                        inFlightSeq = startSeq;
+                    } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                        if (current != null) {
+                            return encodeOkResponse(current, "cache", true);
+                        }
+                        return encodeErrorResponse("catalog_unavailable",
+                                "Android application catalog loader rejected request");
+                    }
+                }
+                task = inFlight;
+                expectedSeq = inFlightSeq;
             }
-            task = inFlight;
-        }
 
-        try {
-            SnapshotState loaded = task.get(timeoutMs, TimeUnit.MILLISECONDS);
-            return encodeOkResponse(loaded, "package_manager", false);
-        } catch (TimeoutException | ExecutionException | RuntimeException error) {
-            synchronized (lock) {
-                if (inFlight == task && task.isDone()) inFlight = null;
-                if (cached != null) {
-                    return encodeOkResponse(cached, "cache", true);
+            long remainingMs = Math.max(1L, deadlineMs - clock.monotonicMillis());
+            try {
+                SnapshotState loaded = task.get(remainingMs, TimeUnit.MILLISECONDS);
+                lastLoaded = loaded;
+                synchronized (lock) {
+                    if (invalidationSeq == expectedSeq) {
+                        return encodeOkResponse(loaded, "package_manager", false);
+                    }
                 }
-            }
-            return encodeErrorResponse("catalog_unavailable",
-                    error instanceof TimeoutException
-                            ? "Android application catalog query timed out"
-                            : "Android application catalog query failed");
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            synchronized (lock) {
-                if (cached != null) {
-                    return encodeOkResponse(cached, "cache", true);
+                // Another invalidate() landed while this scan ran; re-fetch if
+                // budget remains, otherwise report stale=true so callers keep dirty.
+                if (clock.monotonicMillis() >= deadlineMs) {
+                    return encodeOkResponse(loaded, "package_manager", true);
                 }
+            } catch (TimeoutException | ExecutionException | RuntimeException error) {
+                synchronized (lock) {
+                    if (inFlight == task && task.isDone()) inFlight = null;
+                    if (cached != null) {
+                        return encodeOkResponse(cached, "cache", true);
+                    }
+                }
+                return encodeErrorResponse("catalog_unavailable",
+                        error instanceof TimeoutException
+                                ? "Android application catalog query timed out"
+                                : "Android application catalog query failed");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                synchronized (lock) {
+                    if (cached != null) {
+                        return encodeOkResponse(cached, "cache", true);
+                    }
+                }
+                return encodeErrorResponse("catalog_unavailable",
+                        "Android application catalog query interrupted");
             }
-            return encodeErrorResponse("catalog_unavailable",
-                    "Android application catalog query interrupted");
         }
+        return encodeOkResponse(lastLoaded, "package_manager", true);
     }
 
     private SnapshotState loadAndStore(long startSeq) {
         SnapshotState loaded = loadFromProvider();
         synchronized (lock) {
-            cached = loaded;
+            if (cached == null || startSeq >= cachedSeq) {
+                cached = loaded;
+                cachedSeq = startSeq;
+            }
             if (invalidationSeq == startSeq) {
                 invalidated = false;
             }
-            inFlight = null;
+            if (inFlightSeq == startSeq) {
+                inFlight = null;
+            }
         }
         return loaded;
     }

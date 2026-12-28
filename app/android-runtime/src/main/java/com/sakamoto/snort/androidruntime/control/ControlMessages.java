@@ -14,8 +14,11 @@ import org.json.JSONObject;
 public final class ControlMessages {
     private ControlMessages() {}
 
+    public static final String ACTION_ALWAYS_ON_VPN = "android.net.VpnService";
+
     public static boolean isSupportedAction(String action) {
         return RuntimeControlProtocol.ACTION_START.equals(action)
+                || ACTION_ALWAYS_ON_VPN.equals(action)
                 || RuntimeControlProtocol.ACTION_QUERY.equals(action)
                 || RuntimeControlProtocol.ACTION_CONTROL_LISTEN.equals(action)
                 || RuntimeControlProtocol.ACTION_STOP.equals(action)

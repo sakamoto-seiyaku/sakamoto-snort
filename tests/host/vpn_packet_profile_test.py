@@ -57,11 +57,24 @@ public final class ProfileTest {
             default: throw new AssertionError(method);
           }
         });
-    WorkerPlacementPreferences choices=new WorkerPlacementPreferences(prefs);
-    assert choices.savedWorkers().equals(WorkerCpuPlacement.DEFAULT);
+    WorkerPlacementPreferences choices=new WorkerPlacementPreferences(prefs,
+        vpn -> WorkerCpuPlacement.recommend(new int[]{0,1,2,3,4,5},
+            new int[]{150,150,150,150,512,512}, vpn));
+    assert choices.savedWorkers().encode().equals("4,5");
+    WorkerPlacementPreferences.Selection freshVpn=choices.select(
+        RuntimeProfile.VPN,null,null,false,null,null,null);
+    assert freshVpn.workers.encode().equals("1,2,3,4") && freshVpn.tunIoCpuId==5;
+    WorkerPlacementPreferences twoCore=new WorkerPlacementPreferences(prefs,
+        vpn -> WorkerCpuPlacement.recommend(new int[]{0,1}, null, vpn));
     try {
-      choices.select(RuntimeProfile.VPN,null,null,false,null,null,null);
-      throw new AssertionError("implicit TUN CPU");
+      twoCore.select(RuntimeProfile.VPN,null,null,false,null,null,null);
+      throw new AssertionError("insufficient cores accepted for VPN");
+    } catch(WorkerPlacementPreferences.InvalidPlacement error) {
+      assert error.code.equals("invalid_tun_io_cpu_id");
+    }
+    try {
+      choices.select(RuntimeProfile.VPN,"1,2","0",false,null,null,null);
+      throw new AssertionError("invalid explicit TUN CPU accepted");
     } catch(WorkerPlacementPreferences.InvalidPlacement error) {
       assert error.code.equals("invalid_tun_io_cpu_id");
     }

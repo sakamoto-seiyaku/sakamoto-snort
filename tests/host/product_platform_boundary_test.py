@@ -76,7 +76,10 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
                      "status.productGraphEnabled != 0) return status")
         install = body(firewall, "installProductRootNfqueueHook")
         self.ordered(install, "!runner.isRootAvailable()", "productRootFamilyHooks(",
-                     "runner.runStatus(command,", "productRootNfqueueResidueClean()")
+                     "installFilterRejectAndLatchChainsLocked(",
+                     "runner.runStatus(command,", "configureCtFastpathSlotLocked()")
+        self.assertGreater(install.rindex("productRootNfqueueResidueClean()"),
+                           install.index("runner.runStatus(command,"))
         self.ordered(body(firewall, "productRootNfqueueResidueClean"),
                      "!runner.isRootAvailable()", "cleanupRules()")
         self.require(body(firewall, "cleanupRules"),
@@ -89,10 +92,12 @@ class ProductPlatformBoundaryTest(unittest.TestCase):
                      'productRootFamilyHooks("ip6tables", PRODUCT_ROOT_NFQUEUE_CHAIN,',
                      'PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, ownerUid, "178:179", ownerCount)')
         self.require(firewall, 'PRODUCT_ROOT_NFQUEUE_CHAIN = "SAKAMOTO_PRODUCT_OUTPUT"',
-                     'PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN = "SAKAMOTO_PRODUCT_INPUT"')
+                     'PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN = "SAKAMOTO_PRODUCT_INPUT"',
+                     "SYSTEM_EXEMPT_UIDS")
         hooks = body(firewall, "productRootFamilyHooks")
         self.require(hooks, '"udp", "tcp", icmp', '"echo-request", "echo-reply"',
-                     "--uid-owner", "--queue-balance", "--queue-bypass",
+                     "exemptOutputUids(", "--uid-owner", "-i lo -j RETURN", "-o lo -j RETURN",
+                     "--queue-balance", "--queue-bypass",
                      " -w -t mangle -I OUTPUT -j ", " -w -t mangle -I INPUT -j ")
 
     def test_root_completion_consumes_exact_origin_once(self):

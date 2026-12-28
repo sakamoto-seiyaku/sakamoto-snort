@@ -542,6 +542,17 @@ Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlDetachS
 }
 
 JNIEXPORT jint JNICALL
+Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlInvalidateAppCatalog(
+    JNIEnv *env, jclass type, jlong server, jboolean refresh_now) {
+    (void)env;
+    (void)type;
+    product_control_owner_t *owner = (product_control_owner_t *)(uintptr_t)server;
+    if (!owner || !owner->server) return (jint)SAKAMOTO_PRODUCT_INVALID_ARGUMENT;
+    return (jint)sakamoto_product_control_server_invalidate_app_catalog(
+        owner->server, refresh_now ? 1U : 0U);
+}
+
+JNIEXPORT jint JNICALL
 Java_com_sakamoto_snort_androidruntime_RuntimeControlNative_nativeControlSetCtFastpath(
     JNIEnv *env, jclass type, jlong server, jboolean configured, jboolean enabled,
     jint slot_mask, jint shift, jint width, jint epoch, jint max_epoch,

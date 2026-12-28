@@ -15,6 +15,7 @@ final class RootNfqueueFirewallController {
     private static final String PRODUCT_ROOT_NFQUEUE_CHAIN = "SAKAMOTO_PRODUCT_OUTPUT";
     private static final String PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN = "SAKAMOTO_PRODUCT_INPUT";
     private static final String PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN = "SAKAMOTO_PRODUCT_FORWARD";
+    private static final String PRODUCT_ROOT_EXEMPT_OUT_CHAIN = "SAKAMOTO_PRODUCT_EXEMPT_OUT";
     private static final String PRODUCT_ROOT_DNS_TCP_CHAIN = "SAKAMOTO_PRODUCT_S317_TCP";
     private static final String PRODUCT_ROOT_DNS_TCP_CT_CHAIN = "SAKAMOTO_PRODUCT_S317_CT";
     private static final String PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN = "SAKAMOTO_PRODUCT_CT_LATCH";
@@ -28,17 +29,47 @@ final class RootNfqueueFirewallController {
     // Android hard forbidden ct->mark bits:
     //   0x000fffff = netd/vendor low 20 bits (never touch)
     //   0x07e00000 = PRODUCT_ROOT_DNS_TCP_MASK
-    //   0x08000000 = PRODUCT_ROOT_ORPHAN_TCP_MARK
+    //   0x08000000 = PRODUCT_ROOT_EXEMPT_FLOW_MARK
     // Only the high 4 bits (0xf0000000) are eligible for dynamic ct-fastpath slot selection.
     private static final int ANDROID_FORBIDDEN_CT_MASK = 0x0fffffff;
     private static final String PRODUCT_ROOT_DNS_TCP_TABLE = "1396985427";
     private static final String PRODUCT_ROOT_DNS_TCP_MASK = "0x7e00000";
-    // Bit 27 latches owner-matched TCP flows in conntrack so orphaned kernel TCP
-    // retransmissions after process exit/SIGKILL still enter NFQUEUE (disjoint from
-    // netd lower 21 bits, PRODUCT_ROOT_DNS_TCP_MASK 0x7e00000, and bypass 0x40000000).
-    private static final String PRODUCT_ROOT_ORPHAN_TCP_MARK = "0x8000000/0x8000000";
+    // Bit 27 latches exempted outbound flows (VPP bypass mark 0x40000000, critical
+    // system/network UIDs, and Sakamoto self UID) in conntrack so symmetric inbound
+    // ESTABLISHED,RELATED replies bypass INPUT NFQUEUE (disjoint from netd lower
+    // 21 bits, PRODUCT_ROOT_DNS_TCP_MASK 0x7e00000, and high-nibble ct-fastpath).
+    private static final String PRODUCT_ROOT_EXEMPT_FLOW_MARK = "0x08000000/0x08000000";
     private static final int PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS = 3;
     private static final long PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS = 250L;
+    /**
+     * Explicit Android critical system/network UID exclusion table (Decision 4B).
+     * Exempted in {@code SAKAMOTO_PRODUCT_OUTPUT} after port-53 DNS rules via
+     * {@code -g SAKAMOTO_PRODUCT_EXEMPT_OUT} so privileged system daemons,
+     * telephony, 464XLAT clat, connectivity validation, and VPP's own root
+     * runtime never deadlock or self-loop (and their inbound replies bypass
+     * {@code SAKAMOTO_PRODUCT_INPUT}), while all ordinary user apps enter
+     * NFQUEUE interception.
+     */
+    static final int[] SYSTEM_EXEMPT_UIDS = {
+            0,    // root (VPP Root runtime, netd, kernel helpers)
+            1000, // system (system_server, ConnectivityService)
+            1001, // radio (RIL / telephony)
+            1002, // bluetooth
+            1010, // wifi (wpa_supplicant, wificond)
+            1014, // dhcp
+            1020, // mdnsr (mDNS responder)
+            1029, // clat (AOSP AID_CLAT / 464XLAT)
+            1051, // dns (AOSP AID_DNS / netd resolver)
+            1052, // dns_tether (AOSP AID_DNS_TETHER)
+            1073, // network_stack (AOSP AID_NETWORK_STACK)
+    };
+    // Fixed prefix rules ahead of CT-fastpath insertion:
+    // INPUT: 1=REJECT ACCEPT, 2=-i lo RETURN, 3=0x08000000 ESTABLISHED,RELATED RETURN, 4=DHCP client reply RETURN.
+    private static final int INPUT_FIXED_PREFIX_RULES = 4;
+    // OUTPUT: 1=REJECT ACCEPT, 2=-o lo RETURN, 3=0x40000000 -g SAKAMOTO_PRODUCT_EXEMPT_OUT,
+    //         4=0x08000000 ESTABLISHED,RELATED RETURN, 5=TCP:53 restore,
+    //         6..9=UDP/TCP:53 NFQ+RETURN; followed by exemptOutputUids(selfUid).
+    private static final int OUTPUT_FIXED_PREFIX_RULES = 9;
     // Remove fixed names owned by older APKs without using them for new rules.
     private static final String LEGACY_CHAIN_PREFIX = "SAKAMOTO_PRODUCT_S";
     private static final String LEGACY_OUTPUT_CHAIN = LEGACY_CHAIN_PREFIX + 176 + "_OUTPUT";
@@ -139,6 +170,10 @@ final class RootNfqueueFirewallController {
         return hooksInstalled;
     }
 
+    boolean isRootAvailable() {
+        return runner.isRootAvailable();
+    }
+
     void setForwardProtectionEnabled(boolean enabled) {
         this.forwardProtectionEnabled = enabled;
     }
@@ -161,31 +196,38 @@ final class RootNfqueueFirewallController {
             boolean clean = runner.runStatus(cleanupRules(), 5L) == 0;
             if (clean) {
                 hooksInstalled = false;
+                activeCtFastpathSlot = CtFastpathSlot.disabled(0, 0, "not_initialized");
             }
             log.accept("product_root_nfqueue_cleanup=" + (clean ? "clean" : "failed"));
             return clean;
         }
     }
 
-    private static String cleanupRules() {
+    static String cleanupRules() {
         StringBuilder command = new StringBuilder("set +e; " + REQUIRE_ROOT);
+        // Strictly inverse of install order (C-P1-01): detach mangle hooks and
+        // DNS redirect chains FIRST so no packet can acquire 0x20000000 REJECT
+        // mark after filter SAKAMOTO_PRODUCT_REJECT is removed, then remove
+        // filter CT_LATCH and REJECT chains.
         for (String tool : new String[] {"iptables", "ip6tables"}) {
-            command.append(productRootDnsTcpCleanup(tool))
-                    .append(removeJumpOnly(tool, "filter", "FORWARD", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
-                    .append(removeChain(tool, "filter", "INPUT", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
-                    .append(removeChain(tool, "filter", "OUTPUT", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
-                    .append(removeChain(tool, "filter", "INPUT", PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN))
-                    .append(removeChain(tool, "filter", "OUTPUT", PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN))
-                    .append(removeChain(tool, "mangle", "OUTPUT", PRODUCT_ROOT_NFQUEUE_CHAIN))
+            command.append(removeChain(tool, "mangle", "OUTPUT", PRODUCT_ROOT_NFQUEUE_CHAIN))
                     .append(removeChain(tool, "mangle", "INPUT", PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN))
                     .append(removeChain(tool, "mangle", "FORWARD", PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN))
+                    .append(removeStandaloneChain(tool, "mangle", PRODUCT_ROOT_EXEMPT_OUT_CHAIN))
                     .append(removeChain(tool, "mangle", "OUTPUT", LEGACY_OUTPUT_CHAIN))
-                    .append(removeChain(tool, "mangle", "INPUT", LEGACY_INPUT_CHAIN));
+                    .append(removeChain(tool, "mangle", "INPUT", LEGACY_INPUT_CHAIN))
+                    .append(productRootDnsTcpCleanup(tool))
+                    .append(removeChain(tool, "filter", "INPUT", PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN))
+                    .append(removeChain(tool, "filter", "OUTPUT", PRODUCT_ROOT_CT_FASTPATH_LATCH_CHAIN))
+                    .append(removeJumpOnly(tool, "filter", "FORWARD", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
+                    .append(removeChain(tool, "filter", "INPUT", PRODUCT_ROOT_REJECT_LATCH_CHAIN))
+                    .append(removeChain(tool, "filter", "OUTPUT", PRODUCT_ROOT_REJECT_LATCH_CHAIN));
         }
         // Deleting an already absent rule can fail. The final table reads,
         // not individual delete exit codes, prove both families are clean.
         String mangleChains = PRODUCT_ROOT_NFQUEUE_CHAIN + "|" + PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN
                 + "|" + PRODUCT_ROOT_NFQUEUE_FORWARD_CHAIN
+                + "|" + PRODUCT_ROOT_EXEMPT_OUT_CHAIN
                 + "|" + LEGACY_OUTPUT_CHAIN + "|" + LEGACY_INPUT_CHAIN
                 + "|" + PRODUCT_ROOT_DNS_TCP_CT_CHAIN;
         String filterChains = PRODUCT_ROOT_REJECT_LATCH_CHAIN + "|"
@@ -224,6 +266,12 @@ final class RootNfqueueFirewallController {
         return "while " + tableCommand + "-D " + hook + " -j " + chain
                 + " >/dev/null 2>&1; do :; done; "
                 + tableCommand + "-F " + chain + " >/dev/null 2>&1 || true; "
+                + tableCommand + "-X " + chain + " >/dev/null 2>&1 || true; ";
+    }
+
+    private static String removeStandaloneChain(String tool, String table, String chain) {
+        String tableCommand = tool + " -w -t " + table + " ";
+        return tableCommand + "-F " + chain + " >/dev/null 2>&1 || true; "
                 + tableCommand + "-X " + chain + " >/dev/null 2>&1 || true; ";
     }
 
@@ -281,10 +329,12 @@ final class RootNfqueueFirewallController {
 
     static String buildForwardToggleCommand(boolean enabled) {
         if (enabled) {
-            String v4Install = productRootForwardHook("iptables", "176:177")
-                    + " && " + productRootForwardFilterRejectJump("iptables");
-            String v6Install = productRootForwardHook("ip6tables", "178:179")
-                    + " && " + productRootForwardFilterRejectJump("ip6tables");
+            // Install filter FORWARD REJECT at head BEFORE mangle FORWARD NFQUEUE
+            // so 0x20000000 REJECT-marked transit packets can never fail open.
+            String v4Install = productRootForwardFilterRejectJump("iptables")
+                    + " && " + productRootForwardHook("iptables", "176:177");
+            String v6Install = productRootForwardFilterRejectJump("ip6tables")
+                    + " && " + productRootForwardHook("ip6tables", "178:179");
             String v4Rollback = productRootForwardRemoveCommands("iptables");
             String v6Rollback = productRootForwardRemoveCommands("ip6tables");
             return "set -e; " + REQUIRE_ROOT
@@ -324,11 +374,41 @@ final class RootNfqueueFirewallController {
         }
     }
 
+    static int inputCtFastpathInsertPos() {
+        return INPUT_FIXED_PREFIX_RULES + 1;
+    }
+
+    static int outputCtFastpathInsertPos(int selfUid) {
+        return OUTPUT_FIXED_PREFIX_RULES + exemptOutputUids(selfUid).length + 1;
+    }
+
+    static int[] exemptOutputUids(int selfUid) {
+        boolean includeSelf = selfUid >= 0;
+        if (includeSelf) {
+            for (int sysUid : SYSTEM_EXEMPT_UIDS) {
+                if (sysUid == selfUid) {
+                    includeSelf = false;
+                    break;
+                }
+            }
+        }
+        int[] out = new int[SYSTEM_EXEMPT_UIDS.length + (includeSelf ? 1 : 0)];
+        System.arraycopy(SYSTEM_EXEMPT_UIDS, 0, out, 0, SYSTEM_EXEMPT_UIDS.length);
+        if (includeSelf) {
+            out[SYSTEM_EXEMPT_UIDS.length] = selfUid;
+        }
+        return out;
+    }
+
     static String buildVerifyInstalledRulesCommand(boolean expectForward) {
         StringBuilder cmd = new StringBuilder("set +e; " + REQUIRE_ROOT + "failed=0; ");
         for (String tool : new String[] {"iptables", "ip6tables"}) {
             String mangle = tool + " -w -t mangle ";
             String filter = tool + " -w -t filter ";
+            cmd.append(filter).append("-C INPUT -j ").append(PRODUCT_ROOT_REJECT_LATCH_CHAIN)
+                    .append(" >/dev/null 2>&1 || failed=1; ");
+            cmd.append(filter).append("-C OUTPUT -j ").append(PRODUCT_ROOT_REJECT_LATCH_CHAIN)
+                    .append(" >/dev/null 2>&1 || failed=1; ");
             cmd.append(mangle).append("-C INPUT -j ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN)
                     .append(" >/dev/null 2>&1 || failed=1; ");
             cmd.append(mangle).append("-C OUTPUT -j ").append(PRODUCT_ROOT_NFQUEUE_CHAIN)
@@ -377,14 +457,13 @@ final class RootNfqueueFirewallController {
             String command = commandBuilder.toString();
             for (int attempt = 1; attempt <= PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS;
                     attempt++) {
-                long began = SystemClock.elapsedRealtime();
-                int hookResult = runner.runStatus(command, 5L);
-                log.accept("product_root_nfqueue_hook_result attempt=" + attempt + " code="
-                        + hookResult + " forward=" + wantForward
-                        + " elapsed_ms=" + (SystemClock.elapsedRealtime() - began));
-                if (hookResult == 0) {
-                    if (!installRejectAndCtFastpathLatchLocked()) {
-                        log.accept("product_root_nfqueue_hook_install=latch_failed attempt="
+                try {
+                    // C-P1-01: Install filter SAKAMOTO_PRODUCT_REJECT at chain head
+                    // (INPUT, OUTPUT, and FORWARD when enabled) BEFORE mounting any
+                    // mangle NFQUEUE hook so 0x20000000 REJECT-marked packets can
+                    // never escape through a pre-latch window.
+                    if (!installFilterRejectAndLatchChainsLocked(wantForward)) {
+                        log.accept("product_root_nfqueue_hook_install=filter_latch_failed attempt="
                                 + attempt);
                         if (!runner.isRootAvailable()) {
                             return InstallResult.AUTHORIZATION_REQUIRED;
@@ -393,39 +472,57 @@ final class RootNfqueueFirewallController {
                             return runner.isRootAvailable()
                                     ? InstallResult.FAILED : InstallResult.AUTHORIZATION_REQUIRED;
                         }
+                        if (attempt < PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS) {
+                            if (!sleepBeforeRetry(attempt)) {
+                                return InstallResult.FAILED;
+                            }
+                        }
                         continue;
                     }
-                    if (wantForward) {
-                        String fwdRejectCmd = "set -e; " + REQUIRE_ROOT
-                                + productRootForwardFilterRejectJump("iptables") + " && "
-                                + productRootForwardFilterRejectJump("ip6tables");
-                        if (runner.runStatus(fwdRejectCmd, 5L) != 0) {
-                            log.accept("product_root_nfqueue_hook_install=forward_reject_failed attempt="
+                    long began = SystemClock.elapsedRealtime();
+                    int hookResult = runner.runStatus(command, 5L);
+                    log.accept("product_root_nfqueue_hook_result attempt=" + attempt + " code="
+                            + hookResult + " forward=" + wantForward
+                            + " elapsed_ms=" + (SystemClock.elapsedRealtime() - began));
+                    if (hookResult == 0) {
+                        if (!configureCtFastpathSlotLocked()) {
+                            log.accept("product_root_nfqueue_hook_install=latch_failed attempt="
                                     + attempt);
+                            if (!runner.isRootAvailable()) {
+                                return InstallResult.AUTHORIZATION_REQUIRED;
+                            }
                             if (!productRootNfqueueResidueClean()) {
                                 return runner.isRootAvailable()
-                                        ? InstallResult.FAILED
-                                        : InstallResult.AUTHORIZATION_REQUIRED;
+                                        ? InstallResult.FAILED : InstallResult.AUTHORIZATION_REQUIRED;
+                            }
+                            if (attempt < PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS) {
+                                if (!sleepBeforeRetry(attempt)) {
+                                    return InstallResult.FAILED;
+                                }
                             }
                             continue;
                         }
+                        hooksInstalled = true;
+                        log.accept("product_root_nfqueue_hook_install=installed generation="
+                                + generation + " forward=" + wantForward + " attempt=" + attempt);
+                        return InstallResult.INSTALLED;
                     }
-                    hooksInstalled = true;
-                    log.accept("product_root_nfqueue_hook_install=installed generation="
-                            + generation + " forward=" + wantForward + " attempt=" + attempt);
-                    return InstallResult.INSTALLED;
+                } catch (RuntimeException error) {
+                    if (runner.isRootAvailable()) {
+                        productRootNfqueueResidueClean();
+                    }
+                    throw error;
                 }
                 log.accept("product_root_nfqueue_hook_install=failed attempt=" + attempt);
                 if (!runner.isRootAvailable()) return InstallResult.AUTHORIZATION_REQUIRED;
+                // C-P1-01: Always clean partial residue on EVERY failed attempt,
+                // including the final attempt before exiting.
+                if (!productRootNfqueueResidueClean()) {
+                    return runner.isRootAvailable()
+                            ? InstallResult.FAILED : InstallResult.AUTHORIZATION_REQUIRED;
+                }
                 if (attempt < PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_ATTEMPTS) {
-                    if (!productRootNfqueueResidueClean()) {
-                        return runner.isRootAvailable()
-                                ? InstallResult.FAILED : InstallResult.AUTHORIZATION_REQUIRED;
-                    }
-                    try {
-                        Thread.sleep(PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS * attempt);
-                    } catch (InterruptedException error) {
-                        Thread.currentThread().interrupt();
+                    if (!sleepBeforeRetry(attempt)) {
                         return InstallResult.FAILED;
                     }
                 }
@@ -435,20 +532,42 @@ final class RootNfqueueFirewallController {
         }
     }
 
-    /**
-     * Scans active external rules, dynamically selects a clean 2..4-bit slot in 0xf0000000
-     * (strictly avoiding Android netd 0x000fffff, DNS TCP 0x07e00000, orphan 0x08000000, and
-     * external connmark/skb-mark conflicts incl. 0x10000000/0x20000000). Installs the persistent
-     * filter SAKAMOTO_PRODUCT_REJECT (REJECT_MARK 0x20000000 REJECT/DROP, never flushed)
-     * and the epoch-switched filter SAKAMOTO_PRODUCT_CT_LATCH (ct-fastpath latch + clear). The
-     * slot starts at epoch 0 (no CT RETURN rule); the control server arms epoch 1 only after
-     * clearing stale conntrack slot bits and syncing VPP.
-     */
-    private boolean installRejectAndCtFastpathLatchLocked() {
+    private boolean sleepBeforeRetry(int attempt) {
+        try {
+            Thread.sleep(PRODUCT_ROOT_NFQUEUE_HOOK_INSTALL_RETRY_MILLIS * attempt);
+            return true;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            productRootNfqueueResidueClean();
+            return false;
+        }
+    }
+
+    private boolean installFilterRejectAndLatchChainsLocked(boolean wantForward) {
         if (runner.runStatus(productRootLatchChainInstallCommands(), 5L) != 0) {
             log.accept("product_root_latch_chains=failed");
             return false;
         }
+        if (wantForward) {
+            String fwdRejectCmd = "set -e; " + REQUIRE_ROOT
+                    + productRootForwardFilterRejectJump("iptables") + " && "
+                    + productRootForwardFilterRejectJump("ip6tables");
+            if (runner.runStatus(fwdRejectCmd, 5L) != 0) {
+                log.accept("product_root_forward_reject_chain=failed");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Scans active external rules, dynamically selects a clean 2..4-bit slot in 0xf0000000
+     * (strictly avoiding Android netd 0x000fffff, DNS TCP 0x07e00000, orphan 0x08000000, and
+     * external connmark/skb-mark conflicts incl. 0x10000000/0x20000000). Arms epoch 0 on
+     * {@code SAKAMOTO_PRODUCT_CT_LATCH} and the installed mangle chains; the control server
+     * opens epoch 1 only after clearing stale conntrack slot bits and syncing VPP.
+     */
+    private boolean configureCtFastpathSlotLocked() {
         CtFastpathSlot selected;
         if (!ctFastpathRequested) {
             selected = CtFastpathSlot.disabled(0, 0, "disabled_by_config");
@@ -528,6 +647,10 @@ final class RootNfqueueFirewallController {
             boolean ok = applyEpochCommandsLocked(slot.slotMask, slot.shift, epoch);
             if (ok && slot.enabled) {
                 activeCtFastpathSlot = slot.withEpoch(epoch);
+            } else if (epoch > 0 && !ok && slot.enabled) {
+                // applyEpochCommandsLocked rolled both IPv4 and IPv6 back to epoch 0;
+                // keep in-memory state consistent with the fail-closed kernel state.
+                activeCtFastpathSlot = slot.withEpoch(0);
             }
             log.accept(String.format(
                     "product_root_ct_fastpath_epoch=%d slot_mask=0x%08x status=%s",
@@ -538,23 +661,26 @@ final class RootNfqueueFirewallController {
 
     private boolean applyEpochCommandsLocked(int slotMask, int shift, int epoch) {
         String v4Cmd = "set -e; " + REQUIRE_ROOT
-                + productRootCtFastpathEpochCommands("iptables", slotMask, shift, epoch);
+                + productRootCtFastpathEpochCommands("iptables", slotMask, shift, epoch, uid);
         String v6Cmd = "set -e; " + REQUIRE_ROOT
-                + productRootCtFastpathEpochCommands("ip6tables", slotMask, shift, epoch);
+                + productRootCtFastpathEpochCommands("ip6tables", slotMask, shift, epoch, uid);
         if (epoch <= 0) {
             // Best-effort full dual-stack revoke: never let an IPv4 failure skip IPv6 revoke.
             boolean v4Ok = runner.runStatus(v4Cmd, 5L) == 0;
             boolean v6Ok = runner.runStatus(v6Cmd, 5L) == 0;
             return v4Ok && v6Ok;
         }
-        if (runner.runStatus(v4Cmd, 5L) != 0) {
-            return false;
-        }
-        if (runner.runStatus(v6Cmd, 5L) != 0) {
-            // Roll back IPv4 so half-armed fastpath rules cannot remain active.
+        boolean v4Ok = runner.runStatus(v4Cmd, 5L) == 0;
+        boolean v6Ok = v4Ok && runner.runStatus(v6Cmd, 5L) == 0;
+        if (!v4Ok || !v6Ok) {
+            // Symmetric dual-stack best-effort rollback to epoch 0 so neither
+            // IPv4 nor IPv6 retains half-armed or stale-epoch fastpath rules.
             String v4Rollback = "set -e; " + REQUIRE_ROOT
-                    + productRootCtFastpathEpochCommands("iptables", slotMask, shift, 0);
+                    + productRootCtFastpathEpochCommands("iptables", slotMask, shift, 0, uid);
+            String v6Rollback = "set -e; " + REQUIRE_ROOT
+                    + productRootCtFastpathEpochCommands("ip6tables", slotMask, shift, 0, uid);
             runner.runStatus(v4Rollback, 5L);
+            runner.runStatus(v6Rollback, 5L);
             return false;
         }
         return true;
@@ -585,12 +711,8 @@ final class RootNfqueueFirewallController {
         c.append(filter).append("-N ").append(latch).append(" >/dev/null 2>&1 || true; ");
         c.append(filter).append("-F ").append(reject).append("; ");
         c.append(filter).append("-F ").append(latch).append("; ");
-        // Local REJECT rules (persistent): clear orphan bit on the rejected flow, emit TCP RST or
-        // ICMP Admin Prohibited if xt_REJECT is available, and ALWAYS fall back to DROP.
-        c.append(filter).append("-A ").append(reject)
-                .append(" -m mark --mark ").append(PRODUCT_ROOT_REJECT_MARK)
-                .append(" -m connmark --mark ").append(PRODUCT_ROOT_ORPHAN_TCP_MARK)
-                .append(" -j CONNMARK --set-xmark 0x0/0x8000000; ");
+        // Local REJECT rules (persistent): emit TCP RST or ICMP Admin Prohibited
+        // if xt_REJECT is available, and ALWAYS fall back to DROP.
         // Android enables net.ipv4.fwmark_reflect, so the RST / ICMP error that xt_REJECT
         // generates inherits 0x20000000 and re-traverses this chain. xt_REJECT never replies to
         // an RST or ICMP error and returns NF_DROP, which would swallow the reply: accept the
@@ -623,15 +745,15 @@ final class RootNfqueueFirewallController {
         c.append(filter).append("-A ").append(latch).append(" -m mark --mark ")
                 .append(PRODUCT_ROOT_CT_FASTPATH_MARK)
                 .append(" -j MARK --set-xmark 0x0/0x10000000; ");
-        // Jumps: REJECT chain first (terminal for REJECT_MARK packets), CT chain second.
+        // Jumps: ALWAYS place REJECT chain at pos 1 (head) and CT chain at pos 2
+        // so external rules inserted earlier in filter INPUT/OUTPUT can never
+        // bypass 0x20000000 REJECT/DROP handling.
         for (String hook : new String[] {"INPUT", "OUTPUT"}) {
-            c.append(filter).append("-C ").append(hook).append(" -j ").append(latch)
-                    .append(" >/dev/null 2>&1 || ")
-                    .append(filter).append("-I ").append(hook).append(" 1 -j ").append(latch)
+            c.append(removeJumpOnly(tool, "filter", hook, latch));
+            c.append(filter).append("-I ").append(hook).append(" 1 -j ").append(latch)
                     .append("; ");
-            c.append(filter).append("-C ").append(hook).append(" -j ").append(reject)
-                    .append(" >/dev/null 2>&1 || ")
-                    .append(filter).append("-I ").append(hook).append(" 1 -j ").append(reject)
+            c.append(removeJumpOnly(tool, "filter", hook, reject));
+            c.append(filter).append("-I ").append(hook).append(" 1 -j ").append(reject)
                     .append("; ");
         }
         return c.toString();
@@ -642,7 +764,8 @@ final class RootNfqueueFirewallController {
      * rules. Never modifies {@code SAKAMOTO_PRODUCT_REJECT}. {@code epoch == 0} installs
      * no CT rule at all (revoke only).
      */
-    static String productRootCtFastpathEpochCommands(String tool, int slotMask, int shift, int epoch) {
+    static String productRootCtFastpathEpochCommands(String tool, int slotMask, int shift, int epoch,
+            int selfUid) {
         StringBuilder c = new StringBuilder();
         String mangle = tool + " -w -t mangle ";
         String filter = tool + " -w -t filter ";
@@ -650,6 +773,7 @@ final class RootNfqueueFirewallController {
         // Phase 1 (fail-closed revoke): best-effort revoke across all 3 chains (filter latch,
         // mangle INPUT, mangle OUTPUT) so a failure on one chain never skips revoking the
         // remaining RETURN bypass rules; propagate any `-S` or `-D` failure before epoch>0 arming.
+        // Explicitly preserve the persistent bit-27 exempt-flow RETURN rule (0x8000000/0x8000000).
         c.append("set -f; rc=0; ")
                 .append("if specs=$(").append(filter).append("-S ").append(latch).append("); then ")
                 .append("printf '%s\\n' \"$specs\" | { drc=0; while IFS= read -r spec; do case \"$spec\" in ")
@@ -659,6 +783,7 @@ final class RootNfqueueFirewallController {
         for (String chain : new String[] {PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN, PRODUCT_ROOT_NFQUEUE_CHAIN}) {
             c.append("if specs=$(").append(mangle).append("-S ").append(chain).append("); then ")
                     .append("printf '%s\\n' \"$specs\" | { drc=0; while IFS= read -r spec; do case \"$spec\" in ")
+                    .append("*0x8000000/0x8000000*|*0x08000000/0x08000000*) ;; ")
                     .append("*-m\\ connmark\\ --mark\\ *\\ -j\\ RETURN*) ")
                     .append("set -- $spec; shift; ").append(mangle).append("-D \"$@\" || drc=1;; ")
                     .append("esac; done; exit \"$drc\"; } || rc=1; else rc=1; fi; ");
@@ -667,21 +792,27 @@ final class RootNfqueueFirewallController {
         if (slotMask != 0 && epoch > 0) {
             String ctMask = String.format("0x%08x", slotMask);
             String ctVal = String.format("0x%08x", epoch << shift);
+            int inputInsertPos = inputCtFastpathInsertPos();
+            int outputInsertPos = outputCtFastpathInsertPos(selfUid);
             // CONNMARK latch inserted ahead of the permanent handshake-clear rule.
             c.append(filter).append("-I ").append(latch).append(" 1 -m mark --mark ")
                     .append(PRODUCT_ROOT_CT_FASTPATH_MARK).append(" -j CONNMARK --set-xmark ")
                     .append(ctVal).append("/").append(ctMask).append("; ");
-            // Insert after pos 1..2 in INPUT (REJECT ACCEPT + lo RETURN) and after pos 1..7
-            // in OUTPUT (REJECT ACCEPT + DNS restore + 4 DNS rules + lo RETURN).
+            // Insert strictly AFTER all fixed exemptions (INPUT pos 5; OUTPUT after
+            // REJECT ACCEPT, -o lo, DNS:53, 0x40000000, and every exemptOutputUid).
             String udpRule = " -p udp ! --sport 53 ! --dport 53 -m conntrack --ctstate ESTABLISHED"
                     + " -m connmark --mark " + ctVal + "/" + ctMask + " -j RETURN";
             String tcpRule = " -p tcp ! --sport 53 ! --dport 53 -m tcp --tcp-flags SYN,FIN,RST NONE"
                     + " -m conntrack --ctstate ESTABLISHED -m connmark --mark "
                     + ctVal + "/" + ctMask + " -j RETURN";
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 3").append(udpRule).append("; ");
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN).append(" 3").append(tcpRule).append("; ");
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 8").append(udpRule).append("; ");
-            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN).append(" 8").append(tcpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN)
+                    .append(" ").append(inputInsertPos).append(udpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_INPUT_CHAIN)
+                    .append(" ").append(inputInsertPos).append(tcpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN)
+                    .append(" ").append(outputInsertPos).append(udpRule).append("; ");
+            c.append(mangle).append("-I ").append(PRODUCT_ROOT_NFQUEUE_CHAIN)
+                    .append(" ").append(outputInsertPos).append(tcpRule).append("; ");
         }
         return c.toString();
     }
@@ -1079,9 +1210,9 @@ final class RootNfqueueFirewallController {
                 .append(removeChain(tool, "mangle", "FORWARD", chain))
                 .append(table).append("-N ").append(chain);
         for (String exempt : new String[] {
+                " -m mark --mark " + PRODUCT_ROOT_REJECT_MARK + " -j ACCEPT",
                 " -i lo -j RETURN",
-                " -o lo -j RETURN",
-                " -m mark --mark " + PRODUCT_ROOT_REJECT_MARK + " -j ACCEPT"
+                " -o lo -j RETURN"
         }) {
             commands.append(" && ").append(table).append("-A ").append(chain).append(exempt)
                     .append(" && ").append(table).append("-C ").append(chain).append(exempt);
@@ -1099,53 +1230,107 @@ final class RootNfqueueFirewallController {
 
     /** Each family's TCP/UDP/Echo INPUT and OUTPUT share Q2. Kernel queue
      * placement is independent of the one canonical owner assignment. */
-    private static String productRootFamilyHooks(String tool, String outputChain,
+    static String productRootFamilyHooks(String tool, String outputChain,
             String inputChain, String uid, String range, int ownerCount) {
-        StringBuilder commands = new StringBuilder(tool + " -w -t mangle -N "
-                + outputChain + "; " + tool + " -w -t mangle -N " + inputChain + "; ");
-        // Top of mangle INPUT & OUTPUT: accept REJECT-marked packets directly out of mangle
-        // so NF_REPEAT never loops into NFQUEUE and Android routectrl_mangle_INPUT cannot wipe
-        // bit 29 before filter pos 1 (SAKAMOTO_PRODUCT_REJECT) executes REJECT/DROP.
+        String mangle = tool + " -w -t mangle ";
+        StringBuilder commands = new StringBuilder(mangle + "-N " + outputChain + "; "
+                + mangle + "-N " + inputChain + "; "
+                + mangle + "-N " + PRODUCT_ROOT_EXEMPT_OUT_CHAIN + "; ");
+        // Lightweight goto target for exempted outbound flows: latches bit 27 in
+        // conntrack so inbound ESTABLISHED,RELATED replies bypass INPUT NFQUEUE,
+        // then RETURNs directly to the built-in mangle OUTPUT chain (via `-g`).
+        String exemptLatch = " -j CONNMARK --set-xmark " + PRODUCT_ROOT_EXEMPT_FLOW_MARK;
+        String exemptReturn = " -j RETURN";
+        commands.append(mangle).append("-A ").append(PRODUCT_ROOT_EXEMPT_OUT_CHAIN).append(exemptLatch).append("; ");
+        commands.append(mangle).append("-C ").append(PRODUCT_ROOT_EXEMPT_OUT_CHAIN).append(exemptLatch).append("; ");
+        commands.append(mangle).append("-A ").append(PRODUCT_ROOT_EXEMPT_OUT_CHAIN).append(exemptReturn).append("; ");
+        commands.append(mangle).append("-C ").append(PRODUCT_ROOT_EXEMPT_OUT_CHAIN).append(exemptReturn).append("; ");
+
+        // Top of mangle INPUT & OUTPUT (pos 1): accept REJECT-marked packets directly out of
+        // mangle so NF_REPEAT never loops into NFQUEUE and Android routectrl_mangle_INPUT
+        // cannot wipe bit 29 before filter pos 1 (SAKAMOTO_PRODUCT_REJECT) executes REJECT/DROP.
         String rejectAccept = " -m mark --mark " + PRODUCT_ROOT_REJECT_MARK + " -j ACCEPT";
-        commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(rejectAccept).append("; ");
-        commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(rejectAccept).append("; ");
-        commands.append(tool).append(" -w -t mangle -A ").append(inputChain).append(rejectAccept).append("; ");
-        commands.append(tool).append(" -w -t mangle -C ").append(inputChain).append(rejectAccept).append("; ");
-        // Exempt inbound loopback (lo, MTU 65536) from INPUT NFQUEUE — matching
-        // SAKAMOTO_PRODUCT_FORWARD and Linux sakamoto-nfqueue-hooks — so local
-        // kernel RSTs and >4096 B non-GSO loopback IPC (adbd, uiautomator2,
-        // localhost servers) are never truncated/dropped by bounded copy_range=4096.
+        commands.append(mangle).append("-A ").append(outputChain).append(rejectAccept).append("; ");
+        commands.append(mangle).append("-C ").append(outputChain).append(rejectAccept).append("; ");
+        commands.append(mangle).append("-A ").append(inputChain).append(rejectAccept).append("; ");
+        commands.append(mangle).append("-C ").append(inputChain).append(rejectAccept).append("; ");
+
+        // Symmetric loopback exemption at pos 2 of both OUTPUT and INPUT so local
+        // 127.0.0.1 / ::1 IPC (including local DNS, adbd, uiautomator2) stays symmetric
+        // and >4096 B loopback packets are never truncated by bounded copy_range.
+        String loOutputReturn = " -o lo -j RETURN";
+        commands.append(mangle).append("-A ").append(outputChain).append(loOutputReturn).append("; ");
+        commands.append(mangle).append("-C ").append(outputChain).append(loOutputReturn).append("; ");
         String loInputReturn = " -i lo -j RETURN";
-        commands.append(tool).append(" -w -t mangle -A ").append(inputChain).append(loInputReturn).append("; ");
-        commands.append(tool).append(" -w -t mangle -C ").append(inputChain).append(loInputReturn).append("; ");
-        // These inert owner maps are installed and ACKed with the existing
-        // generation-scoped NFQ hook. Only VPP's effective DNS configuration
-        // and a prepared owner listener may issue a SYN redirect operation.
-        // Disabling DNS therefore restores the kernel path without Java
-        // becoming a second DNS configuration authority.
+        commands.append(mangle).append("-A ").append(inputChain).append(loInputReturn).append("; ");
+        commands.append(mangle).append("-C ").append(inputChain).append(loInputReturn).append("; ");
+
+        // INPUT pos 3: symmetric inbound exemption for replies to exempted outbound
+        // flows (VPP 0x40000000 DoT/DoH upstream, critical system/network UIDs, selfUid).
+        String exemptInputReturn = " -m conntrack --ctstate ESTABLISHED,RELATED -m connmark --mark "
+                + PRODUCT_ROOT_EXEMPT_FLOW_MARK + " -j RETURN";
+        commands.append(mangle).append("-A ").append(inputChain).append(exemptInputReturn).append("; ");
+        commands.append(mangle).append("-C ").append(inputChain).append(exemptInputReturn).append("; ");
+
+        // INPUT pos 4: explicit DHCP client reply exemption (unicast/broadcast lease
+        // offers/ACKs may not carry conntrack ESTABLISHED on all Android kernels).
+        String dhcpInputReturn = "ip6tables".equals(tool)
+                ? " -p udp --sport 547 --dport 546 -j RETURN"
+                : " -p udp --sport 67 --dport 68 -j RETURN";
+        commands.append(mangle).append("-A ").append(inputChain).append(dhcpInputReturn).append("; ");
+        commands.append(mangle).append("-C ").append(inputChain).append(dhcpInputReturn).append("; ");
+
+        // OUTPUT pos 3: VPP upstream/bypass-marked packets (plaintext UDP/TCP :53,
+        // DoT/DoH bootstrap :53, DoT :853, DoH :443) goto SAKAMOTO_PRODUCT_EXEMPT_OUT
+        // BEFORE port-53 rules so ALL VPP upstream flows latch CONNMARK 0x08000000 and
+        // their inbound replies bypass INPUT NFQUEUE symmetrically at INPUT pos 3.
+        // Ordinary apps and netd do not carry 0x40000000 and proceed to pos 4..9.
+        String bypassMarkGoto = " -m mark --mark 0x40000000/0x40000000 -g "
+                + PRODUCT_ROOT_EXEMPT_OUT_CHAIN;
+        commands.append(mangle).append("-A ").append(outputChain).append(bypassMarkGoto).append("; ");
+        commands.append(mangle).append("-C ").append(outputChain).append(bypassMarkGoto).append("; ");
+
+        // OUTPUT pos 4: symmetric outbound exemption for already-latched exempt flows
+        // (e.g., kernel-generated orphan TCP FIN/ACK tail packets after exempted UID
+        // or VPP upstream socket close(), including port :53 TCP teardown packets
+        // that no longer carry an owner UID or skb 0x40000000 mark).
+        commands.append(mangle).append("-A ").append(outputChain).append(exemptInputReturn).append("; ");
+        commands.append(mangle).append("-C ").append(outputChain).append(exemptInputReturn).append("; ");
+
+        // OUTPUT pos 5..9: DNS TCP/UDP port-53 rules MUST precede system UID exemptions
+        // so Android netd (UID 0/1051) external DNS queries enter VPP's DNS engine.
         commands.append(productRootDnsTcpHooks(tool, ownerCount));
         String restore = " -p tcp --dport 53 -m connmark ! --mark 0/" + PRODUCT_ROOT_DNS_TCP_MASK
                 + " -j CONNMARK --restore-mark --nfmask " + PRODUCT_ROOT_DNS_TCP_MASK
                 + " --ctmask " + PRODUCT_ROOT_DNS_TCP_MASK;
-        commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(restore).append("; ");
-        commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(restore).append("; ");
+        commands.append(mangle).append("-A ").append(outputChain).append(restore).append("; ");
+        commands.append(mangle).append("-C ").append(outputChain).append(restore).append("; ");
         for (String protocol : new String[] {"udp", "tcp"}) {
             String dnsMatch = " -p " + protocol
                     + " --dport 53 -m mark ! --mark 0x40000000/0x40000000";
-            commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(dnsMatch)
+            commands.append(mangle).append("-A ").append(outputChain).append(dnsMatch)
                     .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
-            commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
+            commands.append(mangle).append("-A ").append(outputChain)
                     .append(" -p ").append(protocol).append(" --dport 53 -j RETURN; ");
-            commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(dnsMatch)
+            commands.append(mangle).append("-C ").append(outputChain).append(dnsMatch)
                     .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
-            commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
+            commands.append(mangle).append("-C ").append(outputChain)
                     .append(" -p ").append(protocol).append(" --dport 53 -j RETURN; ");
         }
-        // Exempt non-DNS outbound loopback after --dport 53 rules so local
-        // DNS queries remain intercepted while localhost IPC bypasses NFQUEUE.
-        String loOutputReturn = " -o lo -j RETURN";
-        commands.append(tool).append(" -w -t mangle -A ").append(outputChain).append(loOutputReturn).append("; ");
-        commands.append(tool).append(" -w -t mangle -C ").append(outputChain).append(loOutputReturn).append("; ");
+
+        // OUTPUT pos 9..(8 + exemptOutputUids.length) (Decision 4B): explicit critical
+        // system/network UID exclusion table + Sakamoto self UID anti-loop exemption.
+        // Uses `-g` (goto) so `-j RETURN` in SAKAMOTO_PRODUCT_EXEMPT_OUT returns
+        // directly to built-in mangle OUTPUT without breaking netd/bw_* chains.
+        int selfUid = Integer.parseInt(uid);
+        for (int exemptUid : exemptOutputUids(selfUid)) {
+            String uidExempt = " -m owner --uid-owner " + exemptUid + " -g "
+                    + PRODUCT_ROOT_EXEMPT_OUT_CHAIN;
+            commands.append(mangle).append("-A ").append(outputChain).append(uidExempt).append("; ");
+            commands.append(mangle).append("-C ").append(outputChain).append(uidExempt).append("; ");
+        }
+
+        // Ordinary app traffic NFQUEUE interception (CT-fastpath inserts right ahead of here).
         String icmp = "ip6tables".equals(tool) ? "ipv6-icmp" : "icmp";
         String typeOption = "ip6tables".equals(tool) ? " --icmpv6-type " : " --icmp-type ";
         for (String protocol : new String[] {"udp", "tcp", icmp}) {
@@ -1153,52 +1338,28 @@ final class RootNfqueueFirewallController {
                     ? new String[] {"echo-request", "echo-reply"} : new String[] {""};
             for (String type : types) {
                 String match = " -p " + protocol + (type.isEmpty() ? "" : typeOption + type);
-                if ("tcp".equals(protocol)) {
-                    String latch = match + " -m owner --uid-owner " + uid
-                            + " -j CONNMARK --set-xmark " + PRODUCT_ROOT_ORPHAN_TCP_MARK;
-                    commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
-                            .append(latch).append("; ");
-                    commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
-                            .append(latch).append("; ");
-                }
-                commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
-                        .append(match).append(" -m owner --uid-owner ").append(uid)
+                commands.append(mangle).append("-A ").append(outputChain)
+                        .append(match)
                         .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
-                if ("tcp".equals(protocol)) {
-                    String orphan = match + " -m connmark --mark " + PRODUCT_ROOT_ORPHAN_TCP_MARK
-                            + " -j NFQUEUE --queue-balance " + range + " --queue-bypass";
-                    commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
-                            .append(orphan).append("; ");
-                    commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
-                            .append(orphan).append("; ");
-                    String orphanExpiredCt = match
-                            + " -m tcp ! --tcp-flags FIN,SYN,RST,ACK SYN"
-                            + " -m conntrack --ctstate INVALID,NEW"
-                            + " -j NFQUEUE --queue-balance " + range + " --queue-bypass";
-                    commands.append(tool).append(" -w -t mangle -A ").append(outputChain)
-                            .append(orphanExpiredCt).append("; ");
-                    commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
-                            .append(orphanExpiredCt).append("; ");
-                }
-                commands.append(tool).append(" -w -t mangle -A ").append(inputChain)
+                commands.append(mangle).append("-A ").append(inputChain)
                         .append(match).append(" -j NFQUEUE --queue-balance ").append(range)
                         .append(" --queue-bypass; ");
                 // Check every installed rule, including its no-listener flag.
                 // Queue-full fail-open is independently ACKed on each native
                 // queue socket; --queue-bypass does not configure that case.
-                commands.append(tool).append(" -w -t mangle -C ").append(outputChain)
-                        .append(match).append(" -m owner --uid-owner ").append(uid)
+                commands.append(mangle).append("-C ").append(outputChain)
+                        .append(match)
                         .append(" -j NFQUEUE --queue-balance ").append(range).append(" --queue-bypass; ");
-                commands.append(tool).append(" -w -t mangle -C ").append(inputChain)
+                commands.append(mangle).append("-C ").append(inputChain)
                         .append(match).append(" -j NFQUEUE --queue-balance ").append(range)
                         .append(" --queue-bypass; ");
             }
         }
         return commands.append(tool).append(" -w -t mangle -I OUTPUT -j ").append(outputChain)
                 .append("; ").append(tool).append(" -w -t mangle -I INPUT -j ").append(inputChain)
-                .append("; ").append(tool).append(" -w -t mangle -S ").append(outputChain)
+                .append("; ").append(mangle).append("-S ").append(outputChain)
                 .append(" | grep -F -- '--queue-balance ").append(range).append("' >/dev/null; ")
-                .append(tool).append(" -w -t mangle -S ").append(inputChain)
+                .append(mangle).append("-S ").append(inputChain)
                 .append(" | grep -F -- '--queue-balance ").append(range).append("' >/dev/null; ").toString();
     }
 

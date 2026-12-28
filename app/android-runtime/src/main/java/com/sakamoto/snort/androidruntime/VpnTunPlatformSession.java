@@ -21,13 +21,25 @@ public final class VpnTunPlatformSession implements AutoCloseable {
     public static final int MTU = VpnPacketProfile.STANDARD_MTU;
 
     private int rawFd;
+    private final Runnable onCloseForTesting;
     public final boolean ipv6Enabled;
     public final boolean selfExcluded;
 
-    private VpnTunPlatformSession(int rawFd, boolean ipv6Enabled, boolean selfExcluded) {
+    private VpnTunPlatformSession(int rawFd, boolean ipv6Enabled, boolean selfExcluded,
+                                  Runnable onCloseForTesting) {
         this.rawFd = rawFd;
+        this.onCloseForTesting = onCloseForTesting;
         this.ipv6Enabled = ipv6Enabled;
         this.selfExcluded = selfExcluded;
+    }
+
+    static VpnTunPlatformSession forTesting(int rawFd, boolean ipv6Enabled, boolean selfExcluded) {
+        return new VpnTunPlatformSession(rawFd, ipv6Enabled, selfExcluded, null);
+    }
+
+    static VpnTunPlatformSession forTesting(int rawFd, boolean ipv6Enabled, boolean selfExcluded,
+                                            Runnable onClose) {
+        return new VpnTunPlatformSession(rawFd, ipv6Enabled, selfExcluded, onClose);
     }
 
     static boolean isLockdownEnabled(VpnService service) {
@@ -89,7 +101,8 @@ public final class VpnTunPlatformSession implements AutoCloseable {
             }
             int fd = descriptor.detachFd();
             descriptor = null;
-            return EstablishResult.ready(new VpnTunPlatformSession(fd, enableIpv6, selfExcluded));
+            return EstablishResult.ready(
+                    new VpnTunPlatformSession(fd, enableIpv6, selfExcluded, null));
         } catch (Exception error) {
             return EstablishResult.error("vpn_establish_failed", messageOf(error));
         } finally {
@@ -112,6 +125,11 @@ public final class VpnTunPlatformSession implements AutoCloseable {
     @Override
     public synchronized void close() throws IOException {
         if (rawFd < 0) {
+            return;
+        }
+        if (onCloseForTesting != null) {
+            rawFd = -1;
+            onCloseForTesting.run();
             return;
         }
         try (ParcelFileDescriptor descriptor = ParcelFileDescriptor.adoptFd(rawFd)) {

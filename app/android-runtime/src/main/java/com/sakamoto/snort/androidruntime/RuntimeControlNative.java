@@ -139,6 +139,11 @@ public final class RuntimeControlNative {
         if (LOADED && server != 0L) nativeControlDetachSession(server);
     }
 
+    static int invalidateControlAppCatalog(long server, boolean refreshNow) {
+        if (!LOADED || server == 0L) return -1;
+        return nativeControlInvalidateAppCatalog(server, refreshNow);
+    }
+
     static int setControlCtFastpath(long server, boolean configured, boolean enabled,
             int slotMask, int shift, int width, int epoch, int maxEpoch, String degradedReason) {
         if (!LOADED || server == 0L) return -1;
@@ -166,6 +171,7 @@ public final class RuntimeControlNative {
     private static native int nativeControlAttachSession(long server, long handle, long generation,
             String observationStore);
     private static native void nativeControlDetachSession(long server);
+    private static native int nativeControlInvalidateAppCatalog(long server, boolean refreshNow);
     private static native int nativeControlSetCtFastpath(long server, boolean configured,
             boolean enabled, int slotMask, int shift, int width, int epoch, int maxEpoch,
             String degradedReason);

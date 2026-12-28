@@ -130,6 +130,35 @@ public final class WorkerCpuPlacement {
         return orderedCpuIds[owner];
     }
 
+    boolean containsCpu(int cpu) {
+        for (int id : orderedCpuIds) {
+            if (id == cpu) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Return a new placement with {@code excludedCpu} replaced by {@code replacementCpu}
+     * (if non-null and not already present), or removed if at least one owner remains.
+     * Returns {@code null} when no valid owner remains.
+     */
+    WorkerCpuPlacement withoutCpu(int excludedCpu, Integer replacementCpu) {
+        if (!containsCpu(excludedCpu)) return this;
+        List<Integer> kept = new ArrayList<>(orderedCpuIds.length);
+        for (int id : orderedCpuIds) {
+            if (id != excludedCpu) kept.add(id);
+        }
+        if (replacementCpu != null && replacementCpu > 0 && replacementCpu < 1024
+                && replacementCpu != excludedCpu && !kept.contains(replacementCpu)) {
+            kept.add(replacementCpu);
+        }
+        if (kept.isEmpty()) return null;
+        kept.sort(Integer::compareTo);
+        int[] ordered = new int[kept.size()];
+        for (int i = 0; i < kept.size(); i++) ordered[i] = kept.get(i);
+        return new WorkerCpuPlacement(ordered);
+    }
+
     /**
      * Cross-SoC deterministic startup placement recommendation derived solely
      * from the caller's allowed CPU set and per-CPU capacity/max-frequency.
@@ -280,8 +309,60 @@ public final class WorkerCpuPlacement {
         }
     }
 
-    /** Probe /proc/self/status Cpus_allowed_list and sysfs cpu_capacity/max_freq. */
-    public static Recommendation recommendForCurrentProcess(boolean vpnMode) {
+    /**
+     * Pick the highest-capacity allowed non-zero CPU not present in {@code owners}
+     * (tie-break: highest CPU ID). Returns {@code null} if no distinct CPU exists.
+     */
+    static Integer recommendTunIoExcluding(int[] allowedCpus, int[] capacities,
+                                           WorkerCpuPlacement owners) {
+        if (allowedCpus == null || owners == null) return null;
+        boolean useCallerCaps = capacities != null;
+        if (useCallerCaps) {
+            for (int cpu : allowedCpus) {
+                if (cpu <= 0 || cpu >= 1024) continue;
+                if (cpu >= capacities.length || capacities[cpu] <= 0) {
+                    useCallerCaps = false;
+                    break;
+                }
+            }
+        }
+        Integer bestCpu = null;
+        int bestCap = -1;
+        for (int cpu : allowedCpus) {
+            if (cpu <= 0 || cpu >= 1024 || owners.containsCpu(cpu)) continue;
+            int c = useCallerCaps ? capacities[cpu] : 1024;
+            if (bestCpu == null || c > bestCap || (c == bestCap && cpu > bestCpu)) {
+                bestCpu = cpu;
+                bestCap = c;
+            }
+        }
+        return bestCpu;
+    }
+
+    static Integer recommendTunIoExcludingForCurrentProcess(WorkerCpuPlacement owners) {
+        int[] allowed = readCurrentProcessAllowedCpus();
+        if (allowed.length == 0) return null;
+        int[] caps = readCpuCapacities(allowed);
+        return recommendTunIoExcluding(allowed, caps, owners);
+    }
+
+    static boolean isCpuAllowed(int cpu, int[] allowedCpus) {
+        if (allowedCpus == null || allowedCpus.length == 0) return true;
+        for (int allowed : allowedCpus) {
+            if (allowed == cpu) return true;
+        }
+        return false;
+    }
+
+    boolean allCpusAllowed(int[] allowedCpus) {
+        if (allowedCpus == null || allowedCpus.length == 0) return true;
+        for (int cpu : orderedCpuIds) {
+            if (!isCpuAllowed(cpu, allowedCpus)) return false;
+        }
+        return true;
+    }
+
+    static int[] readCurrentProcessAllowedCpus() {
         String allowedList = null;
         try (BufferedReader reader = new BufferedReader(new FileReader("/proc/self/status"))) {
             String line;
@@ -292,10 +373,12 @@ public final class WorkerCpuPlacement {
                 }
             }
         } catch (Exception ignored) {
-            return null;
+            return new int[0];
         }
-        int[] allowed = parseCpuList(allowedList);
-        if (allowed.length == 0) return null;
+        return parseCpuList(allowedList);
+    }
+
+    private static int[] readCpuCapacities(int[] allowed) {
         int maxCpu = allowed[allowed.length - 1];
         int[] caps = new int[maxCpu + 1];
         boolean allHaveCap = true;
@@ -314,6 +397,14 @@ public final class WorkerCpuPlacement {
             }
             if (!allHaveFreq) caps = null;
         }
+        return caps;
+    }
+
+    /** Probe /proc/self/status Cpus_allowed_list and sysfs cpu_capacity/max_freq. */
+    public static Recommendation recommendForCurrentProcess(boolean vpnMode) {
+        int[] allowed = readCurrentProcessAllowedCpus();
+        if (allowed.length == 0) return null;
+        int[] caps = readCpuCapacities(allowed);
         return recommend(allowed, caps, vpnMode);
     }
 }

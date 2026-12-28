@@ -1847,7 +1847,7 @@ EXPORTS.update("sakamoto_product_control_" + n for n in
                "start server_prepare_session server_attach_session server_detach_session server_invalidate_app_catalog server_set_ct_fastpath policy_boot_paths shutdown status".split())
 JNI = {"RuntimeControlNative": """Connect ObservationStart Query PolicyStartupState StopRoot
 PublishNetwork Disconnect Destroy ControlStart ControlPrepareSession ControlAttachSession ControlDetachSession
-ControlSetCtFastpath ControlPolicyBootPaths ControlShutdown ControlStatus""".split(), "MainActivity": ["Configure", "ClearHostBridge"]}
+ControlInvalidateAppCatalog ControlSetCtFastpath ControlPolicyBootPaths ControlShutdown ControlStatus""".split(), "MainActivity": ["Configure", "ClearHostBridge"]}
 PACKAGE = "com.sakamoto.snort.androidruntime"
 
 

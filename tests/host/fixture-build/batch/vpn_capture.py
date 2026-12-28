@@ -14,7 +14,7 @@ graph = read_packet_graph_sources(ROOT)
 
 
 def function(name, source=source):
-    match = re.search(r"(?:static )?(?:inline )?(?:void|int|unsigned|u32|uint32_t|uint64_t|tun_lane_t \*|clib_file_t \*|clib_error_t \*)\s*" + name + r"\s*\(", source)
+    match = re.search(r"(?:static )?(?:inline )?(?:void|int|unsigned|u32|uint32_t|uint64_t|tun_result_t|tun_lane_t \*|clib_file_t \*|clib_error_t \*)\s*" + name + r"\s*\(", source)
     assert match, name
     opening = source.index("{", match.end())
     depth, end = 1, opening + 1
@@ -29,11 +29,21 @@ item_begin = header.rfind("typedef struct", 0, item_end)
 prefix = r'''
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <linux/if_tun.h>
+#ifndef TUN_F_USO4
+#define TUN_F_USO4 0x20
+#endif
+#ifndef TUN_F_USO6
+#define TUN_F_USO6 0x40
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
@@ -228,7 +238,7 @@ static void vlib_buffer_free(vlib_main_t *main, u32 *index, unsigned count) {
 }
 static ssize_t fake_read(int fd, void *data, size_t capacity) {
   if(fd==20){assert(capacity==sizeof(u64));*(u64 *)data=1;return sizeof(u64);}
-  assert(fd == 19 && capacity == 256);
+  assert((fd == 19 || fd == 29) && capacity == 256);
   if (reads == fail_read_at) { errno = read_error; return read_eof ? 0 : -1; }
   if (reads == input_count) { errno = EAGAIN; return -1; }
   assert(allocated && data==buffers[read_index].data && !successful_read[read_index]);
@@ -236,15 +246,51 @@ static ssize_t fake_read(int fd, void *data, size_t capacity) {
   memset(data, (int)(++reads), 32); return 32;
 }
 #define read fake_read
-static u32 product_network_snapshot_context(u32 interface) { assert(interface == 9); return 4; }
+static u32 expected_snapshot_ifindex = 9;
+static u32 product_network_snapshot_context(u32 interface) { assert(interface == expected_snapshot_ifindex); return 4; }
 static const sakamoto_product_network_snapshot_t *product_network_snapshot_current(void) {
   static const sakamoto_product_network_snapshot_t snapshot = {0}; return &snapshot;
 }
 static u64 product_packet_graph_trace_limit(void) { return 0; }
+static unsigned clib_file_del_calls;
+static u32 clib_file_del_last_index;
 static void clib_file_del_by_index(void *main, u32 index) {
   assert(main == &file_main && index != ~0U);
+  ++clib_file_del_calls;
+  clib_file_del_last_index = index;
 }
-static unsigned graph_starts, return_inits, listener_adds, snapshot_starts, driver_starts;
+static unsigned graph_starts, return_inits, listener_adds, snapshot_starts, driver_starts, tun_file_adds;
+static int fake_ioctl_reject_fd = -1;
+static const char *fake_tun_ifname = "tun1";
+static unsigned fake_if_nametoindex(const char *name) {
+  if (!strcmp(name, "tun1")) return 11U;
+  return 9U;
+}
+#define if_nametoindex fake_if_nametoindex
+static int fake_ioctl(int fd, unsigned long req, ...) {
+  if (req == TUNGETIFF) {
+    if (fd < 0 || fd == fake_ioctl_reject_fd) { errno = EBADF; return -1; }
+    __builtin_va_list ap;
+    __builtin_va_start(ap, req);
+    struct ifreq *ifr = __builtin_va_arg(ap, struct ifreq *);
+    __builtin_va_end(ap);
+    memset(ifr, 0, sizeof(*ifr));
+    strncpy(ifr->ifr_name, fake_tun_ifname, IFNAMSIZ - 1);
+    ifr->ifr_flags = IFF_TUN | IFF_NO_PI;
+    return 0;
+  }
+  errno = ENOTTY;
+  return -1;
+}
+#define ioctl fake_ioctl
+static int fake_fcntl(int fd, int cmd, ...) {
+  if (fd < 0 || fd == fake_ioctl_reject_fd) { errno = EBADF; return -1; }
+  if (cmd == F_GETFL) return O_RDWR;
+  if (cmd == F_SETFL || cmd == F_SETFD) return 0;
+  errno = EINVAL;
+  return -1;
+}
+#define fcntl fake_fcntl
 static int product_vpn_tun_enabled(void) { return 1; }
 static u32 vlib_num_workers(void) { return 3; }
 static int product_vpn_tun_product_mode(void) { return 0; }
@@ -279,9 +325,17 @@ static int product_vpn_flow_stack_driver_start(vlib_main_t *main,u64 generation)
 static void product_vpn_uid_resolver_start(u64 generation) { assert(generation); }
 static void product_network_snapshot_start(u64 generation) { assert(generation);++snapshot_starts; }
 static clib_error_t *tun_control_accept(clib_file_t *file) { (void)file;return 0; }
+static clib_error_t *tun_read_ready(clib_file_t *file);
 static u32 clib_file_add(void *main,clib_file_t *file) {
-  assert(main==&file_main && file->file_descriptor==27 && !file->polling_thread_index);
-  assert(file->read_function==tun_control_accept && file->description);return ++listener_adds;
+  assert(main==&file_main && file->description);
+  if (file->read_function == tun_control_accept) {
+    assert(file->file_descriptor==27 && !file->polling_thread_index);
+    return ++listener_adds;
+  }
+  assert(file->read_function == tun_read_ready);
+  subscription.file_descriptor = file->file_descriptor;
+  subscription.polling_thread_index = file->polling_thread_index;
+  return 100U + (++tun_file_adds);
 }
 '''
 
@@ -940,8 +994,74 @@ static void adaptive_chunks(void) {
     printf("PASS %u-packet bursts: unused legacy=%u adaptive=%u\n",n,waste[0],waste[1]);
   }
 }
+static void reattach_unknown(void) {
+  /* C-P0-3: hot TUN reattach swaps fd/epoll under barrier without tearing down VPP,
+   * clears draining from old-fd EOF, updates snapshot_interface, rejects invalid states,
+   * and continues reading packets on the new fd with zero leaks. */
+  reset(64, 2);
+  tun.framing = RAW_IP;
+  tun.snapshot_interface = 9;
+  expected_snapshot_ifindex = 9;
+  subscription.file_descriptor = 19;
+  callback();
+  audit(2, 2);
+  /* Simulate Android VpnService.Builder.establish() tearing down old tun0 -> EOF sets draining + TUN_PAUSE_STOP. */
+  fail_read_at = 2; read_eof = 1; read_error = EIO;
+  callback();
+  assert(tun.draining == 1 && tun.lanes[0].read_paused == TUN_PAUSE_STOP);
+  /* Reject negative/invalid fd without mutating existing lane. */
+  int bad_fd = 99;
+  fake_ioctl_reject_fd = bad_fd;
+  assert(!tun_reattach(&bad_fd));
+  assert(tun.lanes[0].tun_fd == 19 && tun.draining == 1);
+  fake_ioctl_reject_fd = -1;
+  /* Reject active writers, stop_started, graph_quiesced, non-RAW_IP. */
+  int new_fd = 29;
+  results[0].active_writers = 1;
+  assert(!tun_reattach(&new_fd));
+  results[0].active_writers = 0;
+  tun.stop_started = 1;
+  assert(!tun_reattach(&new_fd));
+  tun.stop_started = 0;
+  tun.graph_quiesced = 1;
+  assert(!tun_reattach(&new_fd));
+  tun.graph_quiesced = 0;
+  tun.framing = LINUX_VNET_HDR;
+  assert(!tun_reattach(&new_fd));
+  tun.framing = RAW_IP;
+  /* Happy path: swap fd 19 -> fd 29 on tun1 (ifindex 11), restore active reads, clear draining. */
+  clib_file_del_calls = 0;
+  tun_file_adds = 0;
+  u32 old_file_index = tun.lanes[0].tun_file;
+  assert(tun_reattach(&new_fd));
+  assert(clib_file_del_calls == 1 && clib_file_del_last_index == old_file_index);
+  assert(tun_file_adds == 1 && tun.lanes[0].tun_fd == 29 && tun.lanes[0].tun_file == 101U);
+  assert(!tun.draining && tun.lanes[0].read_paused == TUN_READ_ACTIVE);
+  assert(tun.snapshot_interface == 11U && subscription.file_descriptor == 29);
+  /* Old fd is rejected by tun_read_ready; new fd (subscription) delivers packets cleanly. */
+  clib_file_t stale_file = {.file_descriptor = 19};
+  assert(tun_read_ready(&stale_file) != 0);
+  expected_snapshot_ifindex = 11U;
+  fail_read_at = UINT32_MAX; read_eof = 0; input_count = 5;
+  assert(!tun_read_ready(&subscription));
+  audit(5, 5);
+  /* Reattach while paused in TUN_PAUSE_PRIMARY_PRESSURE (credits exhausted) preserves pause state cleanly. */
+  product_packet_graph_main.handoff_credits[0].value = 0;
+  product_packet_graph_main.handoff_credits[1].value = 0;
+  tun_pause_reads(&vm, &tun.lanes[0], TUN_PAUSE_PRIMARY_PRESSURE);
+  assert(tun.lanes[0].read_paused == TUN_PAUSE_PRIMARY_PRESSURE);
+  int third_fd = 19;
+  assert(tun_reattach(&third_fd));
+  assert(tun.lanes[0].tun_fd == 19 && tun.lanes[0].read_paused == TUN_PAUSE_PRIMARY_PRESSURE);
+  /* Balance pauses/adds counter cleanly by deleting the paused file before returning. */
+  tun_delete_read_file(&tun.lanes[0]);
+  expected_snapshot_ifindex = 9;
+  subscription.file_descriptor = 19;
+  puts("PASS TUN hot reattach (command 7): EOF recovery, invalid/state guards, pause preservation, new-fd capture");
+}
 int main(void) {
   generation_defaults();
+  reattach_unknown();
   cached_probes();
   adaptive_chunks();
   reset(64,128); tun.admit_hold=1; tun.admit_hold_limit=64;
@@ -1100,6 +1220,8 @@ for field in ("pause_pending_full", "pause_next_slot_busy", "pause_native_buffer
               "pause_primary_pressure", "resume_original_freed", "resume_return_freed",
               "resume_buffer_retry", "resume_credit_available", "resume_without_progress"):
     assert f"{field}=%llu" in function("tun_status")
+assert "TUN_CONTROL_REATTACH_UNKNOWN 7U" in source
+assert "command == TUN_CONTROL_REATTACH_UNKNOWN" in source
 
 
 if __name__ == "__main__":
@@ -1109,6 +1231,7 @@ if __name__ == "__main__":
                   + function("tun_capture_cache_drain") + function("tun_return_cache_drain")
                   + function("tun_exit")
                   + function("tun_submit_captured") + function("tun_read_ready")
+                  + function("tun_validate_fds") + function("tun_totals") + function("tun_reattach")
                   + function("tun_capture_batch_cli") + function("product_vpn_tun_start") + suffix,
                   sources={"tun_source": source, "tun_header": tun_header,
                            "driver_source": driver, "graph_source": graph})

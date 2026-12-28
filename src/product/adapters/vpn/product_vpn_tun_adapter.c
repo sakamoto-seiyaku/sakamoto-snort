@@ -73,6 +73,7 @@ static inline u64 tun_capture_ticks(void)
 #define TUN_CONTROL_ATTACH_UNKNOWN 4U
 #define TUN_CONTROL_UID_BROKER 5U
 #define TUN_CONTROL_ATTACH_LINUX_VNET 6U
+#define TUN_CONTROL_REATTACH_UNKNOWN 7U
 
 typedef struct { u32 file; int fd; } tun_control_t;
 /* Producer-private counters and token sequence. Each credited in-flight
@@ -596,6 +597,7 @@ u64 product_vpn_tun_captured (void) {
   for (u32 i = 0; i < tun.queues; ++i) total += tun.lanes[i].captured;
   return total;
 }
+
 int product_vpn_tun_product_ready (void) {
   return product_vpn_tun_product_mode () && tun.enabled && tun.lanes[0].tun_fd >= 0 &&
     !__atomic_load_n (&tun.draining, __ATOMIC_ACQUIRE) &&
@@ -1931,16 +1933,9 @@ VLIB_REGISTER_NODE(product_vpn_tun_tail_node) = {
   .state = VLIB_NODE_STATE_INTERRUPT,
 };
 
-static int tun_attach(int *fds, tun_framing_t framing
-#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
-                      , u32 uid, int uid_known
-#endif
-                      )
+static int tun_validate_fds(int *fds, tun_framing_t framing,
+                            char name[IFNAMSIZ], u32 *offload_caps_out)
 {
-  if (tun.lanes[0].tun_fd >= 0 || __atomic_load_n(&tun.draining, __ATOMIC_ACQUIRE)
-      || (product_vpn_flow_stack_driver_enabled() && !product_vpn_flow_stack_driver_ready()))
-    return 0;
-  char name[IFNAMSIZ];
   unsigned expected = IFF_TUN | IFF_NO_PI | (tun.mq ? IFF_MULTI_QUEUE : 0)
                     | (framing == LINUX_VNET_HDR ? IFF_VNET_HDR : 0);
   u32 negotiated_offload_caps = framing == LINUX_VNET_HDR ? PRODUCT_VNET_CAP_ALL : 0U;
@@ -1951,8 +1946,8 @@ static int tun_attach(int *fds, tun_framing_t framing
         (interface.ifr_flags & (IFF_TUN | IFF_TAP | IFF_NO_PI | IFF_VNET_HDR |
                                 IFF_MULTI_QUEUE | IFF_DETACH_QUEUE)) != expected)
       return 0;
-    if (!i) memcpy(name, interface.ifr_name, sizeof(name));
-    else if (strncmp(name, interface.ifr_name, sizeof(name))) return 0;
+    if (!i) memcpy(name, interface.ifr_name, IFNAMSIZ);
+    else if (strncmp(name, interface.ifr_name, IFNAMSIZ)) return 0;
     if (framing == LINUX_VNET_HDR) {
 #if defined(__linux__) && !defined(__ANDROID__)
       int size = 0, little = 1;
@@ -2011,6 +2006,23 @@ static int tun_attach(int *fds, tun_framing_t framing
     }
     if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) || fcntl(fd, F_SETFD, FD_CLOEXEC)) return 0;
   }
+  if (offload_caps_out) *offload_caps_out = negotiated_offload_caps;
+  return 1;
+}
+
+static int tun_attach(int *fds, tun_framing_t framing
+#if SAKAMOTO_PRODUCT_ENABLE_TEST_FAULTS
+                      , u32 uid, int uid_known
+#endif
+                      )
+{
+  if (tun.lanes[0].tun_fd >= 0 || __atomic_load_n(&tun.draining, __ATOMIC_ACQUIRE)
+      || (product_vpn_flow_stack_driver_enabled() && !product_vpn_flow_stack_driver_ready()))
+    return 0;
+  char name[IFNAMSIZ];
+  u32 negotiated_offload_caps = 0U;
+  if (!tun_validate_fds(fds, framing, name, &negotiated_offload_caps))
+    return 0;
   tun.snapshot_interface = if_nametoindex(name);
   tun.framing = framing;
   tun.vnet_offload_caps = negotiated_offload_caps;
@@ -2076,6 +2088,60 @@ static tun_result_t tun_totals(void)
     if (r->tun_write_max > total.tun_write_max) total.tun_write_max = r->tun_write_max;
   }
   return total;
+}
+
+/* Hot-swap the live RAW_IP TUN descriptor(s) under VPP worker barrier (e.g.
+ * Android underlay/DNS switch re-establishing VpnService TUN) without tearing
+ * down the VPP process, brokers, or active control IPC session. */
+static int tun_reattach(int *fds)
+{
+  if (tun.stop_started || tun.graph_quiesced || tun.lanes[0].tun_fd < 0
+      || tun.framing != RAW_IP || tun_totals().active_writers != 0)
+    return 0;
+  char name[IFNAMSIZ];
+  u32 negotiated_offload_caps = 0U;
+  if (!tun_validate_fds(fds, RAW_IP, name, &negotiated_offload_caps))
+    return 0;
+  __atomic_store_n(&tun.draining, 0, __ATOMIC_RELEASE);
+  tun.snapshot_interface = if_nametoindex(name);
+  for (u32 i = 0; i < tun.queues; ++i) {
+    tun_lane_t *lane = &tun.lanes[i];
+    int old_fd = lane->tun_fd;
+    u32 old_file = lane->tun_file;
+    tun_pause_t prior_pause = lane->read_paused;
+    /* clib_file_del_by_index unregisters epoll and closes old_fd. */
+    tun_delete_read_file(lane);
+    if (old_file == ~0U && old_fd >= 0) close(old_fd);
+    lane->tun_fd = fds[i];
+    clib_file_t file = {0};
+    file.read_function = tun_read_ready;
+    file.polling_thread_index = vlib_get_worker_thread_index(lane->origin_worker);
+    file.file_descriptor = lane->tun_fd;
+    file.description = format(0, "sakamoto-product-tun-%u%c", i, 0);
+    lane->tun_file = clib_file_add(&file_main, &file);
+    lane->tun_clib_file = clib_file_get(&file_main, lane->tun_file);
+    lane->rx.remaining = 0;
+    if (lane->capture.count >= TUN_PENDING) {
+      if (lane->tun_clib_file)
+        file_main.file_update(lane->tun_clib_file, UNIX_FILE_UPDATE_DELETE);
+      lane->read_paused = TUN_PAUSE_PENDING_FULL;
+      __atomic_store_n(&lane->read_paused_atomic, (u32)TUN_PAUSE_PENDING_FULL, __ATOMIC_RELEASE);
+    } else if (prior_pause == TUN_PAUSE_NATIVE_BUFFER
+               || prior_pause == TUN_PAUSE_PRIMARY_PRESSURE) {
+      if (lane->tun_clib_file)
+        file_main.file_update(lane->tun_clib_file, UNIX_FILE_UPDATE_DELETE);
+      lane->read_paused = prior_pause;
+      __atomic_store_n(&lane->read_paused_atomic, (u32)prior_pause, __ATOMIC_RELEASE);
+    } else {
+      lane->read_paused = TUN_READ_ACTIVE;
+      __atomic_store_n(&lane->read_paused_atomic, (u32)TUN_READ_ACTIVE, __ATOMIC_RELEASE);
+    }
+    fprintf(stderr,
+            "s213 event=reattach generation=%llu old_fd=%d new_fd=%d interface=%s origin_thread=%u queue=%u\n",
+            (unsigned long long)tun.generation, old_fd, lane->tun_fd, name,
+            file.polling_thread_index, i);
+  }
+  return 1;
 }
 
 static int tun_stop (void) {
@@ -2192,6 +2258,9 @@ static clib_error_t *tun_control_read (clib_file_t *file) {
            , uid, command == TUN_CONTROL_ATTACH
 #endif
            )) {
+      n_fds = 0; result = 0;
+    } else if (command == TUN_CONTROL_REATTACH_UNKNOWN && n_fds == tun.queues
+               && uid != UINT32_MAX && tun_reattach(fds)) {
       n_fds = 0; result = 0;
     } else if (command == TUN_CONTROL_STOP && n_fds == 0) result = tun_stop ();
     else if (command == TUN_CONTROL_BROKER && n_fds == 0) {

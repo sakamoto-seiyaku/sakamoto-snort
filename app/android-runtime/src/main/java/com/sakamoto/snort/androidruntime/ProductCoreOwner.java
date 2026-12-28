@@ -57,10 +57,12 @@ public final class ProductCoreOwner {
         public final OwnerRecord owner;
         public final boolean identityMatches;
         public final ProcessState processState;
+        public final boolean rootAuthorizationRequired;
         public final String detail;
 
         private ProfileFact(RuntimeProfile profile, boolean present, OwnerRecord owner,
-                            boolean identityMatches, ProcessState processState, String detail) {
+                            boolean identityMatches, ProcessState processState,
+                            boolean rootAuthorizationRequired, String detail) {
             if (profile == null) {
                 throw new IllegalArgumentException("Product Core profile is required");
             }
@@ -69,11 +71,12 @@ public final class ProductCoreOwner {
             this.owner = owner;
             this.identityMatches = identityMatches;
             this.processState = processState;
+            this.rootAuthorizationRequired = rootAuthorizationRequired;
             this.detail = value(detail);
         }
 
         public static ProfileFact absent(RuntimeProfile profile) {
-            return new ProfileFact(profile, false, null, false, ProcessState.GONE,
+            return new ProfileFact(profile, false, null, false, ProcessState.GONE, false,
                     "profile is absent");
         }
 
@@ -81,7 +84,7 @@ public final class ProductCoreOwner {
             if (owner == null) {
                 throw new IllegalArgumentException("exact gone owner is required");
             }
-            return new ProfileFact(profile, true, owner, true, ProcessState.GONE,
+            return new ProfileFact(profile, true, owner, true, ProcessState.GONE, false,
                     "exact owner is proven gone");
         }
 
@@ -89,21 +92,30 @@ public final class ProductCoreOwner {
             if (owner == null) {
                 throw new IllegalArgumentException("live owner is required");
             }
-            return new ProfileFact(profile, true, owner, true, ProcessState.LIVE,
+            return new ProfileFact(profile, true, owner, true, ProcessState.LIVE, false,
                     "exact owner is live");
         }
 
         public static ProfileFact repairable(RuntimeProfile profile, String detail) {
-            return new ProfileFact(profile, true, null, true, ProcessState.GONE, detail);
+            return new ProfileFact(profile, true, null, true, ProcessState.GONE, false, detail);
         }
 
         public static ProfileFact unknown(RuntimeProfile profile, String detail) {
-            return new ProfileFact(profile, true, null, false, ProcessState.UNKNOWN, detail);
+            return new ProfileFact(profile, true, null, false, ProcessState.UNKNOWN, false, detail);
         }
 
         public static ProfileFact unknown(RuntimeProfile profile, OwnerRecord owner,
                                           String detail) {
-            return new ProfileFact(profile, true, owner, false, ProcessState.UNKNOWN, detail);
+            return new ProfileFact(profile, true, owner, false, ProcessState.UNKNOWN, false, detail);
+        }
+
+        public static ProfileFact rootAuthorizationRequired(RuntimeProfile profile, String detail) {
+            return new ProfileFact(profile, true, null, false, ProcessState.UNKNOWN, true, detail);
+        }
+
+        public static ProfileFact rootAuthorizationRequired(RuntimeProfile profile,
+                                                            OwnerRecord owner, String detail) {
+            return new ProfileFact(profile, true, owner, false, ProcessState.UNKNOWN, true, detail);
         }
 
         public boolean isLive() {
@@ -133,16 +145,22 @@ public final class ProductCoreOwner {
 
         private GlobalDecision(Action action, RuntimeProfile selectedProfile,
                                ProfileFact root, ProfileFact vpn,
-                               boolean cleanRoot, boolean cleanVpn, String detail) {
+                               boolean cleanRoot, boolean cleanVpn,
+                               boolean rootAuthorizationRequired, String detail) {
             this.action = action;
             this.selectedProfile = selectedProfile;
             this.root = root;
             this.vpn = vpn;
             this.cleanRoot = cleanRoot;
             this.cleanVpn = cleanVpn;
+            boolean rootAuthBlocked = rootAuthorizationRequired
+                    || (root != null && root.rootAuthorizationRequired);
             this.errorCode = action == Action.BLOCK_LIVE
                     ? "product_core_owner_live"
-                    : action == Action.BLOCK_UNKNOWN ? "product_core_owner_unverified" : "";
+                    : action == Action.BLOCK_UNKNOWN
+                            ? (rootAuthBlocked ? "root_authorization_required"
+                                    : "product_core_owner_unverified")
+                            : "";
             this.detail = value(detail);
         }
 
@@ -472,6 +490,17 @@ public final class ProductCoreOwner {
                                                        ProfileFact vpn,
                                                        boolean processHandleLive,
                                                        ProcessState globalProcessState) {
+        return decideGlobalForStart(selected, root, vpn, processHandleLive,
+                globalProcessState, false);
+    }
+
+    /** Audit both existing profiles, surfacing root authorization unavailability accurately. */
+    public static GlobalDecision decideGlobalForStart(RuntimeProfile selected,
+                                                       ProfileFact root,
+                                                       ProfileFact vpn,
+                                                       boolean processHandleLive,
+                                                       ProcessState globalProcessState,
+                                                       boolean rootAuthorizationRequired) {
         RuntimeProfile chosen = selected == null ? RuntimeProfile.ROOT : selected;
         ProfileFact safeRoot = root == null
                 ? ProfileFact.unknown(RuntimeProfile.ROOT, "ROOT audit is missing") : root;
@@ -480,27 +509,32 @@ public final class ProductCoreOwner {
         if (processHandleLive || globalProcessState == ProcessState.LIVE
                 || safeRoot.isLive() || safeVpn.isLive()) {
             return new GlobalDecision(Action.BLOCK_LIVE, chosen, safeRoot, safeVpn,
-                    false, false, "a Product Core owner is live in ROOT, VPN, or unregistered VPP");
+                    false, false, false,
+                    "a Product Core owner is live in ROOT, VPN, or unregistered VPP");
         }
         if (globalProcessState == null || globalProcessState == ProcessState.UNKNOWN
                 || safeRoot.isUnknown() || safeVpn.isUnknown()) {
+            boolean rootAuthBlocked = rootAuthorizationRequired || safeRoot.rootAuthorizationRequired;
             return new GlobalDecision(Action.BLOCK_UNKNOWN, chosen, safeRoot, safeVpn,
-                    false, false, "Product Core global executable or profile ownership could not be verified");
+                    false, false, rootAuthBlocked,
+                    rootAuthBlocked
+                            ? "KernelSU/root authorization is required to verify ROOT Product Core ownership"
+                            : "Product Core global executable or profile ownership could not be verified");
         }
         ProfileFact selectedFact = chosen == RuntimeProfile.VPN ? safeVpn : safeRoot;
         boolean cleanRoot = safeRoot.isGone();
         boolean cleanVpn = safeVpn.isGone();
         if (cleanRoot || cleanVpn) {
             return new GlobalDecision(Action.CLEAN_THEN_START, chosen, safeRoot, safeVpn,
-                    cleanRoot, cleanVpn,
+                    cleanRoot, cleanVpn, false,
                     "all existing Product Core owners are proven gone; exact profiles may be cleaned");
         }
         if (!selectedFact.present) {
             return new GlobalDecision(Action.FRESH_START, chosen, safeRoot, safeVpn,
-                    false, false, "selected Product Core profile is absent");
+                    false, false, false, "selected Product Core profile is absent");
         }
         return new GlobalDecision(Action.BLOCK_UNKNOWN, chosen, safeRoot, safeVpn,
-                false, false, "selected Product Core profile has no clean decision");
+                false, false, false, "selected Product Core profile has no clean decision");
     }
 
     /** Convert the bounded shell audit output into a conservative process state. */

@@ -38,6 +38,7 @@ public final class ApplicationCatalogSnapshotTest {
         testSingleFlightDeduplication();
         testTimeoutBackgroundWritebackAvoidsLivelock();
         testInvalidationSeqDropsStaleInFlightWriteback();
+        testWarmUpConcurrentInvalidateNeverReusesStaleInFlight();
         testCloseDegradesGracefullyWithoutThrowing();
         testSurrogateSafeTruncationAndRevisionParity();
         testCrossLanguageFnv1aGoldenVectorsAndAndroidAppSubjects();
@@ -228,14 +229,61 @@ public final class ApplicationCatalogSnapshotTest {
             snap.invalidate();
             firstRelease.countDown();
             String r1 = f1.get(3, TimeUnit.SECONDS);
-            check(r1.contains("com.example.old"), r1);
-            // Because invalidationSeq advanced during load 1, cache MUST remain invalidated
-            // and the next query MUST trigger load 2 ("com.example.fresh").
+            // Because invalidationSeq advanced during load 1, queryControlResponse
+            // automatically re-fetches load 2 and returns the strictly newer snapshot.
+            check(r1.contains("com.example.fresh") && !r1.contains("com.example.old")
+                            && r1.contains("\"stale\":false"),
+                    "caller must receive fresh post-invalidation snapshot: " + r1);
             String r2 = utf8(snap.queryControlResponse(false));
-            check(calls.get() == 2 && r2.contains("com.example.fresh") && !r2.contains("com.example.old"),
+            check(calls.get() == 2 && r2.contains("com.example.fresh") && !r2.contains("com.example.old")
+                            && r2.contains("\"source\":\"cache\""),
                     "invalidationSeq must prevent stale writeback: calls=" + calls.get() + " r2=" + r2);
         } finally {
             callers.shutdownNow();
+            snap.close();
+        }
+    }
+
+    private static void testWarmUpConcurrentInvalidateNeverReusesStaleInFlight() throws Exception {
+        AtomicInteger calls = new AtomicInteger(0);
+        CountDownLatch warmEntered = new CountDownLatch(1);
+        CountDownLatch releaseWarm = new CountDownLatch(1);
+        AtomicLong mono = new AtomicLong(25_000L);
+        ApplicationCatalogSnapshot.Clock clock = new ApplicationCatalogSnapshot.Clock() {
+            @Override public long monotonicMillis() { return mono.get(); }
+            @Override public long wallMicros() { return 1_700_000_000_000_000L; }
+        };
+        ApplicationCatalogSnapshot snap = new ApplicationCatalogSnapshot(
+                () -> {
+                    int n = calls.incrementAndGet();
+                    if (n == 1) {
+                        warmEntered.countDown();
+                        try {
+                            releaseWarm.await(2, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return Collections.singletonList(entry(10401, "com.example.v1", "V1"));
+                    }
+                    return Collections.singletonList(entry(10402, "com.example.v2", "V2"));
+                },
+                clock, 60_000L, 2_000L, 128);
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            snap.warmUp();
+            check(warmEntered.await(2, TimeUnit.SECONDS), "warmUp entered provider");
+            // Package broadcast arrives while warmUp scan is in flight!
+            snap.invalidate();
+            Future<String> forced = caller.submit(() -> utf8(snap.queryControlResponse(true)));
+            Thread.sleep(40L);
+            releaseWarm.countDown();
+            String reply = forced.get(3, TimeUnit.SECONDS);
+            check(calls.get() == 2, "must run a second fresh load after invalidation, got " + calls.get());
+            check(reply.contains("com.example.v2") && !reply.contains("com.example.v1")
+                            && reply.contains("\"stale\":false"),
+                    "forceRefresh MUST NOT reuse pre-invalidation warmUp Future: " + reply);
+        } finally {
+            caller.shutdownNow();
             snap.close();
         }
     }

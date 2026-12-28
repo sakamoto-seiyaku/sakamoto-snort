@@ -31,15 +31,87 @@ final class ProductRuntimeOwnership {
     private static final String PRODUCT_MANIFEST_ASSET = "product-stage.properties";
     private static final String PRODUCT_CORE_GENERATION_STATE =
             "product-state/product-core-generation.properties";
-    private final Context context;
+    interface Environment {
+        boolean isRootAvailable();
+        CommandResult runCommand(String command, RuntimeProfile profile);
+        String myUidString();
+        File filesDir();
+        File installedVpp() throws IOException;
+        Properties readProductManifest() throws IOException;
+    }
+
+    static final class CommandResult {
+        final int status;
+        final String output;
+
+        CommandResult(int status, String output) {
+            this.status = status;
+            this.output = output == null ? "" : output;
+        }
+    }
+
+    private static final class ProcessAuditResult {
+        final ProductCoreOwner.ProcessState state;
+        final boolean rootAuthRequired;
+
+        ProcessAuditResult(ProductCoreOwner.ProcessState state, boolean rootAuthRequired) {
+            this.state = state;
+            this.rootAuthRequired = rootAuthRequired;
+        }
+    }
+
+    private enum StopTargetStatus {
+        OK,
+        UNKNOWN,
+        ROOT_AUTH_REQUIRED
+    }
+
+    private final Environment env;
     private final RootNfqueueFirewallController firewall;
     private final Consumer<String> log;
 
     ProductRuntimeOwnership(Context context, RootNfqueueFirewallController firewall,
                             Consumer<String> log) {
-        this.context = context;
+        this(new AndroidEnvironment(context), firewall, log);
+    }
+
+    ProductRuntimeOwnership(Environment env, RootNfqueueFirewallController firewall,
+                            Consumer<String> log) {
+        this.env = env;
         this.firewall = firewall;
-        this.log = log;
+        this.log = log == null ? ignored -> {} : log;
+    }
+
+    private static final class AndroidEnvironment implements Environment {
+        private final Context context;
+
+        AndroidEnvironment(Context context) {
+            this.context = context;
+        }
+
+        @Override public boolean isRootAvailable() { return rootCommandAvailable(); }
+        @Override public String myUidString() { return Integer.toString(android.os.Process.myUid()); }
+        @Override public File filesDir() { return context.getFilesDir(); }
+
+        @Override
+        public File installedVpp() throws IOException {
+            File nativeDir = new File(context.getApplicationInfo().nativeLibraryDir).getCanonicalFile();
+            return new File(nativeDir, VPP_BINARY).getCanonicalFile();
+        }
+
+        @Override
+        public Properties readProductManifest() throws IOException {
+            Properties properties = new Properties();
+            try (InputStream input = context.getAssets().open(PRODUCT_MANIFEST_ASSET)) {
+                properties.load(input);
+            }
+            return properties;
+        }
+
+        @Override
+        public CommandResult runCommand(String command, RuntimeProfile profile) {
+            return runSystemProductCoreCommandResult(command, profile);
+        }
     }
 
     boolean terminateProductCoreOwnerProcess(ProductCoreOwner.GlobalDecision decision,
@@ -117,16 +189,6 @@ final class ProductRuntimeOwnership {
         }
     }
 
-    private static final class CommandResult {
-        final int status;
-        final String output;
-
-        CommandResult(int status, String output) {
-            this.status = status;
-            this.output = output == null ? "" : output;
-        }
-    }
-
     StopFailure stopResidue(RuntimeProfile activeProfile, BooleanSupplier superseded, boolean cleanupFault) {
         ProductCoreOwner.GlobalDecision ownerDecision = auditProductCoreOwnerForStop(activeProfile);
         if (ownerDecision.action == ProductCoreOwner.Action.BLOCK_UNKNOWN) {
@@ -153,8 +215,10 @@ final class ProductRuntimeOwnership {
         }
         if ((activeProfile == null || activeProfile == RuntimeProfile.ROOT
                 || ownerDecision.shouldClean(RuntimeProfile.ROOT))
-                && !firewall.productRootNfqueueResidueClean()) {
-            return new StopFailure("cleanup_failed", "Root NFQUEUE hook/queue residue could not be removed");
+                && (firewall == null || !firewall.productRootNfqueueResidueClean())) {
+            return new StopFailure(
+                    !env.isRootAvailable() ? "root_authorization_required" : "cleanup_failed",
+                    "Root NFQUEUE hook/queue residue could not be removed");
         }
         if (!cleanProductCoreResidue(ownerDecision)) {
             return new StopFailure("cleanup_failed", "exact Product Core owner profile cleanup failed");
@@ -168,28 +232,33 @@ final class ProductRuntimeOwnership {
     }
 
     Properties readProductManifest() throws IOException {
-        Properties properties = new Properties();
-        try (InputStream input = context.getAssets().open(PRODUCT_MANIFEST_ASSET)) {
-            properties.load(input);
-        }
-        return properties;
+        return env.readProductManifest();
     }
 
     /**
      * Audit the two fixed app-owned Product Core profiles before START/STOP
      * can replace or remove residue. A missing record or unreadable process
      * scan is unknown; only exact records plus zero-owner scans are cleanable.
+     *
+     * <p>When {@code selected == VPN} and the device has neither root command
+     * availability nor any on-disk ROOT profile residue, skip privileged
+     * {@code su} auditing and inspect only the app's own sandbox UID so
+     * rootless devices are never blocked by {@code ROOT_COMMAND_UNAVAILABLE}.</p>
      */
     ProductCoreOwner.GlobalDecision auditProductCoreOwners(
             RuntimeProfile selected, String artifactId, String revision, File vpp,
             boolean processHandleLive) throws IOException {
-        ProductCoreOwner.ProcessState globalProcessState = auditGlobalProductCoreProcess(vpp);
+        boolean skipRootGlobalScan = selected == RuntimeProfile.VPN
+                && !profileDirectory(RuntimeProfile.ROOT).exists()
+                && !env.isRootAvailable();
+        ProcessAuditResult globalProcess = auditGlobalProductCoreProcess(vpp, skipRootGlobalScan);
         ProductCoreOwner.ProfileFact root = auditProductCoreProfile(
                 RuntimeProfile.ROOT, artifactId, revision, vpp);
         ProductCoreOwner.ProfileFact vpn = auditProductCoreProfile(
                 RuntimeProfile.VPN, artifactId, revision, vpp);
         return ProductCoreOwner.decideGlobalForStart(
-                selected, root, vpn, processHandleLive, globalProcessState);
+                selected, root, vpn, processHandleLive, globalProcess.state,
+                globalProcess.rootAuthRequired || root.rootAuthorizationRequired);
     }
 
     private ProductCoreOwner.ProfileFact auditProductCoreProfile(
@@ -225,12 +294,16 @@ final class ProductRuntimeOwnership {
             return ProductCoreOwner.ProfileFact.unknown(profile, owner,
                     "Product Core owner identity does not match this installation");
         }
-        ProductCoreOwner.ProcessState processState = auditProductCoreProcess(owner, vpp);
-        if (processState == ProductCoreOwner.ProcessState.LIVE) {
+        ProcessAuditResult processAudit = auditProductCoreProcessResult(owner, vpp);
+        if (processAudit.state == ProductCoreOwner.ProcessState.LIVE) {
             return ProductCoreOwner.ProfileFact.live(profile, owner);
         }
-        if (processState == ProductCoreOwner.ProcessState.GONE) {
+        if (processAudit.state == ProductCoreOwner.ProcessState.GONE) {
             return ProductCoreOwner.ProfileFact.exactGone(profile, owner);
+        }
+        if (processAudit.rootAuthRequired) {
+            return ProductCoreOwner.ProfileFact.rootAuthorizationRequired(profile, owner,
+                    "KernelSU/root authorization is required to verify ROOT Product Core owner");
         }
         return ProductCoreOwner.ProfileFact.unknown(profile, owner,
                 "Product Core owner process state could not be verified");
@@ -311,7 +384,7 @@ final class ProductRuntimeOwnership {
             throws IOException {
         long highest = Math.max(generation,
                 ownerDecision == null ? 0L : ownerDecision.highestGeneration());
-        File state = new File(context.getFilesDir(), PRODUCT_CORE_GENERATION_STATE);
+        File state = new File(env.filesDir(), PRODUCT_CORE_GENERATION_STATE);
         if (state.isFile()) {
             Properties values = new Properties();
             try (InputStream input = new FileInputStream(state)) {
@@ -340,18 +413,33 @@ final class ProductRuntimeOwnership {
         return next;
     }
 
+    private boolean isRootAuthFailure(RuntimeProfile profile, CommandResult result) {
+        if (profile != RuntimeProfile.ROOT) return false;
+        return result.status == ROOT_COMMAND_UNAVAILABLE
+                || (result.status != 0 && result.output.contains("PRODUCT_OWNER_AUDIT_ERROR=root"))
+                || (result.status != 0 && !env.isRootAvailable());
+    }
+
     private ProductCoreOwner.ProcessState auditProductCoreProcess(
+            ProductCoreOwner.OwnerRecord owner, File vpp) {
+        return auditProductCoreProcessResult(owner, vpp).state;
+    }
+
+    private ProcessAuditResult auditProductCoreProcessResult(
             ProductCoreOwner.OwnerRecord owner, File vpp) {
         try {
             CommandResult result = runProductCoreCommandResult(
                     ProductCoreOwner.buildProcessAuditCommand(owner, vpp.getPath(),
-                            owner.profile == RuntimeProfile.ROOT ? "0"
-                                    : Integer.toString(android.os.Process.myUid())),
+                            expectedUid(owner.profile)),
                     owner.profile);
-            return ProductCoreOwner.processState(result.status, result.output);
+            ProductCoreOwner.ProcessState state =
+                    ProductCoreOwner.processState(result.status, result.output);
+            boolean rootAuth = state == ProductCoreOwner.ProcessState.UNKNOWN
+                    && isRootAuthFailure(owner.profile, result);
+            return new ProcessAuditResult(state, rootAuth);
         } catch (RuntimeException error) {
             log.accept("product_core_owner_audit=unknown " + messageOf(error));
-            return ProductCoreOwner.ProcessState.UNKNOWN;
+            return new ProcessAuditResult(ProductCoreOwner.ProcessState.UNKNOWN, false);
         }
     }
 
@@ -359,8 +447,7 @@ final class ProductRuntimeOwnership {
         try {
             CommandResult result = runProductCoreCommandResult(
                     ProductCoreOwner.buildProcessAuditCommand(owner, vpp.getPath(),
-                            owner.profile == RuntimeProfile.ROOT ? "0"
-                                    : Integer.toString(android.os.Process.myUid())),
+                            expectedUid(owner.profile)),
                     owner.profile);
             return ProductCoreOwner.processPid(result.status, result.output);
         } catch (RuntimeException error) {
@@ -370,28 +457,37 @@ final class ProductRuntimeOwnership {
     }
 
     /** Catch an unregistered VPP in either mutually-exclusive runtime identity. */
-    private ProductCoreOwner.ProcessState auditGlobalProductCoreProcess(File vpp) {
+    private ProcessAuditResult auditGlobalProductCoreProcess(File vpp, boolean skipRootScan) {
         try {
-            CommandResult rootResult = runProductCoreCommandResult(
-                    ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(),
-                            "0"), RuntimeProfile.ROOT);
-            ProductCoreOwner.ProcessState root = ProductCoreOwner.processState(
-                    rootResult.status, rootResult.output);
-            if (root != ProductCoreOwner.ProcessState.GONE) {
-                return root;
+            if (!skipRootScan) {
+                CommandResult rootResult = runProductCoreCommandResult(
+                        ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(),
+                                "0"), RuntimeProfile.ROOT);
+                ProductCoreOwner.ProcessState root = ProductCoreOwner.processState(
+                        rootResult.status, rootResult.output);
+                if (root != ProductCoreOwner.ProcessState.GONE) {
+                    boolean rootAuth = root == ProductCoreOwner.ProcessState.UNKNOWN
+                            && isRootAuthFailure(RuntimeProfile.ROOT, rootResult);
+                    return new ProcessAuditResult(root, rootAuth);
+                }
             }
             CommandResult vpnResult = runProductCoreCommandResult(
                     ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(),
-                            Integer.toString(android.os.Process.myUid())), RuntimeProfile.VPN);
-            return ProductCoreOwner.processState(vpnResult.status, vpnResult.output);
+                            env.myUidString()), RuntimeProfile.VPN);
+            return new ProcessAuditResult(
+                    ProductCoreOwner.processState(vpnResult.status, vpnResult.output), false);
         } catch (RuntimeException error) {
             log.accept("product_core_global_owner_audit=unknown " + messageOf(error));
-            return ProductCoreOwner.ProcessState.UNKNOWN;
+            return new ProcessAuditResult(ProductCoreOwner.ProcessState.UNKNOWN, false);
         }
     }
 
+    private CommandResult runProductCoreCommandResult(String command, RuntimeProfile profile) {
+        return env.runCommand(command, profile);
+    }
+
     /** Root owner inspection uses the same bounded privileged runner as launch/cleanup. */
-    private CommandResult runProductCoreCommandResult(
+    private static CommandResult runSystemProductCoreCommandResult(
             String command, RuntimeProfile profile) {
         Process process = null;
         ByteArrayOutputStream output = new ByteArrayOutputStream();
@@ -440,19 +536,27 @@ final class ProductRuntimeOwnership {
             File vpp = installedVpp();
             ProductCoreOwner.ProfileFact root = auditProductCoreProfile(RuntimeProfile.ROOT, artifactId, revision, vpp);
             ProductCoreOwner.ProfileFact vpn = auditProductCoreProfile(RuntimeProfile.VPN, artifactId, revision, vpp);
-            if (!verifiedStopTarget(vpp, root) || !verifiedStopTarget(vpp, vpn)) {
-                throw new IOException("a live executable has no verified Product Core owner");
+            StopTargetStatus rootStatus = verifyStopTarget(vpp, root, activeProfile);
+            StopTargetStatus vpnStatus = verifyStopTarget(vpp, vpn, activeProfile);
+            if (rootStatus == StopTargetStatus.ROOT_AUTH_REQUIRED
+                    || vpnStatus == StopTargetStatus.ROOT_AUTH_REQUIRED) {
+                return ProductCoreOwner.decideGlobalForStart(activeProfile, root, vpn, false,
+                        ProductCoreOwner.ProcessState.UNKNOWN, true);
+            }
+            if (rootStatus != StopTargetStatus.OK || vpnStatus != StopTargetStatus.OK) {
+                return ProductCoreOwner.decideGlobalForStart(activeProfile, root, vpn, false,
+                        ProductCoreOwner.ProcessState.UNKNOWN, false);
             }
             ProductCoreOwner.ProcessState global = root.isLive() || vpn.isLive()
                     ? ProductCoreOwner.ProcessState.LIVE : ProductCoreOwner.ProcessState.GONE;
-            return ProductCoreOwner.decideGlobalForStart(activeProfile, root, vpn, false, global);
+            return ProductCoreOwner.decideGlobalForStart(activeProfile, root, vpn, false, global, false);
         } catch (Exception error) {
             String detail = "Product Core owner identity could not be audited: "
                     + messageOf(error);
             return ProductCoreOwner.decideGlobalForStart(activeProfile,
                     ProductCoreOwner.ProfileFact.unknown(RuntimeProfile.ROOT, detail),
                     ProductCoreOwner.ProfileFact.unknown(RuntimeProfile.VPN, detail), false,
-                    ProductCoreOwner.ProcessState.UNKNOWN);
+                    ProductCoreOwner.ProcessState.UNKNOWN, false);
         }
     }
 
@@ -462,30 +566,40 @@ final class ProductRuntimeOwnership {
                 && !superseded.getAsBoolean() && terminateProductCoreOwnerProcess(decision, RuntimeProfile.VPN);
     }
 
-    private boolean verifiedStopTarget(File vpp, ProductCoreOwner.ProfileFact fact) {
-        if (fact.isUnknown()) return false;
+    private StopTargetStatus verifyStopTarget(File vpp, ProductCoreOwner.ProfileFact fact,
+                                              RuntimeProfile activeProfile) {
+        if (fact.rootAuthorizationRequired) return StopTargetStatus.ROOT_AUTH_REQUIRED;
+        if (fact.isUnknown()) return StopTargetStatus.UNKNOWN;
+        if (fact.profile == RuntimeProfile.ROOT && activeProfile == RuntimeProfile.VPN
+                && !fact.present && !env.isRootAvailable()) {
+            return StopTargetStatus.OK;
+        }
         CommandResult global = runProductCoreCommandResult(
                 ProductCoreOwner.buildGlobalProcessAuditCommand(vpp.getPath(), expectedUid(fact.profile)),
                 fact.profile);
+        if (isRootAuthFailure(fact.profile, global)) {
+            return StopTargetStatus.ROOT_AUTH_REQUIRED;
+        }
         if (!fact.isLive()) {
-            return ProductCoreOwner.processState(global.status, global.output) == ProductCoreOwner.ProcessState.GONE;
+            return ProductCoreOwner.processState(global.status, global.output) == ProductCoreOwner.ProcessState.GONE
+                    ? StopTargetStatus.OK : StopTargetStatus.UNKNOWN;
         }
         long pid = ProductCoreOwner.processPid(global.status, global.output);
-        return pid > 0L && pid == auditProductCoreProcessPid(fact.owner, vpp);
+        return (pid > 0L && pid == auditProductCoreProcessPid(fact.owner, vpp))
+                ? StopTargetStatus.OK : StopTargetStatus.UNKNOWN;
     }
 
     private File installedVpp() throws IOException {
-        File nativeDir = new File(context.getApplicationInfo().nativeLibraryDir).getCanonicalFile();
-        return new File(nativeDir, VPP_BINARY).getCanonicalFile();
+        return env.installedVpp();
     }
 
-    private static String expectedUid(RuntimeProfile profile) {
-        return profile == RuntimeProfile.ROOT ? "0" : Integer.toString(android.os.Process.myUid());
+    private String expectedUid(RuntimeProfile profile) {
+        return profile == RuntimeProfile.ROOT ? "0" : env.myUidString();
     }
 
     File profileDirectory(RuntimeProfile profile) {
         RuntimeProfile selected = profile == null ? RuntimeProfile.ROOT : profile;
-        return RuntimePaths.profileRoot(context.getFilesDir(), selected.wireName);
+        return RuntimePaths.profileRoot(env.filesDir(), selected.wireName);
     }
 
     int runPlatformCommandStatus(RuntimeProfile selected, String command,

@@ -357,6 +357,7 @@ public final class AndroidRuntimeContractTest {
                         && policy.vpnFlowStackRecoverable("product_core_disconnected")
                         && policy.vpnFlowStackRecoverable("product_core_stale_handle")
                         && !policy.vpnFlowStackRecoverable("product_core_protocol_mismatch")
+                        && !policy.vpnFlowStackRecoverable("vpn_authorization_required")
                         && !policy.vpnFlowStackRecoverable("vpn_authorization_revoked")
                         && !policy.vpnFlowStackRecoverable("cleanup_failed")
                         && !policy.vpnFlowStackRecoverable("runtime_state_persistence_unavailable")
@@ -1665,19 +1666,32 @@ public final class AndroidRuntimeContractTest {
         String service = new String(Files.readAllBytes(sources.resolve("RuntimeService.java")),
                 StandardCharsets.UTF_8);
         check(service.contains("IPC_APPS_CATALOG = 7")
-                        && service.contains("ApplicationCatalogSnapshot"),
-                "RuntimeService handles IPC_APPS_CATALOG directly via ApplicationCatalogSnapshot");
+                        && service.contains("ApplicationCatalogSnapshot")
+                        && service.contains("PackageCatalogRefreshCoordinator")
+                        && service.contains("invalidateControlAppCatalog")
+                        && service.contains("VpnService.SERVICE_INTERFACE"),
+                "RuntimeService handles IPC_APPS_CATALOG, package-change JNI sync, and Always-on VPN intent");
         String catalog = new String(
                 Files.readAllBytes(sources.resolve("ApplicationCatalogSnapshot.java")),
                 StandardCharsets.UTF_8);
         check(catalog.contains("DEFAULT_TTL_MS = 60_000L")
-                        && catalog.contains("DEFAULT_TIMEOUT_MS = 3_000L")
+                        && catalog.contains("DEFAULT_TIMEOUT_MS = 10_000L")
                         && catalog.contains("MAX_ITEMS = 4_096")
+                        && catalog.contains("warmUp()")
                         && catalog.contains("invalidationSeq")
                         && catalog.contains("loadAndStore")
                         && catalog.contains("RejectedExecutionException")
                         && catalog.contains("isHighSurrogate"),
-                "ApplicationCatalogSnapshot enforces bounded TTL, timeout, entry cap, seq-safe writeback, and surrogate-safe truncation");
+                "ApplicationCatalogSnapshot enforces bounded TTL, 10s startup timeout, async warmUp, entry cap, seq-safe writeback, and surrogate-safe truncation");
+        // C-P0-02: ProductCoreOwner accurately propagates root_authorization_required when root auth blocks audit.
+        ProductCoreOwner.GlobalDecision rootAuthDenied = ProductCoreOwner.decideGlobalForStart(
+                RuntimeProfile.ROOT,
+                ProductCoreOwner.ProfileFact.rootAuthorizationRequired(RuntimeProfile.ROOT, "su denied"),
+                ProductCoreOwner.ProfileFact.absent(RuntimeProfile.VPN),
+                false, ProductCoreOwner.ProcessState.UNKNOWN, true);
+        check(rootAuthDenied.action == ProductCoreOwner.Action.BLOCK_UNKNOWN
+                        && "root_authorization_required".equals(rootAuthDenied.errorCode),
+                "ProductCoreOwner must propagate root_authorization_required when root auth is unavailable");
     }
 
     private static void check(boolean condition, String message) {
