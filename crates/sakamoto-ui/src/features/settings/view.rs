@@ -21,6 +21,7 @@ pub fn settings_tab(store: Store, app: Coordinator) -> impl IntoElement {
             .p_4()
             .gap_3()
             .child(dns_settings_card(store, app))
+            .child(over_budget_fail_closed_card(store, app))
             .child(forward_protection_card(store, app))
             .child(config_import_export_card(store, app))
             .child(diagnostics_card(store, app)),
@@ -257,6 +258,83 @@ fn dns_settings_card(store: Store, app: Coordinator) -> impl IntoElement {
             move || store.save_dns_spec_text(app),
         )))
         .child(crate::shared::feedback::feedback(store.dns_feedback))
+        .child(crate::shared::feedback::conflict_resync_action(
+            move || store.dns_conflict.get(),
+            move || app.rules_busy(),
+            move || app.resync_after_conflict(),
+        ))
+}
+
+fn over_budget_fail_closed_card(store: Store, app: Coordinator) -> impl IntoElement {
+    let runtime_over_budget_info = computed(move || {
+        app.status_snapshot()
+            .and_then(|snap| snap.runtime)
+            .map(|rt| {
+                (
+                    rt.over_budget_fail_closed,
+                    rt.reassembly_fail_closed_drops.unwrap_or(0),
+                )
+            })
+            .unwrap_or((None, 0))
+    });
+
+    card()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text("超预算防绕过严格拦截 (Fail-Closed)")
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    switch()
+                        .checked(move || store.over_budget_fail_closed.get())
+                        .disabled(move || app.rules_busy())
+                        .on_change(move |val: &bool| {
+                            store.toggle_over_budget_fail_closed(app, *val);
+                        })
+                        .accessibility_label("超预算防绕过严格拦截")
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .track_class("w-10 h-6 rounded-full bg-input checked:bg-primary p-0.5")
+                        .thumb_class("w-5 h-5 rounded-full bg-background checked:translate-x-4"),
+                ),
+        )
+        .child(
+            text("控制分片重组或 TLS ClientHello 跨包探测超出预算上限时的处置策略：\n• 开启（默认，推荐）：直接丢弃超预算异常报文，防止利用极端分片或超长握手绕过规则检测。\n• 关闭：放行超预算流量以兼容特殊网络环境，但绝不晋升至 CT Fastpath，仍持续受后续控制面审计。")
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(info_row("当前策略状态", move || {
+            let (rt_enabled, drops) = runtime_over_budget_info.get();
+            let enabled = rt_enabled.unwrap_or_else(|| store.over_budget_fail_closed.get());
+            let mode = if enabled {
+                "已开启（默认：超预算 Fail-Closed 阻断）"
+            } else {
+                "已关闭（超预算放行且不晋升 Fastpath）"
+            };
+            format!("{mode} · 累计重组 Fail-Closed 拦截 {drops} 次")
+        }))
+        .child(crate::shared::feedback::feedback(store.over_budget_feedback))
+        .child(when(
+            move || store.over_budget_error.with(Option::is_some),
+            move || {
+                text(move || store.over_budget_error.get().unwrap_or_default())
+                    .text_xs()
+                    .text_color(move || theme().destructive)
+            },
+        ))
+        .child(crate::shared::feedback::conflict_resync_action(
+            move || store.over_budget_conflict.get(),
+            move || app.rules_busy(),
+            move || app.resync_after_conflict(),
+        ))
 }
 
 fn forward_protection_card(store: Store, app: Coordinator) -> impl IntoElement {
@@ -332,6 +410,11 @@ fn forward_protection_card(store: Store, app: Coordinator) -> impl IntoElement {
                     .text_color(move || theme().destructive)
             },
         ))
+        .child(crate::shared::feedback::conflict_resync_action(
+            move || store.forward_conflict.get(),
+            move || app.rules_busy(),
+            move || app.resync_after_conflict(),
+        ))
 }
 
 fn config_import_export_card(store: Store, app: Coordinator) -> impl IntoElement {
@@ -377,6 +460,11 @@ fn config_import_export_card(store: Store, app: Coordinator) -> impl IntoElement
                 .text_xs()
                 .text_color(move || theme().destructive)
             },
+        ))
+        .child(crate::shared::feedback::conflict_resync_action(
+            move || store.json_conflict.get(),
+            move || app.rules_busy(),
+            move || app.resync_after_conflict(),
         ))
         .child(
             styled_input(

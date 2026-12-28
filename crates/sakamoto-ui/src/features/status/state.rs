@@ -5,6 +5,7 @@ use nsh_core::prelude::*;
 pub(crate) struct Store {
     pub(super) status: Signal<Option<StatusSnapshot>>,
     pub(super) status_busy: Signal<bool>,
+    pub(super) pending_refresh: Signal<bool>,
     pub(super) status_feedback: Signal<Option<String>>,
     pub(super) profile: Signal<Option<ProfileOption>>,
     pub(super) user_selected: Signal<bool>,
@@ -16,6 +17,7 @@ impl Store {
         Self {
             status: signal(None),
             status_busy: signal(false),
+            pending_refresh: signal(false),
             status_feedback: signal(None),
             profile: signal(
                 ctx.capabilities

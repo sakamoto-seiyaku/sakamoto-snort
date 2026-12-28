@@ -117,7 +117,7 @@ pub fn filter_and_page_catalog(
                         .as_deref()
                         .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
                     || item.subject.to_ascii_lowercase().contains(&needle)
-                    || item.uid.to_string().contains(&needle)
+                    || (item.uid != u32::MAX && item.uid.to_string().contains(&needle))
             })
             .collect()
     };
@@ -159,4 +159,68 @@ pub fn compute_catalog_revision(items: &[AppCatalogItem]) -> u64 {
         mix(&[item.available as u8]);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_and_page_catalog_ignores_sentinel_uid_4294967295() {
+        let catalog = AppsCatalogReply {
+            platform: Platform::Linux,
+            revision: 1,
+            generated_at_us: 1,
+            source: AppCatalogSource::Passwd,
+            stale: false,
+            truncated: false,
+            total: 2,
+            items: vec![
+                AppCatalogItem {
+                    uid: u32::MAX,
+                    subject: "linux.svc:nginx.service".into(),
+                    subject_id: 11,
+                    package: Some("nginx.service".into()),
+                    label: "Nginx".into(),
+                    kind: AppCatalogKind::System,
+                    user_id: None,
+                    profile: Some("systemd".into()),
+                    available: true,
+                },
+                AppCatalogItem {
+                    uid: 0,
+                    subject: "linux.uid:0".into(),
+                    subject_id: 12,
+                    package: None,
+                    label: "root".into(),
+                    kind: AppCatalogKind::System,
+                    user_id: None,
+                    profile: None,
+                    available: true,
+                },
+            ],
+        };
+
+        let sentinel = filter_and_page_catalog(
+            catalog.clone(),
+            &AppsCatalogParams {
+                keyword: Some("4294967295".into()),
+                ..AppsCatalogParams::default()
+            },
+        )
+        .expect("filter sentinel");
+        assert_eq!(sentinel.total, 0);
+        assert!(sentinel.items.is_empty());
+
+        let zero = filter_and_page_catalog(
+            catalog,
+            &AppsCatalogParams {
+                keyword: Some("0".into()),
+                ..AppsCatalogParams::default()
+            },
+        )
+        .expect("filter uid 0");
+        assert_eq!(zero.total, 1);
+        assert_eq!(zero.items[0].subject, "linux.uid:0");
+    }
 }

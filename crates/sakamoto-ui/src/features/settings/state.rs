@@ -21,13 +21,20 @@ pub(crate) struct Store {
     pub(super) dns_spec_dirty: Signal<bool>,
     pub(super) dns_dirty: Signal<bool>,
     pub(super) dns_feedback: Signal<Option<String>>,
+    pub(super) dns_conflict: Signal<bool>,
     pub(super) forward_protection_enabled: Signal<bool>,
     pub(super) forward_feedback: Signal<Option<String>>,
     pub(super) forward_error: Signal<Option<String>>,
+    pub(super) forward_conflict: Signal<bool>,
+    pub(super) over_budget_fail_closed: Signal<bool>,
+    pub(super) over_budget_feedback: Signal<Option<String>>,
+    pub(super) over_budget_error: Signal<Option<String>>,
+    pub(super) over_budget_conflict: Signal<bool>,
     pub(super) json_buffer: Signal<String>,
     pub(super) json_dirty: Signal<bool>,
     pub(super) json_feedback: Signal<Option<String>>,
     pub(super) json_error: Signal<Option<String>>,
+    pub(super) json_conflict: Signal<bool>,
     pub(super) diagnostics: Signal<Option<DiagnosticsSnapshot>>,
 }
 
@@ -49,15 +56,44 @@ impl Store {
             dns_spec_dirty: signal(false),
             dns_dirty: signal(false),
             dns_feedback: signal(None),
+            dns_conflict: signal(false),
             forward_protection_enabled: signal(false),
             forward_feedback: signal(None),
             forward_error: signal(None),
+            forward_conflict: signal(false),
+            over_budget_fail_closed: signal(true),
+            over_budget_feedback: signal(None),
+            over_budget_error: signal(None),
+            over_budget_conflict: signal(false),
             json_buffer: signal(String::new()),
             json_dirty: signal(false),
             json_feedback: signal(None),
             json_error: signal(None),
+            json_conflict: signal(false),
             diagnostics: signal(None),
         }
+    }
+
+    pub(crate) fn clear_conflict_state(self) {
+        let mut snapshot = SettingsConflictSnapshot {
+            dns_conflict: self.dns_conflict.get_untracked(),
+            dns_feedback: self.dns_feedback.get_untracked(),
+            forward_conflict: self.forward_conflict.get_untracked(),
+            forward_error: self.forward_error.get_untracked(),
+            over_budget_conflict: self.over_budget_conflict.get_untracked(),
+            over_budget_error: self.over_budget_error.get_untracked(),
+            json_conflict: self.json_conflict.get_untracked(),
+            json_error: self.json_error.get_untracked(),
+        };
+        snapshot.clear_conflicted_cards();
+        self.dns_conflict.set(snapshot.dns_conflict);
+        self.dns_feedback.set(snapshot.dns_feedback);
+        self.forward_conflict.set(snapshot.forward_conflict);
+        self.forward_error.set(snapshot.forward_error);
+        self.over_budget_conflict.set(snapshot.over_budget_conflict);
+        self.over_budget_error.set(snapshot.over_budget_error);
+        self.json_conflict.set(snapshot.json_conflict);
+        self.json_error.set(snapshot.json_error);
     }
 
     pub(crate) fn sync_editors(self, snap: &RulesSnapshot, force_sync_editors: bool) {
@@ -93,6 +129,8 @@ impl Store {
         self.dns_spec_digest.set(snap.dns_spec_digest.clone());
         self.forward_protection_enabled
             .set(snap.forward_protection_enabled);
+        self.over_budget_fail_closed
+            .set(snap.over_budget_fail_closed);
         if let Some(spec) = &snap.dns_spec {
             if force_sync_editors || saved_spec_changed {
                 if let Some((preset_id, mode)) = detect_dns_preset(spec) {
@@ -117,5 +155,69 @@ impl Store {
             self.json_buffer.set(snap.raw_json.clone());
             self.json_dirty.set(false);
         }
+    }
+}
+
+/// Pure production state-transition snapshot executed by `Store::clear_conflict_state`
+/// so unit tests exercise the exact per-card conflict clearing logic directly.
+struct SettingsConflictSnapshot {
+    dns_conflict: bool,
+    dns_feedback: Option<String>,
+    forward_conflict: bool,
+    forward_error: Option<String>,
+    over_budget_conflict: bool,
+    over_budget_error: Option<String>,
+    json_conflict: bool,
+    json_error: Option<String>,
+}
+
+impl SettingsConflictSnapshot {
+    fn clear_conflicted_cards(&mut self) {
+        if self.dns_conflict {
+            self.dns_feedback = None;
+            self.dns_conflict = false;
+        }
+        if self.forward_conflict {
+            self.forward_error = None;
+            self.forward_conflict = false;
+        }
+        if self.over_budget_conflict {
+            self.over_budget_error = None;
+            self.over_budget_conflict = false;
+        }
+        if self.json_conflict {
+            self.json_error = None;
+            self.json_conflict = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_conflict_state_clears_only_conflicted_cards_preserving_other_validation_errors() {
+        let mut snap = SettingsConflictSnapshot {
+            dns_conflict: false,
+            dns_feedback: Some("无效 DNS 端口".into()),
+            forward_conflict: false,
+            forward_error: Some("FORWARD 参数校验失败".into()),
+            over_budget_conflict: true,
+            over_budget_error: Some("修订号冲突，请重新同步".into()),
+            json_conflict: false,
+            json_error: Some("JSON 语法错误: line 3".into()),
+        };
+
+        snap.clear_conflicted_cards();
+
+        assert!(!snap.over_budget_conflict);
+        assert!(snap.over_budget_error.is_none());
+        assert_eq!(snap.dns_feedback.as_deref(), Some("无效 DNS 端口"));
+        assert_eq!(
+            snap.forward_error.as_deref(),
+            Some("FORWARD 参数校验失败")
+        );
+        assert_eq!(snap.json_error.as_deref(), Some("JSON 语法错误: line 3"));
     }
 }

@@ -8,9 +8,9 @@ This directory contains user-facing materials for the Sakamoto personal firewall
 
 | 文档 / Document | 语言 / Language | 用途 / Purpose |
 | --- | --- | --- |
-| [`INSTALL_AND_QUICKSTART.zh-CN.md`](INSTALL_AND_QUICKSTART.zh-CN.md) | 中文 | 支持环境、安装与原地升级、V3 4-Tab 快速上手（`sakamoto-config-v2`、43 项 SVI L7 + `ECH`、`Resource Scope`、DoT/DoH Keep-Alive、可选 DNS-IP 关联执法与热点转发防护、Linux 桌面应用识别与托盘）、误拦截恢复与紧急停机清理 |
-| [`INSTALL_AND_QUICKSTART.en.md`](INSTALL_AND_QUICKSTART.en.md) | English | Supported environments, installation & in-place upgrade, V3 4-Tab quickstart (`sakamoto-config-v2`, 43 SVI L7 protocols + `ECH`, `Resource Scope`, DoT/DoH Keep-Alive, optional DNS-IP association enforcement & hotspot `FORWARD` protection, Linux app attribution & system tray), misblock recovery & emergency teardown |
-| [`RELEASE_NOTES_v0.1.0-preview.md`](RELEASE_NOTES_v0.1.0-preview.md) | 中文 / English | `v0.1.0-preview`（VPP `v26.10` V3）架构与能力亮点、交付产物列表与真实 SHA-256 校验值、升级与恢复说明 |
+| [`INSTALL_AND_QUICKSTART.zh-CN.md`](INSTALL_AND_QUICKSTART.zh-CN.md) | 中文 | 支持环境、安装与原地升级（含 1B 安装者 UID 白名单与平滑升级）、V3/H1–H4 4-Tab 快速上手（`sakamoto-config-v2`、43 项 SVI L7 + `ECH`、`Resource Scope`、DoT/DoH Keep-Alive、2B 超预算 Fail-Closed 与防护降级告警、4B Android Root 全机拦截与系统 UID 豁免、可选 DNS-IP 关联执法与热点转发防护、Linux 桌面应用识别与非阻塞托盘）、误拦截恢复与紧急停机清理 |
+| [`INSTALL_AND_QUICKSTART.en.md`](INSTALL_AND_QUICKSTART.en.md) | English | Supported environments, installation & in-place upgrade (incl. 1B installer UID allowlist & smooth upgrade), V3/H1–H4 4-Tab quickstart (`sakamoto-config-v2`, 43 SVI L7 protocols + `ECH`, `Resource Scope`, DoT/DoH Keep-Alive, 2B over-budget fail-closed & degraded-protection alert, 4B Android Root device-wide capture with core system UID exemption, optional DNS-IP association enforcement & hotspot `FORWARD` protection, Linux app attribution & non-blocking system tray), misblock recovery & emergency teardown |
+| [`RELEASE_NOTES_v0.1.0-preview.md`](RELEASE_NOTES_v0.1.0-preview.md) | 中文 / English | `v0.1.0-preview`（VPP `v26.10` V3 + H1–H4 安全与稳定性加固）架构与能力亮点、交付产物列表与真实 SHA-256 校验值、复验矩阵、升级与恢复说明 |
 | [`FEEDBACK_AND_DIAGNOSTICS.md`](FEEDBACK_AND_DIAGNOSTICS.md) | 中文 / English | 诊断信息采集步骤、隐私脱敏核查清单与三类结构化反馈模板（面向小范围试用） |
 
 相关技术契约 / Related Technical References:

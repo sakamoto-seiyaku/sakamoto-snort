@@ -19,7 +19,7 @@ This guide applies to `v0.1.0-preview` usage and small-group trials (`SAKAMOTO-3
 1. 打开 **Tab 4（设置 / Settings）**，点击 **`运行健康检查 (health.ping)`**，记录输出中的：
    - 控制 Socket 路径 / Control socket path
    - `health.ping` 结果（`backend`、`protocol_version`、`server_pid`）
-   - 平台权限与服务状态摘要（含告警码与 `forward_hook_state`，如有）
+   - 平台权限与服务状态摘要（含告警码、`protection_degraded` / `protection_degraded_summary`、`queue_overflow_count`、`reassembly_fail_closed_drops`、`over_budget_fail_closed` 与 `forward_hook_state`，如有）
 2. 如涉及规则匹配、L7 协议识别、`Resource Scope` 或误拦截，点击 **Tab 4** 中的 **`导出 JSON`** 获取 `sakamoto-config-v2` 规则配置（历史导出文件为 `sakamoto-config-v1`），并**按第 2 节先完成脱敏**。
 3. 记录问题发生的时间点、受影响应用/网站及最小复现步骤。
 

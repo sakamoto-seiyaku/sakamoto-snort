@@ -1,5 +1,6 @@
 use super::Store;
 use crate::app::Coordinator;
+use crate::client::IpcErrorKind;
 use sakamoto_control_ipc::{RuleDocumentV2, TargetPlatform};
 
 /// Validation failure returned before submitting raw `sakamoto-config-v2` (or legacy `v1`) JSON.
@@ -20,6 +21,17 @@ pub fn validate_import_json_preserving(
     text: &str,
     current_forward_protection: bool,
 ) -> Result<RuleDocumentV2, ImportValidationError> {
+    validate_import_json_preserving_settings(text, current_forward_protection, true)
+}
+
+/// Parse and validate a caller-pasted `sakamoto-config-v2` or `sakamoto-config-v1` JSON document,
+/// preserving current authoritative `forward_protection_enabled` and `over_budget_fail_closed`
+/// settings when upgrading legacy v1 documents.
+pub fn validate_import_json_preserving_settings(
+    text: &str,
+    current_forward_protection: bool,
+    current_over_budget_fail_closed: bool,
+) -> Result<RuleDocumentV2, ImportValidationError> {
     let (mut doc, from_v1) =
         RuleDocumentV2::parse_json_or_v1_with_origin(text, TargetPlatform::current()).map_err(
             |err| ImportValidationError {
@@ -29,6 +41,7 @@ pub fn validate_import_json_preserving(
         )?;
     if from_v1 {
         doc.forward_protection_enabled = current_forward_protection;
+        doc.over_budget_fail_closed = current_over_budget_fail_closed;
     }
     Ok(doc)
 }
@@ -85,10 +98,15 @@ impl Store {
             return;
         };
         let raw = self.json_buffer.get_untracked();
-        let current_forward_protection = app
+        let (current_forward_protection, current_over_budget_fail_closed) = app
             .rules_snapshot()
-            .is_some_and(|snap| snap.forward_protection_enabled);
-        let doc = match validate_import_json_preserving(&raw, current_forward_protection) {
+            .map(|snap| (snap.forward_protection_enabled, snap.over_budget_fail_closed))
+            .unwrap_or((false, true));
+        let doc = match validate_import_json_preserving_settings(
+            &raw,
+            current_forward_protection,
+            current_over_budget_fail_closed,
+        ) {
             Ok(doc) => doc,
             Err(err) => {
                 let msg = match err.error_index {
@@ -96,6 +114,7 @@ impl Store {
                     None => err.message,
                 };
                 self.json_error.set(Some(msg));
+                self.json_conflict.set(false);
                 self.json_feedback.set(None);
                 return;
             }
@@ -104,6 +123,7 @@ impl Store {
             return;
         }
         self.json_error.set(None);
+        self.json_conflict.set(false);
         self.json_feedback
             .set(Some("正在校验并导入配置至 VPP…".into()));
         app.spawn_task(async move {
@@ -117,6 +137,7 @@ impl Store {
                     self.json_buffer.set(pretty);
                     self.json_dirty.set(false);
                     self.json_error.set(None);
+                    self.json_conflict.set(false);
                     let foreign_note = if foreign > 0 {
                         format!("（其中 {foreign} 条非当前平台规则已完整保留且未激活）")
                     } else {
@@ -128,6 +149,8 @@ impl Store {
                     app.refresh_status();
                 }
                 Err(err) => {
+                    self.json_conflict
+                        .set(err.kind == IpcErrorKind::RevisionConflict);
                     self.json_error.set(Some(err.display_text()));
                     self.json_feedback.set(None);
                 }

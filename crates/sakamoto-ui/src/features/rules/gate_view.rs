@@ -122,6 +122,11 @@ pub(super) fn network_gate_card(store: Store, app: Coordinator) -> impl IntoElem
                 )),
         )
         .child(crate::shared::feedback::feedback(store.gate_feedback))
+        .child(crate::shared::feedback::conflict_resync_action(
+            move || store.gate_conflict.get(),
+            move || store.rules_busy.get(),
+            move || app.resync_after_conflict(),
+        ))
         .child(each(
             move || gates.get(),
             |g| format!("{}:{}", g.subject, g.foreign_platform_inactive),

@@ -67,20 +67,51 @@ pub struct RulePrefill {
     pub grpc: bool,
 }
 
+/// Resolve the canonical `Application Subject` to target when creating a rule
+/// from an [`ActivityItem`].
+///
+/// Strict UID-0 isolation:
+/// - Explicit `"unknown"` or sentinel (`4294967295`) subjects ALWAYS return
+///   `None` and NEVER fall back to `item.uid` (preventing default/zero UIDs
+///   from turning into `root` / `*.uid:0` rules).
+/// - Non-UID canonical subjects (`linux.svc:*`, `subnet:*`, `device.ip:*`,
+///   `linux.app:*`, `android.app:*`, etc.) are preserved verbatim.
+/// - Genuine UID 0 is preserved when `subject` is `linux.uid:0`/`android.uid:0`
+///   or when `subject` is empty and `raw_uid == Some(0)`.
+pub fn resolve_activity_rule_subject(
+    item: &ActivityItem,
+    platform: TargetPlatform,
+) -> Option<String> {
+    let raw_sub = item.subject.trim();
+    if !raw_sub.is_empty() {
+        if crate::shared::formatting::is_unknown_subject(raw_sub)
+            || crate::shared::formatting::is_sentinel_uid_subject(raw_sub)
+        {
+            return None;
+        }
+        return match subject::parse_subject(raw_sub) {
+            Ok(subject::ParsedSubject::AndroidUid(u) | subject::ParsedSubject::LinuxUid(u))
+                if u == UID_ANY =>
+            {
+                None
+            }
+            Ok(parsed) => Some(parsed.canonical()),
+            Err(_) => None,
+        };
+    }
+    if let Some(raw_uid) = item.raw_uid {
+        return (raw_uid != UID_ANY).then(|| platform.uid_subject(raw_uid));
+    }
+    if item.uid != UID_ANY && item.uid != 0 {
+        Some(platform.uid_subject(item.uid))
+    } else {
+        None
+    }
+}
+
 impl RulePrefill {
     pub fn from_activity(item: &ActivityItem, platform: TargetPlatform) -> Self {
-        let raw_sub = item.subject.trim();
-        let subject = if !raw_sub.is_empty()
-            && !matches!(
-                raw_sub.to_ascii_lowercase().as_str(),
-                "unknown" | "4294967295" | "android.uid:4294967295" | "linux.uid:4294967295"
-            ) {
-            subject::canonicalize_subject(raw_sub).ok()
-        } else if item.uid != UID_ANY {
-            Some(platform.uid_subject(item.uid))
-        } else {
-            None
-        };
+        let subject = resolve_activity_rule_subject(item, platform);
         let direction = if subject
             .as_deref()
             .is_some_and(|s| s.starts_with("device.ip:") || s.starts_with("subnet:"))
@@ -616,6 +647,19 @@ impl RuleForm {
             None => {}
         }
 
+        // Only lock `explicit_family` when `rule.family` cannot be inferred from
+        // literal CIDRs / single-stack wildcards on this rule (using the exact same
+        // inference helper as `upsert_rule_v2` so load and save remain symmetric).
+        let src_parsed = parse_cidr_list_v2(&src_cidr).unwrap_or_default();
+        let dst_parsed = parse_cidr_list_v2(&dst_cidr).unwrap_or_default();
+        let has_named_ip_list = !src_ip_list_names.is_empty() || !dst_ip_list_names.is_empty();
+        let implied_family = infer_implied_ip_family(&src_parsed, &dst_parsed, has_named_ip_list);
+        let explicit_family = match rule.family {
+            Some(sakamoto_control_ipc::rule_model::IpFamily::Any) | None => None,
+            other if other == implied_family => None,
+            other => other,
+        };
+
         Ok(Self {
             name: rule.name.clone(),
             source: if rule.source.is_empty() {
@@ -632,10 +676,7 @@ impl RuleForm {
             direction_v2,
             network_context,
             ifindex: rule.ifindex.unwrap_or(IFINDEX_ANY),
-            explicit_family: match rule.family {
-                Some(sakamoto_control_ipc::rule_model::IpFamily::Any) | None => None,
-                other => other,
-            },
+            explicit_family,
             src_cidr,
             dst_cidr,
             src_ip_list_names,
@@ -1421,6 +1462,7 @@ pub fn upsert_rule_v2(
                 ));
             }
             let mut r = PolicyRuleV2::default();
+            r.id = generate_stable_ui_rule_id(&next.rules);
             r.order = next_rule_order_v2(&next.rules);
             r
         }
@@ -1507,8 +1549,6 @@ pub fn upsert_rule_v2(
     let has_named_ip_list = !form.src_ip_list_names.is_empty() || !form.dst_ip_list_names.is_empty();
     let any_v4 = src_parsed.has_any_v4() || dst_parsed.has_any_v4();
     let any_v6 = src_parsed.has_any_v6() || dst_parsed.has_any_v6();
-    let any_wildcard_v4 = src_parsed.has_wildcard_v4 || dst_parsed.has_wildcard_v4;
-    let any_wildcard_v6 = src_parsed.has_wildcard_v6 || dst_parsed.has_wildcard_v6;
 
     let explicit_family = match form.explicit_family {
         Some(IpFamily::Any) | None => None,
@@ -1537,21 +1577,8 @@ pub fn upsert_rule_v2(
         return Err("地址族冲突：已选择仅 IPv4，但存在 IPv6 CIDR 或 ::/0".to_string());
     }
 
-    if let Some(explicit) = explicit_family {
-        updated.family = Some(explicit);
-    } else if any_wildcard_v4 && !any_v6 {
-        // Preserve explicit single-stack wildcard (`0.0.0.0/0`) even when named IP lists are selected.
-        updated.family = Some(IpFamily::V4);
-    } else if any_wildcard_v6 && !any_v4 {
-        // Preserve explicit single-stack wildcard (`::/0` / `0::/0`) even when named IP lists are selected.
-        updated.family = Some(IpFamily::V6);
-    } else if !has_named_ip_list && any_v4 && !any_v6 {
-        updated.family = Some(IpFamily::V4);
-    } else if !has_named_ip_list && any_v6 && !any_v4 {
-        updated.family = Some(IpFamily::V6);
-    } else {
-        updated.family = None;
-    }
+    updated.family = explicit_family
+        .or_else(|| infer_implied_ip_family(&src_parsed, &dst_parsed, has_named_ip_list));
 
     updated.src_ports = src_ports;
     updated.dst_ports = dst_ports;
@@ -1781,6 +1808,56 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Generate a document-unique, non-positional rule ID for newly created UI rules
+/// (`ui-rule-<epoch_ms_hex>-<seq>`) so CAS conflict resync can reliably relocate
+/// edited rules even when external edits insert/delete rules at earlier indices
+/// (avoiding collisions with backend-synthesized positional `rule-<idx+1>` IDs).
+pub(crate) fn generate_stable_ui_rule_id(existing: &[PolicyRuleV2]) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_UI_RULE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    loop {
+        let seq = NEXT_UI_RULE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!("ui-rule-{ts_ms:x}-{seq}");
+        if !existing.iter().any(|r| r.id == candidate) {
+            return candidate;
+        }
+    }
+}
+
+/// Infer the implicit single-stack IP family from parsed source/destination CIDR
+/// inputs and whether named IP lists are selected. Shared symmetrically between
+/// `RuleForm::from_v2_rule_with_scopes` and `upsert_rule_v2` so single-stack
+/// wildcards (`0.0.0.0/0` / `::/0`) combined with named IP lists never drift or
+/// spuriously lock `explicit_family` across edit roundtrips.
+fn infer_implied_ip_family(
+    src_parsed: &ParsedCidrField,
+    dst_parsed: &ParsedCidrField,
+    has_named_ip_list: bool,
+) -> Option<sakamoto_control_ipc::rule_model::IpFamily> {
+    use sakamoto_control_ipc::rule_model::IpFamily;
+    let any_v4 = src_parsed.has_any_v4() || dst_parsed.has_any_v4();
+    let any_v6 = src_parsed.has_any_v6() || dst_parsed.has_any_v6();
+    let any_wildcard_v4 = src_parsed.has_wildcard_v4 || dst_parsed.has_wildcard_v4;
+    let any_wildcard_v6 = src_parsed.has_wildcard_v6 || dst_parsed.has_wildcard_v6;
+    if any_wildcard_v4 && !any_v6 {
+        Some(IpFamily::V4)
+    } else if any_wildcard_v6 && !any_v4 {
+        Some(IpFamily::V6)
+    } else if !has_named_ip_list && any_v4 && !any_v6 {
+        Some(IpFamily::V4)
+    } else if !has_named_ip_list && any_v6 && !any_v4 {
+        Some(IpFamily::V6)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2564,6 +2641,158 @@ mod tests {
         assert_eq!(
             parse_form_subject_v2("win.sys:system", TargetPlatform::Linux).unwrap(),
             Some("win.sys:system".to_string())
+        );
+    }
+
+    #[test]
+    fn single_stack_cidr_does_not_lock_explicit_family_across_v4_v6_edits() {
+        use sakamoto_control_ipc::rule_model::IpFamily;
+
+        let doc = RuleDocumentV2::empty();
+        // 1. Create an IPv4 single-stack CIDR rule -> normalized family is Some(V4).
+        let mut form = RuleForm::default();
+        form.name = "switch-family".into();
+        form.dst_cidr = "93.184.216.34/32".into();
+        let saved_v4 = upsert_rule_v2(&doc, None, &form, TargetPlatform::Linux).unwrap();
+        assert_eq!(saved_v4.rules[0].family, Some(IpFamily::V4));
+
+        // 2. Reload for edit: explicit_family must NOT be locked because V4 is implied by CIDR.
+        let mut edit =
+            RuleForm::from_v2_rule_in_doc_for_platform(&saved_v4, 0, TargetPlatform::Linux)
+                .unwrap();
+        assert_eq!(edit.explicit_family, None);
+
+        // 3. Edit CIDR from IPv4 to IPv6 -> succeeds and derives Some(V6).
+        edit.dst_cidr = "2001:db8::/32".into();
+        let saved_v6 = upsert_rule_v2(&saved_v4, Some(0), &edit, TargetPlatform::Linux).unwrap();
+        assert_eq!(saved_v6.rules[0].family, Some(IpFamily::V6));
+
+        // 4. Reload IPv6 rule and edit back to IPv4 -> succeeds and derives Some(V4).
+        let mut edit_back =
+            RuleForm::from_v2_rule_in_doc_for_platform(&saved_v6, 0, TargetPlatform::Linux)
+                .unwrap();
+        assert_eq!(edit_back.explicit_family, None);
+        edit_back.dst_cidr = "10.0.0.0/8".into();
+        let saved_v4_again =
+            upsert_rule_v2(&saved_v6, Some(0), &edit_back, TargetPlatform::Linux).unwrap();
+        assert_eq!(saved_v4_again.rules[0].family, Some(IpFamily::V4));
+
+        // 5. Clear CIDR to "*" -> family clears to None (no stale V4 drift).
+        let mut edit_any =
+            RuleForm::from_v2_rule_in_doc_for_platform(&saved_v4_again, 0, TargetPlatform::Linux)
+                .unwrap();
+        edit_any.dst_cidr = "*".into();
+        let saved_any =
+            upsert_rule_v2(&saved_v4_again, Some(0), &edit_any, TargetPlatform::Linux).unwrap();
+        assert_eq!(saved_any.rules[0].family, None);
+    }
+
+    #[test]
+    fn activity_prefill_never_turns_unknown_or_non_uid_zero_into_root() {
+        let mut base = ActivityItem {
+            id: "u0".into(),
+            kind: ActivityKind::Connections,
+            timestamp_us: 1,
+            uid: 0,
+            subject: "unknown".into(),
+            subject_id: 0,
+            raw_uid: None,
+            network: 1,
+            family: 4,
+            protocol: 6,
+            direction: 3,
+            src_ip: "10.0.0.2".into(),
+            src_port: 40000,
+            dst_ip: "1.1.1.1".into(),
+            dst_port: 443,
+            domain: None,
+            qtype: None,
+            rcode: None,
+            action: "allow".into(),
+            rule_name: None,
+            packets: [1, 1],
+            bytes: [64, 64],
+            ct_fastpath: false,
+            l7_protocols: Vec::new(),
+            ech_seen: false,
+            quic_v2_seen: false,
+            grpc_seen: false,
+            scope_id: None,
+            scope_drop_reason: None,
+        };
+        assert_eq!(
+            RulePrefill::from_activity(&base, TargetPlatform::Linux).subject,
+            None,
+            "unknown with uid==0 must never become linux.uid:0"
+        );
+
+        // Empty subject + uid==0 + raw_uid==None must also NOT assume root.
+        base.subject = String::new();
+        assert_eq!(
+            RulePrefill::from_activity(&base, TargetPlatform::Linux).subject,
+            None
+        );
+
+        // Non-UID subject with uid==0 preserves non-UID subject.
+        base.subject = "linux.svc:nginx.service".into();
+        base.raw_uid = Some(0);
+        assert_eq!(
+            RulePrefill::from_activity(&base, TargetPlatform::Linux).subject.as_deref(),
+            Some("linux.svc:nginx.service")
+        );
+
+        // Genuine root (`linux.uid:0` or empty subject with `raw_uid: Some(0)`) is preserved.
+        base.subject = "linux.uid:0".into();
+        assert_eq!(
+            RulePrefill::from_activity(&base, TargetPlatform::Linux).subject.as_deref(),
+            Some("linux.uid:0")
+        );
+        base.subject = String::new();
+        base.raw_uid = Some(0);
+        assert_eq!(
+            RulePrefill::from_activity(&base, TargetPlatform::Linux).subject.as_deref(),
+            Some("linux.uid:0")
+        );
+    }
+
+    #[test]
+    fn single_stack_wildcard_with_named_ip_list_is_symmetric_across_load_and_save() {
+        use sakamoto_control_ipc::rule_model::{IpFamily, IpSelectorV2, PolicyRuleV2, RuleDocumentV2};
+
+        let mut doc = RuleDocumentV2::empty();
+        let mut rule = PolicyRuleV2::new("v4-wildcard-plus-list", "user");
+        rule.family = Some(IpFamily::V4);
+        rule.dst_ip_selector = Some(IpSelectorV2 {
+            list_names: vec!["corp_ips".to_string()],
+            cidrs: vec!["0.0.0.0/0".to_string()],
+        });
+        doc.rules.push(rule.clone());
+
+        // Loading a rule with `0.0.0.0/0` + named IP list must recognize `V4` as implied
+        // (matching `upsert_rule_v2`), so `explicit_family` is NOT spuriously locked.
+        let mut form = RuleForm::from_v2_rule_with_scopes(
+            &rule,
+            &doc.scopes,
+            &doc.rules,
+            TargetPlatform::Linux,
+        )
+        .expect("load wildcard+list");
+        assert_eq!(
+            form.explicit_family, None,
+            "single-stack wildcard with named IP list implies V4 and must not lock explicit_family"
+        );
+
+        // User switches the wildcard from IPv4 (`0.0.0.0/0`) to IPv6 (`::/0`) and saves.
+        form.dst_cidr = "::/0".to_string();
+        let updated =
+            upsert_rule_v2(&doc, Some(0), &form, TargetPlatform::Linux).expect("switch wildcard v4 -> v6");
+        assert_eq!(updated.rules[0].family, Some(IpFamily::V6));
+        assert_eq!(
+            updated.rules[0]
+                .dst_ip_selector
+                .as_ref()
+                .map(|s| s.list_names.clone()),
+            Some(vec!["corp_ips".to_string()])
         );
     }
 }

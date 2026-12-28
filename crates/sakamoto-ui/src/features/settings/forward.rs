@@ -2,6 +2,7 @@
 
 use super::Store;
 use crate::app::Coordinator;
+use crate::client::IpcErrorKind;
 use sakamoto_control_ipc::RuntimeProfile;
 #[cfg(test)]
 use sakamoto_control_ipc::ControlRequest;
@@ -37,6 +38,7 @@ impl Store {
         let previous = self.forward_protection_enabled.get_untracked();
         self.forward_protection_enabled.set(desired);
         self.forward_error.set(None);
+        self.forward_conflict.set(false);
         self.forward_feedback.set(Some(if desired {
             "正在开启热点 / 网关转发防护…".into()
         } else {
@@ -44,24 +46,29 @@ impl Store {
         }));
 
         app.spawn_task(async move {
-            let (expected_rev, authoritative_prev) = match app.context().export_rules().await {
-                Ok(snap) => {
-                    let rev = snap.saved_revision;
-                    let auth_enabled = snap.forward_protection_enabled;
-                    app.apply_rules_snapshot(snap, false);
-                    self.forward_protection_enabled.set(desired);
-                    (rev, auth_enabled)
-                }
-                Err(err) => {
-                    self.forward_protection_enabled.set(previous);
-                    self.forward_feedback.set(None);
-                    self.forward_error.set(Some(format!(
-                        "读取权威规则版本失败，已恢复开关状态: {}",
-                        err.display_text()
-                    )));
-                    app.finish_rules();
-                    return;
-                }
+            let (expected_rev, authoritative_prev) = match app.rules_snapshot() {
+                Some(snap) => (snap.saved_revision, snap.forward_protection_enabled),
+                None => match app.context().export_rules().await {
+                    Ok(snap) => {
+                        let rev = snap.saved_revision;
+                        let auth_enabled = snap.forward_protection_enabled;
+                        app.apply_rules_snapshot(snap, false);
+                        self.forward_protection_enabled.set(desired);
+                        (rev, auth_enabled)
+                    }
+                    Err(err) => {
+                        self.forward_protection_enabled.set(previous);
+                        self.forward_feedback.set(None);
+                        self.forward_conflict
+                            .set(err.kind == IpcErrorKind::RevisionConflict);
+                        self.forward_error.set(Some(format!(
+                            "读取权威规则版本失败，已恢复开关状态: {}",
+                            err.display_text()
+                        )));
+                        app.finish_rules();
+                        return;
+                    }
+                },
             };
 
             match app
@@ -78,6 +85,7 @@ impl Store {
                     }
                     let state_text = if desired { "已开启" } else { "已关闭" };
                     self.forward_error.set(None);
+                    self.forward_conflict.set(false);
                     self.forward_feedback.set(Some(format!(
                         "热点 / 网关转发防护{state_text} (saved_revision={})",
                         outcome.saved_revision
@@ -87,6 +95,8 @@ impl Store {
                 Err(err) => {
                     self.forward_protection_enabled.set(authoritative_prev);
                     self.forward_feedback.set(None);
+                    self.forward_conflict
+                        .set(err.kind == IpcErrorKind::RevisionConflict);
                     self.forward_error.set(Some(format!(
                         "切换热点 / 网关转发防护失败，已恢复原开关状态: {}",
                         err.display_text()

@@ -1,39 +1,54 @@
-use super::form::next_rule_order;
+use super::form::{next_rule_order, resolve_activity_rule_subject};
 use super::{
     normalize_dst_cidr_pair, DirectRuleFields, DomainList, DomainListSyntax, RuleDocument,
     RuleEntry, ACTION_ALLOW, ACTION_DROP, CONFIG_FORMAT_V1, DIRECTION_OUTPUT, IFINDEX_ANY,
     MAX_DOMAIN_ENTRIES, MAX_LISTS, MAX_RULES, NETWORK_ANY, PROTOCOL_ANY, PROTOCOL_TCP,
     PROTOCOL_UDP, UID_ANY,
 };
-use crate::{client::RulesSnapshot, UiContext};
+use crate::{
+    client::{IpcErrorKind, RulesSnapshot},
+    UiContext,
+};
 use sakamoto_control_ipc::{
-    rule_observe_uid, set_rule_observe_binding, subject, ActivityItem, ActivityKind,
-    DomainSelectorV2, IpSelectorV2, PolicyRuleV2, PortRangeV2, RuleActionV2, RuleDirectionV2,
-    RuleDocumentV2, TargetPlatform, TransportProtocolV2, CONFIG_FORMAT_V2, RULE_CONFIG_SCHEMA_V2,
+    rule_observe_uid, set_rule_observe_binding, ActivityItem, ActivityKind, DomainSelectorV2,
+    IpSelectorV2, PolicyRuleV2, PortRangeV2, RuleActionV2, RuleDirectionV2, RuleDocumentV2,
+    TargetPlatform, TransportProtocolV2, CONFIG_FORMAT_V2, RULE_CONFIG_SCHEMA_V2,
 };
 
 pub use crate::app::QuickRuleAction;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuickRuleSubmitError {
+    pub message: String,
+    pub is_conflict: bool,
+}
 
 pub(crate) async fn submit_quick_rule_action(
     ctx: &UiContext,
     item: ActivityItem,
     action: QuickRuleAction,
-) -> Result<(RulesSnapshot, String), String> {
-    let snap = ctx
-        .export_rules()
-        .await
-        .map_err(|e| format!("读取当前规则失败: {}", e.display_text()))?;
+) -> Result<(RulesSnapshot, String), QuickRuleSubmitError> {
+    let snap = ctx.export_rules().await.map_err(|e| QuickRuleSubmitError {
+        message: format!("读取当前规则失败: {}", e.display_text()),
+        is_conflict: e.kind == IpcErrorKind::RevisionConflict,
+    })?;
     let (merged, name) = merge_quick_rule_from_activity_action_v2(
         &snap.document_v2,
         &item,
         action,
         TargetPlatform::current(),
     )
-    .map_err(|e| format!("生成快捷规则失败: {e}"))?;
+    .map_err(|e| QuickRuleSubmitError {
+        message: format!("生成快捷规则失败: {e}"),
+        is_conflict: false,
+    })?;
     let updated = ctx
         .import_rules_v2(snap.saved_revision, merged)
         .await
-        .map_err(|e| format!("提交快捷规则失败: {}", e.display_text()))?;
+        .map_err(|e| QuickRuleSubmitError {
+            message: format!("提交快捷规则失败: {}", e.display_text()),
+            is_conflict: e.kind == IpcErrorKind::RevisionConflict,
+        })?;
     Ok((updated, name))
 }
 
@@ -60,15 +75,7 @@ pub fn merge_quick_rule_from_activity_action_v2(
     };
     let want_shadow = matches!(quick_action, QuickRuleAction::Shadow);
     let action_tag = quick_action.tag();
-    let target_subject = if !item.subject.trim().is_empty()
-        && subject::canonicalize_subject(&item.subject).is_ok()
-    {
-        subject::canonicalize_subject(&item.subject).ok()
-    } else if item.uid != UID_ANY {
-        Some(platform.uid_subject(item.uid))
-    } else {
-        None
-    };
+    let target_subject = resolve_activity_rule_subject(item, platform);
     let priority = if matches!(quick_action, QuickRuleAction::Allow) {
         10
     } else {
@@ -159,6 +166,7 @@ pub fn merge_quick_rule_from_activity_action_v2(
                 return Ok((next, rule_name));
             }
             let mut rule = PolicyRuleV2::default();
+            rule.id = super::form::generate_stable_ui_rule_id(&next.rules);
             rule.name = rule_name.clone();
             rule.source = QUICK_RULE_SOURCE.to_string();
             rule.subject = target_subject;
@@ -233,6 +241,7 @@ pub fn merge_quick_rule_from_activity_action_v2(
         return Ok((next, rule_name));
     }
     let mut rule = PolicyRuleV2::default();
+    rule.id = super::form::generate_stable_ui_rule_id(&next.rules);
     rule.name = rule_name.clone();
     rule.source = QUICK_RULE_SOURCE.to_string();
     rule.subject = target_subject;
@@ -289,10 +298,17 @@ pub fn merge_quick_rule_from_activity_action(
     let want_reject = matches!(quick_action, QuickRuleAction::Reject);
     let want_shadow = matches!(quick_action, QuickRuleAction::Shadow);
     let action_tag = quick_action.tag();
-    let target_uid = if item.uid == UID_ANY {
-        UID_ANY
-    } else {
-        item.uid
+    let target_uid = {
+        let raw_sub = item.subject.trim();
+        if !raw_sub.is_empty() {
+            crate::shared::formatting::subject_explicit_uid(raw_sub).unwrap_or(UID_ANY)
+        } else if let Some(raw_uid) = item.raw_uid {
+            raw_uid
+        } else if item.uid != UID_ANY && item.uid != 0 {
+            item.uid
+        } else {
+            UID_ANY
+        }
     };
     let rule_uid = if want_shadow { UID_ANY } else { target_uid };
     let priority = if matches!(quick_action, QuickRuleAction::Allow) {
@@ -514,4 +530,139 @@ fn quick_domain_list_name(action: QuickRuleAction, normalized_domain: &str) -> S
         "quick-{tag}-{sanitized}-{:08x}",
         (hash & 0xffff_ffff) as u32
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(subject: &str, uid: u32, raw_uid: Option<u32>) -> ActivityItem {
+        ActivityItem {
+            id: "q1".into(),
+            kind: ActivityKind::Connections,
+            timestamp_us: 1,
+            uid,
+            subject: subject.into(),
+            subject_id: 0,
+            raw_uid,
+            network: 1,
+            family: 4,
+            protocol: 6,
+            direction: 3,
+            src_ip: "10.0.0.2".into(),
+            src_port: 40000,
+            dst_ip: "93.184.216.34".into(),
+            dst_port: 443,
+            domain: None,
+            qtype: None,
+            rcode: None,
+            action: "allow".into(),
+            rule_name: None,
+            packets: [1, 1],
+            bytes: [64, 64],
+            ct_fastpath: false,
+            l7_protocols: Vec::new(),
+            ech_seen: false,
+            quic_v2_seen: false,
+            grpc_seen: false,
+            scope_id: None,
+            scope_drop_reason: None,
+        }
+    }
+
+    #[test]
+    fn quick_rule_v2_and_v1_never_map_unknown_or_non_uid_zero_to_root() {
+        let empty_v2 = RuleDocumentV2::empty();
+        let unknown_zero = sample_item("unknown", 0, None);
+        let (doc_v2, _) = merge_quick_rule_from_activity_action_v2(
+            &empty_v2,
+            &unknown_zero,
+            QuickRuleAction::Drop,
+            TargetPlatform::Linux,
+        )
+        .unwrap();
+        assert_eq!(doc_v2.rules[0].subject, None);
+
+        let sentinel = sample_item("android.uid:4294967295", 0, None);
+        let (doc_sentinel, _) = merge_quick_rule_from_activity_action_v2(
+            &empty_v2,
+            &sentinel,
+            QuickRuleAction::Drop,
+            TargetPlatform::Android,
+        )
+        .unwrap();
+        assert_eq!(doc_sentinel.rules[0].subject, None);
+
+        let svc_zero = sample_item("linux.svc:nginx.service", 0, Some(0));
+        let (doc_svc, _) = merge_quick_rule_from_activity_action_v2(
+            &empty_v2,
+            &svc_zero,
+            QuickRuleAction::Drop,
+            TargetPlatform::Linux,
+        )
+        .unwrap();
+        assert_eq!(
+            doc_svc.rules[0].subject.as_deref(),
+            Some("linux.svc:nginx.service")
+        );
+
+        let genuine_root = sample_item("linux.uid:0", 0, Some(0));
+        let (doc_root, _) = merge_quick_rule_from_activity_action_v2(
+            &empty_v2,
+            &genuine_root,
+            QuickRuleAction::Allow,
+            TargetPlatform::Linux,
+        )
+        .unwrap();
+        assert_eq!(doc_root.rules[0].subject.as_deref(), Some("linux.uid:0"));
+
+        // Legacy V1 wrapper also guards unknown+uid=0 -> UID_ANY.
+        let empty_v1 = RuleDocument::empty();
+        let (doc_v1, _) = merge_quick_rule_from_activity_action(
+            &empty_v1,
+            &unknown_zero,
+            QuickRuleAction::Drop,
+        )
+        .unwrap();
+        let parsed = DirectRuleFields::parse(&doc_v1.rules[0].definition).unwrap();
+        assert_eq!(parsed.uid, UID_ANY);
+    }
+
+    #[test]
+    fn quick_rule_v2_assigns_unique_stable_ui_rule_ids_for_domain_and_ip_rules() {
+        let mut domain_item = sample_item("linux.uid:1000", 1000, Some(1000));
+        domain_item.domain = Some("ads.example.com".into());
+        let (doc1, _) = merge_quick_rule_from_activity_action_v2(
+            &RuleDocumentV2::empty(),
+            &domain_item,
+            QuickRuleAction::Drop,
+            TargetPlatform::Linux,
+        )
+        .unwrap();
+        assert_eq!(doc1.rules.len(), 1);
+        assert!(
+            doc1.rules[0].id.starts_with("ui-rule-"),
+            "domain quick rule id must use non-positional ui-rule- prefix, got {}",
+            doc1.rules[0].id
+        );
+
+        let ip_item = sample_item("linux.uid:1000", 1000, Some(1000));
+        let (doc2, _) = merge_quick_rule_from_activity_action_v2(
+            &doc1,
+            &ip_item,
+            QuickRuleAction::Allow,
+            TargetPlatform::Linux,
+        )
+        .unwrap();
+        assert_eq!(doc2.rules.len(), 2);
+        assert!(
+            doc2.rules[1].id.starts_with("ui-rule-"),
+            "IP quick rule id must use non-positional ui-rule- prefix, got {}",
+            doc2.rules[1].id
+        );
+        assert_ne!(
+            doc2.rules[0].id, doc2.rules[1].id,
+            "quick rules in the same document must have distinct stable IDs"
+        );
+    }
 }

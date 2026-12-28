@@ -12,8 +12,8 @@ Sakamoto Firewall is an on-device personal firewall for Android and Linux built 
 
 - **OS & Architecture**: **Android 13+** on `arm64-v8a` recommended (`minSdk=31` / Android 12+, `targetSdk=36`; all 13 native `.so` libraries satisfy 16 KiB page alignment with Release PGO optimization; verified on Pixel 6a running Android 16, OnePlus 13 `9e255120` pending supplemental verification).
 - **Mutually Exclusive `Runtime Profile` Options**:
-  - **`vpn` (Unrooted)**: Works without root via Android `VpnService` and the flow-owner-local `VPN Flow Stack` (direct egress without an external proxy).
-  - **`root` (NFQUEUE)**: Uses kernel NFQUEUE and `iptables` hooks; requires a **KernelSU** superuser grant, supports `ct-fastpath` acceleration, and supports optional hotspot / tethering `FORWARD` chain protection (disabled by default).
+  - **`vpn` (Unrooted)**: Works without root (zero `su` checks or dependencies) via Android `VpnService` and the flow-owner-local `VPN Flow Stack` (direct egress without an external proxy), with zero-restart hot TUN DNS reattach on underlay network changes.
+  - **`root` (NFQUEUE)**: Uses kernel NFQUEUE and `iptables` hooks; requires a **KernelSU** superuser grant. Intercepts third-party apps device-wide while symmetrically exempting Sakamoto's own UID and core system UIDs (`0` root, `1000` system, `1051` netd, `1001` radio, `1027` nfc) on both INPUT and OUTPUT to prevent loops, supports `ct-fastpath` acceleration, and supports optional hotspot / tethering `FORWARD` chain protection (disabled by default).
 
 ### Linux (`Linux Host Firewall`)
 
@@ -56,13 +56,13 @@ sha256sum -c SHA256SUMS
    # Ubuntu 26.04 LTS (resolute)
    sudo apt install ./sakamoto-firewall_0.1.0~preview+ubuntu2604_amd64.deb
    ```
-2. **Configure Allowed Desktop UID(s) in `/etc/default/sakamoto`**:
-   - Check your desktop user's numeric UID with `id -u` (commonly `1000`).
-   - Review `/etc/default/sakamoto` and configure `SAKAMOTO_ALLOWED_UIDS`. It defaults to `auto` (root plus local login users with UID `1000..59999`), or you can explicitly restrict it to your desktop UID:
+2. **Review Authorized Desktop UID Allowlist in `/etc/default/sakamoto` (Decision 1B)**:
+   - On a fresh install via `sudo apt install` or `pkexec`, `postinst` follows least privilege and populates `root` plus the installing desktop user's UID (e.g., `SAKAMOTO_ALLOWED_UIDS=0,1000`). Pure-root installs without `SUDO_UID`/`PKEXEC_UID` default to `SAKAMOTO_ALLOWED_UIDS=0` (root only).
+   - Check a desktop user's numeric UID with `id -u` (commonly `1000`). To authorize additional desktop administrators, explicitly add comma-separated UIDs in `/etc/default/sakamoto`:
      ```ini
-     SAKAMOTO_ALLOWED_UIDS="1000"
+     SAKAMOTO_ALLOWED_UIDS="0,1000"
      ```
-   - The control service publishes a dedicated mode-`0600` Unix domain socket under `/run/sakamoto/` for each authorized UID and verifies peer identity with `SO_PEERCRED`.
+   - The control service publishes a dedicated mode-`0600` Unix domain socket under `/run/sakamoto/` for each allowlisted UID and verifies peer identity with `SO_PEERCRED`.
 3. **Start the Background Service Explicitly**:
    - On a fresh install, DEB `postinst` runs `systemctl enable sakamoto-control.service` (enabling it for future boots) and `systemctl try-restart`, so the service is **not started immediately** during installation; even after the service starts, VPP/NFQUEUE packet interception remains inactive until you click **Start** (`启动防护`) in the UI. Once `/etc/default/sakamoto` is reviewed, start the service immediately with:
      ```bash
@@ -77,7 +77,7 @@ sha256sum -c SHA256SUMS
      ```
    - Closing the main window hides the UI to the system tray by default (use the tray menu to restore the window or quit the UI cleanly without disrupting background protection).
 5. **In-Place Upgrade**:
-   - Run `sudo apt install ./sakamoto-firewall_<new-version>_amd64.deb` directly; `/etc/default/sakamoto` and persistent state under `/var/lib/sakamoto` (`policy/canonical-policy.json` and SQLite history) are preserved.
+   - Run `sudo apt install ./sakamoto-firewall_<new-version>_amd64.deb` directly; `/etc/default/sakamoto` and persistent state under `/var/lib/sakamoto` (`policy/canonical-policy.json` and SQLite history) are preserved, and any obsolete `/etc/ld.so.conf.d/sakamoto.conf` from earlier previews is removed automatically in favor of private `DT_RUNPATH`.
 
 ---
 
@@ -91,9 +91,10 @@ Android and Linux share the same pure-Rust native `NSH` 4-Tab `Product UI`, stri
    - Choose `vpn` (`VPN 模式 (免 Root)`) or `root` (`Root 模式 (NFQUEUE)`). Linux automatically uses `linux_host` and hides this selector.
 2. **Grant Required Permissions (Android only)**:
    - If a fault banner appears on first start, use its action buttons to grant notification permission (required for the independent `:runtime` foreground service) or Android `VpnService` consent. For `root`, confirm superuser access in KernelSU.
-3. **Lifecycle Controls & Live Counters**:
+3. **Lifecycle Controls, Degraded-Protection Alerts & Live Counters**:
    - Use **Start** (`启动防护`), **Pause** (`暂停拦截`), **Resume** (`恢复拦截`), and **Stop** (`停止防护`).
-   - Inspect live `Runtime Health`, Unix socket connectivity, session generation, active policy revision, effective rule count, optional `FORWARD` protection hook state, and live `logical_hits` / `actual_drops` counters.
+   - Inspect live `Runtime Health`, Unix socket connectivity, session generation, active policy revision, effective rule count, optional `FORWARD` protection hook state, and live `logical_hits` / `actual_drops` / `queue_overflow_count` / `reassembly_fail_closed_drops` counters.
+   - Whenever queue overflow, `ct-fastpath` degradation, `FORWARD` hook degradation, or datapath degradation is active (`protection_degraded = true`), a prominent **Protection Degraded** (`防护已降级`) banner appears at the top of Tab 1 (and as a global strip on other tabs) with human-readable causes and quick refresh/diagnostics actions.
 
 ### Tab 2: Rules (`规则管理`)
 
@@ -111,7 +112,7 @@ Android and Linux share the same pure-Rust native `NSH` 4-Tab `Product UI`, stri
    - Switch between **Connections** (`连接记录 (Connections)`) and **DNS** (`DNS 查询 (DNS)`) backed by the bounded local SQLite `Activity Store`. Connection entries display attributed application subjects, classified SVI L7 protocols, `ECH` / `QUIC v2` / `gRPC` flags, and `Resource Scope` enforcement drop reasons.
 2. **Search & One-Tap Quick Rules**:
    - Filter by domain, IP, port, application `subject`, or `l7_protocol` and page forward/backward.
-   - Click **Quick Allow** (`快捷允许 (ALLOW)`) or **Quick Block** (`快捷拦截 (DROP)`) on any observed entry to create a matching rule immediately.
+   - Each entry provides quick actions (**Create Rule from Entry** (`以此创建规则`), **Allow** (`允许 (ALLOW)`), **Reject** (`拒绝 (REJECT)`), **Drop** (`丢弃 (DROP)`), and **Shadow** (`观察 (SHADOW)`)) to prefill the rule builder or create a matching rule immediately from observed traffic.
 
 ### Tab 4: Settings (`设置`)
 
@@ -119,8 +120,9 @@ Android and Linux share the same pure-Rust native `NSH` 4-Tab `Product UI`, stri
    - Uses the **system default resolver** by default (direct pass-through).
    - Configure either a simple UDP upstream or multi-endpoint encrypted DNS routing (Plain / **DoT** / **DoH** with persistent TLS Keep-Alive connection reuse, per-domain routing, and bypass exceptions).
    - Toggle optional **`Domain-IP Association`** enforcement (`SAKAMOTO-333`, **disabled by default** so association data remains observation-only until you opt in).
-2. **Optional Hotspot / Gateway `FORWARD` Protection**:
-   - Toggle **`FORWARD` Protection** (**disabled by default** so no `FORWARD` hooks are attached unless explicitly enabled). When enabled on Android Root or Linux Host, `FORWARD` hooks attach dynamically to protect tethered/routed client traffic and cleanly detach on disable or stop.
+2. **Over-Budget Fail-Closed Toggle (Default ON) & Optional Hotspot / Gateway `FORWARD` Protection**:
+   - **Over-Budget Anti-Bypass Strict Blocking (Decision 2B)**: Enabled by default (`over_budget_fail_closed = true`) to drop packets when IP fragment reassembly or TLS ClientHello inspection exceeds budget limits, preventing fragmentation/oversized-handshake bypass. Disabling it in Tab 4 permits over-budget traffic for unusual networks while **never promoting it to `ct-fastpath`**. All policy mutations are CAS-protected; if a revision conflict occurs, click the one-click **Resync** (`重新同步 / Resync`) action to refresh revisions without overwriting unsaved form edits.
+   - **Optional Hotspot / Gateway `FORWARD` Protection**: Toggle **`FORWARD` Protection** (**disabled by default** so no `FORWARD` hooks are attached unless explicitly enabled). When enabled on Android Root or Linux Host, `FORWARD` hooks attach dynamically to protect tethered/routed client traffic and cleanly detach on disable or stop.
 3. **JSON Rule Import / Export (`sakamoto-config-v2`, Legacy `sakamoto-config-v1` Compatible)**:
    - Export the canonical `sakamoto-config-v2` (`schema = 4`) document for backup or cross-platform transfer, or paste edited `sakamoto-config-v2` / legacy `sakamoto-config-v1` JSON to validate and import (compile-before-commit validation rejects invalid input without mutating disk state; rules targeting another OS are preserved as `foreign_platform_inactive`).
 4. **Control Diagnostics (`health.ping`)**:
@@ -135,7 +137,7 @@ Android and Linux share the same pure-Rust native `NSH` 4-Tab `Product UI`, stri
 - **Immediate Full Connectivity Recovery**: Open **Tab 1 (Status)** and click **Pause** (`暂停拦截`) or **Stop** (`停止防护`) to let all traffic flow unimpeded.
 - **Targeted Unblock**:
   1. Open **Tab 3 (Activity)** and filter for the blocked domain, IP, application subject, or L7 protocol;
-  2. Click **Quick Allow** (`快捷允许 (ALLOW)`) on the blocked entry; or
+  2. Click **Allow** (`允许 (ALLOW)`) on the blocked entry (or click **Create Rule from Entry** (`以此创建规则`) to fine-tune the rule before saving); or
   3. Open **Tab 2 (Rules)** to edit or delete the offending custom rule, adjust its `Resource Scope`, or turn off the matching `Network Gate` switch.
 
 ### 4.2 Emergency Teardown & Clean Removal

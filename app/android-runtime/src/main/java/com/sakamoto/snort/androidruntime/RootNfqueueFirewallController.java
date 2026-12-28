@@ -1318,7 +1318,7 @@ final class RootNfqueueFirewallController {
                     .append(" -p ").append(protocol).append(" --dport 53 -j RETURN; ");
         }
 
-        // OUTPUT pos 9..(8 + exemptOutputUids.length) (Decision 4B): explicit critical
+        // OUTPUT pos 10..(9 + exemptOutputUids.length) (Decision 4B): explicit critical
         // system/network UID exclusion table + Sakamoto self UID anti-loop exemption.
         // Uses `-g` (goto) so `-j RETURN` in SAKAMOTO_PRODUCT_EXEMPT_OUT returns
         // directly to built-in mangle OUTPUT without breaking netd/bw_* chains.

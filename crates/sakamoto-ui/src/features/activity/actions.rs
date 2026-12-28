@@ -59,8 +59,10 @@ impl Store {
 
     pub(super) fn refresh_activity(self, app: Coordinator) {
         if self.activity_busy.get_untracked() {
+            self.pending_refresh.set(true);
             return;
         }
+        self.pending_refresh.set(false);
         let kind = self.activity_kind.get_untracked();
         let kw = self.activity_keyword.get_untracked();
         let l7 = self.activity_l7_filter.get_untracked();
@@ -80,6 +82,10 @@ impl Store {
                 }
             }
             self.activity_busy.set(false);
+            if self.pending_refresh.get_untracked() {
+                self.pending_refresh.set(false);
+                self.refresh_activity(app);
+            }
         });
     }
 

@@ -310,6 +310,7 @@ impl ControlBackend for MockBackend {
         g.status.policy_effective_rules = Some(g.policy.config().saved_rule_count() as u32);
         let fwd_enabled = g.policy.forward_protection_enabled();
         g.status.forward_protection_enabled = Some(fwd_enabled);
+        g.status.over_budget_fail_closed = Some(g.policy.over_budget_fail_closed());
         g.status.forward_hook_state = Some(if matches!(g.status.profile, RuntimeProfile::Vpn) {
             "not_applicable_in_vpn_mode".to_string()
         } else if fwd_enabled {
@@ -682,12 +683,12 @@ fn slice2_rules_crud_gate_preset_conflict_and_clear_confirmation() {
         .expect("trigger expected_saved_revision conflict");
     app.wait_for_within("text:/修订号冲突|CONFLICT/", Duration::from_secs(5))
         .expect("conflict banner shown");
-    app.press("重新加载规则").expect("reload latest rules");
+    app.press("重新同步 / Resync").expect("resync latest rules");
     app.wait_for_within("text:/saved_revision=5/", Duration::from_secs(5))
         .expect("reloaded latest bumped revision");
     assert!(
-        !app.shows("修订号冲突"),
-        "conflict banner must be cleared after reload"
+        !app.shows("版本修订冲突"),
+        "conflict banner must be cleared after resync"
     );
 
     // Clear all rules requires explicit confirmation dialog
@@ -1409,4 +1410,87 @@ fn policy_authority_shared_by_id_scope_roundtrip() {
     );
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn slice6_h4_over_budget_degraded_banner_and_settings_conflict_resync() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = SharedBackendState::new(Platform::Linux, RuntimeProfile::LinuxHost);
+    {
+        let mut g = state.inner.lock().unwrap();
+        g.status.state = RuntimeState::Running;
+        g.status.core_ready = true;
+        g.status.adapter_available = true;
+        g.status.protection_running = true;
+        g.status.health = "degraded".into();
+        g.status.over_budget_fail_closed = Some(true);
+        g.status.queue_overflow_observed = Some(true);
+        g.status.queue_overflow_count = Some(7);
+        g.status.reassembly_fail_closed_drops = Some(3);
+        g.status.ct_fastpath_degraded = Some(true);
+        g.status.protection_degraded = Some(true);
+        g.status.protection_degraded_summary =
+            Some("queue_overflow=7; ct_fastpath_degraded".into());
+    }
+    let db_dir = make_trusted_test_dir();
+    let harness = SocketHarness::start(MockBackend::new(state.clone(), db_dir.join("obs.json")));
+    let mut app = start_headless_app(desktop_context(&harness.sock, 3));
+
+    // 1. Status tab surfaces the protection_degraded banner, causes, and counters,
+    //    and suppresses the duplicate generic `runtime_degraded` fault banner.
+    app.wait_for_within("text:/防护已降级/", Duration::from_secs(5))
+        .expect("degraded banner visible on status tab");
+    app.wait_for_within("text:/队列溢出 7 次/", Duration::from_secs(5))
+        .expect("human-readable queue overflow cause");
+    app.wait_for_within("text:/Root CT Fastpath 已降级/", Duration::from_secs(5))
+        .expect("human-readable ct-fastpath degraded cause");
+    app.wait_for_within("text:/重组\\/SNI 超预算 Fail-Closed 拦截 3 次/", Duration::from_secs(5))
+        .expect("reassembly_fail_closed_drops counter visible");
+    assert!(
+        app.wait_for_within("text:/告警: 运行时处于降级状态/", Duration::from_millis(200))
+            .is_err(),
+        "duplicate generic runtime_degraded fault banner must be suppressed while 2B banner is active"
+    );
+
+    // 2. Switch to Settings tab -> global degraded strip remains visible and
+    //    Over-Budget Fail-Closed toggle defaults to ON.
+    app.press("设置").expect("open settings tab");
+    app.wait_for_within("text:/防护已降级:/", Duration::from_secs(5))
+        .expect("global degraded strip visible outside status tab");
+    app.wait_for_within("text:/超预算防绕过严格拦截/", Duration::from_secs(5))
+        .expect("over-budget card visible");
+    app.wait_for_within("text:/已开启（默认：超预算 Fail-Closed 阻断）/", Duration::from_secs(5))
+        .expect("over-budget fail-closed defaults to enabled");
+
+    // Toggle OFF cleanly via rules.set_over_budget_fail_closed.
+    app.press("label:超预算防绕过严格拦截")
+        .expect("disable over-budget fail-closed");
+    app.wait_for_within("text:/已关闭（超预算放行且不晋升 Fastpath）/", Duration::from_secs(5))
+        .expect("over-budget switched to open/no-fastpath");
+    assert!(
+        !state.inner.lock().unwrap().policy.over_budget_fail_closed(),
+        "policy authority must persist over_budget_fail_closed=false"
+    );
+
+    // 3. External revision bump -> CAS conflict surfaces one-click Resync button in Settings.
+    state.bump_external_revision();
+    app.press("label:超预算防绕过严格拦截")
+        .expect("trigger CAS revision conflict on over-budget toggle");
+    app.wait_for_within("text:/重新同步 \\/ Resync/", Duration::from_secs(5))
+        .expect("settings conflict resync button visible");
+    app.press("重新同步 / Resync")
+        .expect("press one-click resync in settings");
+    app.wait_for_within("text:/已关闭（超预算放行且不晋升 Fastpath）/", Duration::from_secs(5))
+        .expect("resync refreshed revision and kept authoritative state");
+
+    // Retry enabling after resync succeeds cleanly.
+    app.press("label:超预算防绕过严格拦截")
+        .expect("enable over-budget after resync");
+    app.wait_for_within("text:/已开启（默认：超预算 Fail-Closed 阻断）/", Duration::from_secs(5))
+        .expect("over-budget re-enabled cleanly");
+    assert!(
+        state.inner.lock().unwrap().policy.over_budget_fail_closed(),
+        "policy authority must persist over_budget_fail_closed=true"
+    );
+    let _ = fs::remove_dir_all(&db_dir);
 }

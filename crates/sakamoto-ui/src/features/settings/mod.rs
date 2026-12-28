@@ -2,6 +2,7 @@ mod diagnostics;
 mod dns;
 mod forward;
 mod import_export;
+mod over_budget;
 mod state;
 mod view;
 

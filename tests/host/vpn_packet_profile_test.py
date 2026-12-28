@@ -59,13 +59,15 @@ public final class ProfileTest {
         });
     WorkerPlacementPreferences choices=new WorkerPlacementPreferences(prefs,
         vpn -> WorkerCpuPlacement.recommend(new int[]{0,1,2,3,4,5},
-            new int[]{150,150,150,150,512,512}, vpn));
+            new int[]{150,150,150,150,512,512}, vpn),
+        null, () -> new int[]{0,1,2,3,4,5});
     assert choices.savedWorkers().encode().equals("4,5");
     WorkerPlacementPreferences.Selection freshVpn=choices.select(
         RuntimeProfile.VPN,null,null,false,null,null,null);
     assert freshVpn.workers.encode().equals("1,2,3,4") && freshVpn.tunIoCpuId==5;
     WorkerPlacementPreferences twoCore=new WorkerPlacementPreferences(prefs,
-        vpn -> WorkerCpuPlacement.recommend(new int[]{0,1}, null, vpn));
+        vpn -> WorkerCpuPlacement.recommend(new int[]{0,1}, null, vpn),
+        null, () -> new int[]{0,1});
     try {
       twoCore.select(RuntimeProfile.VPN,null,null,false,null,null,null);
       throw new AssertionError("insufficient cores accepted for VPN");
@@ -84,7 +86,7 @@ public final class ProfileTest {
           RuntimeProfile.VPN,parts[0],parts[1],false,null,null,null);
       assert choices.persist(RuntimeProfile.VPN,selection.workers,selection.tunIoCpuId);
       assert choices.persist(RuntimeProfile.ROOT,selection.workers,null);
-      choices=new WorkerPlacementPreferences(prefs);
+      choices=new WorkerPlacementPreferences(prefs, null, null, () -> new int[]{0,1,2,3,4,5});
       WorkerPlacementPreferences.Selection restart=choices.select(
           RuntimeProfile.VPN,null,null,false,null,null,null);
       assert restart.workers.encode().equals(parts[0]);

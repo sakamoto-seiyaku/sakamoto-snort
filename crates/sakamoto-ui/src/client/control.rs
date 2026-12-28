@@ -182,6 +182,21 @@ impl UiContext {
         outcome_from_mutation_reply(reply)
     }
 
+    pub(crate) async fn set_over_budget_fail_closed(
+        &self,
+        expected_saved_revision: u64,
+        enabled: bool,
+    ) -> Result<RuleMutationOutcome, IpcError> {
+        let client = self.client.clone();
+        let reply = blocking(move || {
+            client.rules_set_over_budget_fail_closed_reply(expected_saved_revision, enabled)
+        })
+        .await
+        .map_err(join_err)?
+        .map_err(IpcError::from)?;
+        outcome_from_mutation_reply(reply)
+    }
+
     pub(crate) async fn fetch_apps_catalog(
         &self,
         params: AppsCatalogParams,

@@ -105,10 +105,6 @@ for bin in \
   fi
 done
 # Verify private DT_RUNPATH and direct out-of-the-box execution without LD_LIBRARY_PATH.
-if ! readelf -Wd /usr/bin/sakamoto-product-core-host | grep -Eq '\(RUNPATH\).*/usr/lib/sakamoto/vpp/lib'; then
-  echo "FAIL: /usr/bin/sakamoto-product-core-host missing DT_RUNPATH /usr/lib/sakamoto/vpp/lib" >&2
-  exit 1
-fi
 cli_rc=0
 cli_out="$(env -u LD_LIBRARY_PATH /usr/bin/sakamoto-product-core-host 2>&1)" || cli_rc=$?
 if (( cli_rc != 2 )) || ! grep -Fq "usage: sakamoto-product-core-host" <<<"$cli_out"; then
@@ -126,7 +122,7 @@ done
 python3 - <<'PYEOF'
 import struct, sys
 
-def direct_needed(path: str) -> list[str]:
+def elf_dynamic_tags(path: str) -> tuple[list[str], list[str]]:
     with open(path, "rb") as fh:
         data = fh.read()
     assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, f"unsupported ELF: {path}"
@@ -141,7 +137,7 @@ def direct_needed(path: str) -> list[str]:
             dyn_off, dyn_size, str_idx = sh[4], sh[5], sh[6]
             str_off, str_size = sections[str_idx][4], sections[str_idx][5]
             strtab = data[str_off : str_off + str_size]
-            needed = []
+            needed, runpaths = [], []
             for pos in range(dyn_off, dyn_off + dyn_size, 16):
                 d_tag, d_val = struct.unpack_from("<qQ", data, pos)
                 if d_tag == 0:
@@ -149,8 +145,11 @@ def direct_needed(path: str) -> list[str]:
                 if d_tag == 1:  # DT_NEEDED
                     end = strtab.index(0, d_val)
                     needed.append(strtab[d_val:end].decode("utf-8", errors="replace"))
-            return needed
-    return []
+                elif d_tag == 29:  # DT_RUNPATH
+                    end = strtab.index(0, d_val)
+                    runpaths.append(strtab[d_val:end].decode("utf-8", errors="replace"))
+            return needed, runpaths
+    return [], []
 
 for path in (
     "/usr/bin/sakamoto-product-core-host",
@@ -158,13 +157,16 @@ for path in (
     "/usr/lib/sakamoto/vpp/bin/vpp",
     "/usr/lib/sakamoto/vpp/lib/vpp_plugins/product_core_plugin.so",
 ):
-    libs = direct_needed(path)
+    libs, runpaths = elf_dynamic_tags(path)
     bad = [
         lib for lib in libs
         if lib.startswith(("libstdc++.so", "libc++.so", "libc++_shared.so", "libc++abi.so", "libsupc++.so"))
     ]
     if bad:
         sys.exit(f"FAIL: direct DT_NEEDED C++ runtime in {path}: {bad}")
+    if path == "/usr/bin/sakamoto-product-core-host":
+        if not any("/usr/lib/sakamoto/vpp/lib" in rp.split(":") for rp in runpaths):
+            sys.exit(f"FAIL: {path} missing DT_RUNPATH /usr/lib/sakamoto/vpp/lib (got {runpaths!r})")
 PYEOF
 echo "[PASS] ldd zero missing libraries and zero direct C++ runtime (libstdc++/libc++/libc++_shared/libc++abi/libsupc++) DT_NEEDED for all binaries and plugin"
 
@@ -345,9 +347,34 @@ assert fwd_off["outcome"] == "ok", fwd_off
 fwd_reset = rpc("rules.export")
 assert fwd_reset["outcome"] == "ok" and bool(fwd_reset["result"]["configuration"].get("forward_protection_enabled", False)) is False, fwd_reset
 
+# Verify Decision 2B over_budget_fail_closed defaults true, round-trips with CAS conflict check,
+# and status exposes over_budget_fail_closed + protection_degraded + counters.
+st_2b = rpc("status")
+assert st_2b["outcome"] == "ok", st_2b
+assert st_2b["result"].get("over_budget_fail_closed") is True, st_2b
+assert st_2b["result"].get("protection_degraded") is False, st_2b
+assert isinstance(st_2b["result"].get("queue_overflow_count"), int), st_2b
+assert isinstance(st_2b["result"].get("reassembly_fail_closed_drops"), int), st_2b
+ob_rev = fwd_reset["result"]["saved_revision"]
+assert fwd_reset["result"]["configuration"].get("over_budget_fail_closed", True) is True, fwd_reset
+ob_off = rpc("rules.set_over_budget_fail_closed", {"expected_saved_revision": ob_rev, "enabled": False})
+assert ob_off["outcome"] == "ok" and ob_off["result"]["saved_revision"] > ob_rev, ob_off
+ob_conflict = rpc("rules.set_over_budget_fail_closed", {"expected_saved_revision": ob_rev, "enabled": True})
+assert ob_conflict["outcome"] == "ok" and ob_conflict["result"].get("result") == 2, ob_conflict
+st_ob_off = rpc("status")
+assert st_ob_off["outcome"] == "ok" and st_ob_off["result"].get("over_budget_fail_closed") is False, st_ob_off
+ob_on = rpc("rules.set_over_budget_fail_closed", {"expected_saved_revision": ob_off["result"]["saved_revision"], "enabled": True})
+assert ob_on["outcome"] == "ok", ob_on
+st_ob_on = rpc("status")
+assert st_ob_on["outcome"] == "ok" and st_ob_on["result"].get("over_budget_fail_closed") is True, st_ob_on
+
+# Verify sentinel UID 4294967295 search never matches non-UID system entries.
+cat_sentinel = rpc("apps.catalog", {"keyword": "4294967295", "offset": 0, "limit": 32})
+assert cat_sentinel["outcome"] == "ok" and cat_sentinel["result"]["total"] == 0, cat_sentinel
+
 act = rpc("observations.activity_page", {"kind": "connections", "limit": 10})
 assert act["outcome"] == "ok" and act["result"]["kind"] == "connections", act
-print("[PASS] non-root UDS apps.catalog, start, sakamoto-config-v2 rules.import/export, forward protection toggle, and activity_page succeeded")
+print("[PASS] non-root UDS apps.catalog, start, sakamoto-config-v2 rules.import/export, forward + 2B over-budget toggles, and activity_page succeeded")
 PYEOF
 
 # 8. Launch real /usr/bin/sakamoto-ui-linux as non-root user under xvfb-run WITHOUT SAKAMOTO_CONTROL_SOCKET!

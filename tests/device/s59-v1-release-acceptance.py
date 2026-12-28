@@ -2027,7 +2027,7 @@ class Acceptance:
             "late_arrivals": 0,
         }
 
-    def run_adr0002_ui_kill_reconnect(self, http_allow, http_block) -> dict:
+    def run_adr0002_ui_kill_reconnect(self, http_allow, http_block, *, uid: str | None = None) -> dict:
         pids_before = self.find_pids()
         assert len(pids_before["ui"]) >= 1, f"UI process missing: {pids_before}"
         assert len(pids_before["runtime"]) == 1, f":runtime process missing: {pids_before}"
@@ -2064,12 +2064,14 @@ class Acceptance:
             self.args.allow_port,
             "/s59-ui-dead-allow",
             timeout_ms=ALLOWED_HTTP_TIMEOUT_MS,
+            uid=uid,
         )
         while_ui_dead_block = self.send_http_from_device(
             "portblocked.s59.test",
             self.args.block_port,
             "/s59-ui-dead-block",
             timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
+            uid=uid,
         )
         dead_allow_reqs = [r for r in http_allow.requests(after=allow_cursor) if r.get("host") == "allowed.s59.test"]
         dead_block_leaks = http_block.requests(after=block_cursor)
@@ -2105,6 +2107,7 @@ class Acceptance:
     def audit_cumulative_leaks(self, http_allow, http_block, dns_peer, label: str) -> dict:
         allowed_paths = {
             "/s59-root-allow",
+            "/s59-root-self-exempt",
             "/s59-vpn-allow",
             "/s59-ui-dead-allow",
         }
@@ -2199,16 +2202,19 @@ class Acceptance:
             assert "uid=0" in ksu_after, f"KernelSU grant lost after install -r: {ksu_after}"
             self.app_uid = self.su(f"stat -c %u {FILES_ROOT}").strip()
             assert self.app_uid.isdigit(), f"failed to resolve app UID for {PKG}: {self.app_uid!r}"
-            # Production VpnTunPlatformSession self-excludes Sakamoto's own package UID (cut8a)
-            # so VPP egress never loops through TUN. Use com.android.shell (UID 2000), which is
-            # present on every Android device, holds android.permission.INTERNET, is exempt from
-            # APP_STANDBY/APP_BACKGROUND netpolicy blocks, and routes through the VPN TUN.
+            # Both production Root mode (H3 Decision 4B symmetric self + core system UID exemption)
+            # and VpnTunPlatformSession (cut8a self-exclusion) exempt Sakamoto's own package UID
+            # so VPP/DNS egress never loops. Use com.android.shell (UID 2000), which is present on
+            # every Android device, holds android.permission.INTERNET, is exempt from
+            # APP_STANDBY/APP_BACKGROUND netpolicy blocks, and traverses both Root NFQUEUE and VPN TUN.
+            self.root_probe_uid = "2000"
             self.vpn_app_uid = "2000"
             self.result["checks"]["upgrade_preservation"] = {
                 "hashes_identical": True,
                 "hashes": post_install_hashes,
                 "kernelsu_preserved": ksu_after,
                 "app_uid": self.app_uid,
+                "root_probe_uid": self.root_probe_uid,
                 "vpn_app_uid": self.vpn_app_uid,
             }
 
@@ -2263,14 +2269,34 @@ class Acceptance:
                         "/s59-root-blocked-port",
                         connect_delay_s=0.0,
                         timeout_ms=BLOCKED_TCP_TIMEOUT_MS,
+                        uid=self.root_probe_uid,
                     )
                     root_port_state["ts"] = time.monotonic()
 
-                self.configure_rules_via_ui("root", on_port_rule_ready=_fire_root_port_blocked)
+                self.configure_rules_via_ui(
+                    "root",
+                    on_port_rule_ready=_fire_root_port_blocked,
+                    uid=self.root_probe_uid,
+                )
                 root_port_blocked = root_port_state["res"]
                 root_block_cursor = root_port_state["cursor"]
                 root_port_block_ts = float(root_port_state["ts"])
                 self.configure_dns_save_via_ui("root")
+
+                # Decision 4B self-exemption sanity check: Sakamoto's own UID bypasses NFQUEUE
+                # cleanly without looping/blocking even while port/domain rules are active.
+                # Run BEFORE capturing `root_post_cursors` inside `run_traffic_probes` so the
+                # settle window's late-arrival check only watches post-probe silence.
+                self_exempt_probe = self.send_http_from_device(
+                    "allowed.s59.test",
+                    self.args.allow_port,
+                    "/s59-root-self-exempt",
+                    timeout_ms=ALLOWED_HTTP_TIMEOUT_MS,
+                    uid=self.app_uid,
+                )
+                assert self_exempt_probe["has_200_ok"], (
+                    f"root: Decision 4B self-exemption probe failed for own uid={self.app_uid}: {self_exempt_probe}"
+                )
 
                 # Execute the remaining 4 Root traffic probes, then overlap useful verification work
                 # with VPP's 30s SYN-drop expiry AND the >=5.5s post-probe settle window.
@@ -2281,15 +2307,19 @@ class Acceptance:
                     dns_peer,
                     root_gen,
                     pre_port_blocked=(root_port_blocked, root_block_cursor),
+                    uid=self.root_probe_uid,
                 )
+                root_traffic["self_exempt_probe"] = self_exempt_probe
 
                 exported_doc, ping_line = self.verify_tab4_export_and_health_ping("root")
                 self.result["checks"]["negative_security"] = self.run_negative_security_checks()
-                conn_badge, dns_badge = self.verify_tab3_activity_ui("root")
+                conn_badge, dns_badge = self.verify_tab3_activity_ui("root", uid=self.root_probe_uid)
                 root_traffic["tab3_connections_badge"] = conn_badge
                 root_traffic["tab3_dns_badge"] = dns_badge
 
-                adr0002_res = self.run_adr0002_ui_kill_reconnect(http_allow, http_block)
+                adr0002_res = self.run_adr0002_ui_kill_reconnect(
+                    http_allow, http_block, uid=self.root_probe_uid
+                )
 
                 # Verify >=5.5s elapsed since root_probe_done_ts (0s sleep in practice) and late_arrivals == 0
                 root_traffic["post_probe_settle"] = self.verify_post_probe_settle_and_late_arrivals(
@@ -2302,6 +2332,7 @@ class Acceptance:
                     root_gen,
                     "root-sqlite",
                     wait_for_port_block_deadline=root_port_block_ts + 42.0,
+                    uid=self.root_probe_uid,
                 )
                 self._mark("root:sqlite-audit-done")
 
@@ -2318,7 +2349,9 @@ class Acceptance:
                 self._cleanup_test_sockets()
 
                 # Post-stop SQLite attribution audit for Root mode (after flow-end flush)
-                root_post_stop_sqlite = self.inspect_sqlite_observation(root_gen, "root-post-stop-sqlite")
+                root_post_stop_sqlite = self.inspect_sqlite_observation(
+                    root_gen, "root-post-stop-sqlite", uid=self.root_probe_uid
+                )
                 self._mark("root:post-stop-done")
 
                 self.result["checks"]["root_mode"] = {
@@ -2364,9 +2397,8 @@ class Acceptance:
                 else:
                     self.dump_ui(save_as="vpn-rules-preserved")
                 self._mark("vpn:rules-preserved-done")
-                # Production VPN self-excludes Sakamoto's own UID (cut8a), so rebind the two
-                # test rules via Tab 2 UI to the non-Sakamoto third-party app UID before VPN probes.
-                if self.vpn_app_uid != self.app_uid:
+                # Rebind rules only if VPN probe UID differs from Root probe UID.
+                if self.vpn_app_uid != self.root_probe_uid:
                     self.rebind_rule_uid_via_ui("S59Block18082", self.vpn_app_uid, "vpn-tab2-rebind-port")
                     self.rebind_rule_uid_via_ui("标准规则：广告网络", self.vpn_app_uid, "vpn-tab2-rebind-preset")
                     self._mark("vpn:rules-rebound-uid-done")

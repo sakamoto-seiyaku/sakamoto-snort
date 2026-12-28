@@ -6,7 +6,8 @@
 use super::Store;
 use crate::app::{Coordinator, QuickRuleAction};
 use crate::shared::formatting::{
-    format_bytes_human, format_l7_protocol_badge, format_scope_drop_reason, valid_uid,
+    format_bytes_human, format_l7_protocol_badge, format_scope_drop_reason, format_subject_inline,
+    subject_explicit_uid, valid_uid,
 };
 use crate::shared::widgets::{
     badge, card, chip_button, danger_button, primary_button, secondary_button, styled_input,
@@ -14,7 +15,7 @@ use crate::shared::widgets::{
 };
 use nsh_base::theme;
 use nsh_core::prelude::*;
-use sakamoto_control_ipc::{ActivityItem, ActivityKind};
+use sakamoto_control_ipc::{ActivityItem, ActivityKind, AppsCatalogReply};
 
 const ACTIVITY_QUICK_L7_CHIPS: &[(&str, &str)] = &[
     ("", "全部协议"),
@@ -170,6 +171,11 @@ fn filter_and_pagination_card(store: Store, app: Coordinator) -> impl IntoElemen
                 )),
         )
         .child(crate::shared::feedback::feedback(store.activity_feedback))
+        .child(crate::shared::feedback::conflict_resync_action(
+            move || store.quick_rule_conflict.get(),
+            move || app.rules_busy(),
+            move || app.resync_after_conflict(),
+        ))
         .child(when(
             move || store.activity_error.with(Option::is_some),
             move || {
@@ -197,10 +203,31 @@ pub(crate) fn format_activity_action_badge(action: &str) -> (String, BadgeTone) 
     }
 }
 
+pub(crate) fn format_activity_subject_with_catalog(
+    item: &ActivityItem,
+    catalog: Option<&AppsCatalogReply>,
+) -> String {
+    let clean_sub = item.subject.trim();
+    if !clean_sub.is_empty() {
+        let uid_opt = subject_explicit_uid(clean_sub);
+        return format_subject_inline(Some(clean_sub), uid_opt, catalog);
+    }
+    let clean_uid = if let Some(raw_uid) = item.raw_uid {
+        valid_uid(Some(raw_uid))
+    } else if item.uid != 0 && item.uid != u32::MAX {
+        Some(item.uid)
+    } else {
+        None
+    };
+    match clean_uid {
+        Some(uid) => format_subject_inline(None, Some(uid), catalog),
+        None => "未知主体".to_string(),
+    }
+}
+
 pub(crate) fn format_activity_subject(item: &ActivityItem, app: Coordinator) -> String {
-    let raw_uid = item.raw_uid.or_else(|| valid_uid(Some(item.uid)));
-    let subject = (!item.subject.trim().is_empty()).then_some(item.subject.as_str());
-    app.subject_display_inline(subject, raw_uid)
+    let catalog = app.apps_catalog_snapshot();
+    format_activity_subject_with_catalog(item, catalog.as_ref())
 }
 
 fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
@@ -402,4 +429,82 @@ fn activity_list_card(store: Store, app: Coordinator) -> impl IntoElement {
                     )
             },
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sakamoto_control_ipc::{AppCatalogItem, AppCatalogKind, AppCatalogSource, Platform};
+
+    fn catalog_with_root() -> AppsCatalogReply {
+        AppsCatalogReply {
+            platform: Platform::Linux,
+            revision: 1,
+            generated_at_us: 1,
+            source: AppCatalogSource::Passwd,
+            stale: false,
+            truncated: false,
+            total: 1,
+            items: vec![AppCatalogItem {
+                uid: 0,
+                subject: "linux.uid:0".into(),
+                subject_id: 1,
+                package: None,
+                label: "root".into(),
+                kind: AppCatalogKind::System,
+                user_id: None,
+                profile: None,
+                available: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn activity_subject_never_confuses_unknown_or_non_uid_zero_with_root() {
+        let cat = catalog_with_root();
+        let mut item = ActivityItem {
+            id: "a1".into(),
+            kind: ActivityKind::Connections,
+            timestamp_us: 1,
+            uid: 0,
+            subject: "unknown".into(),
+            subject_id: 0,
+            raw_uid: None,
+            network: 1,
+            family: 4,
+            protocol: 6,
+            direction: 3,
+            src_ip: "10.0.0.2".into(),
+            src_port: 40000,
+            dst_ip: "1.1.1.1".into(),
+            dst_port: 443,
+            ..ActivityItem::default()
+        };
+        assert_eq!(format_activity_subject_with_catalog(&item, Some(&cat)), "未知主体");
+
+        item.subject = String::new();
+        assert_eq!(format_activity_subject_with_catalog(&item, Some(&cat)), "未知主体");
+
+        item.subject = "linux.svc:nginx.service".into();
+        item.raw_uid = Some(0);
+        let svc = format_activity_subject_with_catalog(&item, Some(&cat));
+        assert!(svc.contains("nginx.service") && !svc.contains("root"));
+
+        item.subject = "subnet:192.168.43.0/24".into();
+        let sub = format_activity_subject_with_catalog(&item, Some(&cat));
+        assert!(sub.contains("192.168.43.0/24") && !sub.contains("root"));
+
+        // Genuine root is displayed accurately.
+        item.subject = "linux.uid:0".into();
+        assert_eq!(
+            format_activity_subject_with_catalog(&item, Some(&cat)),
+            "root (linux.uid:0)"
+        );
+        item.subject = String::new();
+        item.raw_uid = Some(0);
+        assert_eq!(
+            format_activity_subject_with_catalog(&item, Some(&cat)),
+            "root (linux.uid:0)"
+        );
+    }
 }

@@ -187,19 +187,21 @@ impl ObservationStore {
 
     fn flow_matches_subject(&self, baseline: &Baseline, filter_lower: &str) -> bool {
         let (subj, _, raw_uid) = self.baseline_subject_info(baseline);
+        let filter_uid = effective_filter_uid(&subj, raw_uid);
         contains_ascii_lower(&subj, filter_lower)
-            || raw_uid.is_some_and(|u| u32_contains(u, filter_lower))
+            || filter_uid.is_some_and(|u| u32_contains(u, filter_lower))
     }
 
     fn dns_matches_subject(&self, stored: &DnsStored, filter_lower: &str) -> bool {
         let (subj, _, raw_uid) = self.dns_subject_info(stored);
+        let filter_uid = effective_filter_uid(&subj, raw_uid);
         contains_ascii_lower(&subj, filter_lower)
-            || raw_uid.is_some_and(|u| u32_contains(u, filter_lower))
+            || filter_uid.is_some_and(|u| u32_contains(u, filter_lower))
     }
 
     fn flow_matches_keyword(&self, baseline: &Baseline, keyword: &str) -> bool {
         let rec = &baseline.record;
-        let (subj, _, _) = self.baseline_subject_info(baseline);
+        let (subj, _, raw_uid) = self.baseline_subject_info(baseline);
         if contains_ascii_lower(&subj, keyword) {
             return true;
         }
@@ -235,9 +237,10 @@ impl ObservationStore {
                 return true;
             }
         }
+        let keyword_uid = effective_filter_uid(&subj, raw_uid);
         if u32_contains(u32::from(rec.ports[0]), keyword)
             || u32_contains(u32::from(rec.ports[1]), keyword)
-            || u32_contains(rec.uid, keyword)
+            || keyword_uid.is_some_and(|uid| u32_contains(uid, keyword))
         {
             return true;
         }
@@ -245,11 +248,12 @@ impl ObservationStore {
     }
 
     fn dns_matches_keyword(&self, stored: &DnsStored, keyword: &str) -> bool {
-        let (subj, _, _) = self.dns_subject_info(stored);
+        let (subj, _, raw_uid) = self.dns_subject_info(stored);
         if contains_ascii_lower(&subj, keyword) {
             return true;
         }
-        dns_matches_keyword(stored, keyword)
+        let keyword_uid = effective_filter_uid(&subj, raw_uid);
+        dns_matches_keyword_with_uid(stored, keyword, keyword_uid)
     }
 
     pub(super) fn flow_activity_item(
@@ -548,7 +552,35 @@ fn action_label_lower(action: u8) -> &'static str {
     }
 }
 
-fn dns_matches_keyword(stored: &DnsStored, keyword: &str) -> bool {
+/// Returns the effective numeric UID eligible for keyword and subject filter matching.
+/// Excludes sentinel `u32::MAX` (`4294967295`) and prevents `unknown` or non-UID
+/// subjects (`linux.svc:*`, `subnet:*`, `device.ip:*`) with placeholder `uid == 0`
+/// from spuriously matching `"0"` as root, while preserving genuine UID 0 (`*.uid:0`).
+fn effective_filter_uid(subject: &str, raw_uid: Option<u32>) -> Option<u32> {
+    let uid = raw_uid.filter(|&u| u != u32::MAX)?;
+    let trimmed = subject.trim();
+    if trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed.starts_with("linux.svc:")
+        || trimmed.starts_with("subnet:")
+        || trimmed.starts_with("device.ip:")
+    {
+        return None;
+    }
+    if uid == 0
+        && !trimmed.is_empty()
+        && !trimmed.ends_with(".uid:0")
+        && !trimmed.eq_ignore_ascii_case("root")
+    {
+        return None;
+    }
+    Some(uid)
+}
+
+fn dns_matches_keyword_with_uid(
+    stored: &DnsStored,
+    keyword: &str,
+    keyword_uid: Option<u32>,
+) -> bool {
     let rec = &stored.record;
     let proto = protocol_keyword(rec.protocol);
     if !proto.is_empty() && proto.contains(keyword) {
@@ -565,7 +597,7 @@ fn dns_matches_keyword(stored: &DnsStored, keyword: &str) -> bool {
     }
     if u32_contains(u32::from(rec.source_port), keyword)
         || u32_contains(u32::from(rec.resolver_port), keyword)
-        || u32_contains(rec.uid, keyword)
+        || keyword_uid.is_some_and(|uid| u32_contains(uid, keyword))
     {
         return true;
     }
@@ -748,5 +780,189 @@ mod l7_filter_tests {
         assert!(flow_matches_l7(&quic_flow, "quic"));
         assert!(flow_matches_l7(&quic_flow, "http3"));
         assert!(!flow_matches_l7(&quic_flow, "http2"));
+    }
+
+    #[test]
+    fn keyword_and_subject_filters_exclude_sentinel_u32_max_and_unknown_or_non_uid_zero() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sakamoto-store-kw-test-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let mut store = ObservationStore::open(&tmp).expect("open temp ObservationStore");
+
+        // 1. Flow with sentinel UID (u32::MAX = 4294967295) must NOT match "4294967295".
+        let mut sentinel_rec = FlowRecord::default();
+        sentinel_rec.uid = u32::MAX;
+        sentinel_rec.ports = [443, 55555];
+        sentinel_rec.family = 4;
+        sentinel_rec.addresses = vec![1, 1, 1, 1, 2, 2, 2, 2];
+        let sentinel_flow = Baseline {
+            record: sentinel_rec,
+            subject: Some("unknown".into()),
+            first_end_us: Some(1),
+            first_end_clock: None,
+        };
+        assert!(!store.flow_matches_keyword(&sentinel_flow, "4294967295"));
+        assert!(!store.flow_matches_subject(&sentinel_flow, "4294967295"));
+
+        // 2. Flow with subject="unknown" and placeholder uid=0 must NOT match "0".
+        let mut unknown_zero_rec = FlowRecord::default();
+        unknown_zero_rec.uid = 0;
+        unknown_zero_rec.ports = [443, 55555];
+        unknown_zero_rec.family = 4;
+        unknown_zero_rec.addresses = vec![1, 1, 1, 1, 2, 2, 2, 2];
+        let unknown_zero_flow = Baseline {
+            record: unknown_zero_rec.clone(),
+            subject: Some("unknown".into()),
+            first_end_us: Some(2),
+            first_end_clock: None,
+        };
+        assert!(!store.flow_matches_keyword(&unknown_zero_flow, "0"));
+        assert!(!store.flow_matches_subject(&unknown_zero_flow, "0"));
+
+        // 3. Non-UID subjects (`linux.svc:*`, `subnet:*`, `device.ip:*`) with uid=0 must NOT match "0".
+        let svc_zero_flow = Baseline {
+            record: unknown_zero_rec.clone(),
+            subject: Some("linux.svc:nginx.service".into()),
+            first_end_us: Some(3),
+            first_end_clock: None,
+        };
+        let subnet_zero_flow = Baseline {
+            record: unknown_zero_rec.clone(),
+            subject: Some("subnet:192.168.1.1/24".into()),
+            first_end_us: Some(4),
+            first_end_clock: None,
+        };
+        let device_ip_zero_flow = Baseline {
+            record: unknown_zero_rec.clone(),
+            subject: Some("device.ip:192.168.1.2".into()),
+            first_end_us: Some(5),
+            first_end_clock: None,
+        };
+        for flow in [&svc_zero_flow, &subnet_zero_flow, &device_ip_zero_flow] {
+            assert!(!store.flow_matches_keyword(flow, "0"));
+            assert!(!store.flow_matches_subject(flow, "0"));
+        }
+
+        // 4. Genuine UID 0 (`linux.uid:0`) MUST still match "0" on both keyword and subject filters.
+        let genuine_root_flow = Baseline {
+            record: unknown_zero_rec,
+            subject: Some("linux.uid:0".into()),
+            first_end_us: Some(6),
+            first_end_clock: None,
+        };
+        assert!(store.flow_matches_keyword(&genuine_root_flow, "0"));
+        assert!(store.flow_matches_subject(&genuine_root_flow, "0"));
+
+        // 5. DNS records: sentinel u32::MAX must NOT match "4294967295";
+        //    `unknown` / non-UID subjects with uid=0 must NOT match "0"; `linux.uid:0` MUST match.
+        let mut dns_rec = DnsRecord::default();
+        dns_rec.uid = u32::MAX;
+        dns_rec.source_port = 5353;
+        dns_rec.resolver_port = 53;
+        dns_rec.family = 4;
+        dns_rec.source_address[0..4].copy_from_slice(&[1, 1, 1, 1]);
+        dns_rec.resolver_address[0..4].copy_from_slice(&[8, 8, 8, 8]);
+        dns_rec.name = "example.com".into();
+        let sentinel_dns = DnsStored {
+            record: dns_rec.clone(),
+            received_us: 1,
+            received_clock: None,
+            subject: Some("unknown".into()),
+        };
+        assert!(!store.dns_matches_keyword(&sentinel_dns, "4294967295"));
+        assert!(!store.dns_matches_subject(&sentinel_dns, "4294967295"));
+
+        dns_rec.uid = 0;
+        let unknown_zero_dns = DnsStored {
+            record: dns_rec.clone(),
+            received_us: 2,
+            received_clock: None,
+            subject: Some("unknown".into()),
+        };
+        let svc_zero_dns = DnsStored {
+            record: dns_rec.clone(),
+            received_us: 3,
+            received_clock: None,
+            subject: Some("linux.svc:systemd-resolved.service".into()),
+        };
+        let subnet_zero_dns = DnsStored {
+            record: dns_rec.clone(),
+            received_us: 4,
+            received_clock: None,
+            subject: Some("subnet:192.168.1.1/24".into()),
+        };
+        let device_ip_zero_dns = DnsStored {
+            record: dns_rec.clone(),
+            received_us: 5,
+            received_clock: None,
+            subject: Some("device.ip:192.168.1.2".into()),
+        };
+        for dns in [
+            &unknown_zero_dns,
+            &svc_zero_dns,
+            &subnet_zero_dns,
+            &device_ip_zero_dns,
+        ] {
+            assert!(!store.dns_matches_keyword(dns, "0"));
+            assert!(!store.dns_matches_subject(dns, "0"));
+        }
+
+        let root_dns = DnsStored {
+            record: dns_rec,
+            received_us: 6,
+            received_clock: None,
+            subject: Some("linux.uid:0".into()),
+        };
+        assert!(store.dns_matches_keyword(&root_dns, "0"));
+        assert!(store.dns_matches_subject(&root_dns, "0"));
+
+        // 6. End-to-end `query_activity_page` with `subject: Some("0")` on both Connections and DNS:
+        //    must return ONLY genuine `linux.uid:0` entries and exclude all non-UID / `unknown` zero records.
+        store.state.recent.insert("f-unknown".into(), unknown_zero_flow);
+        store.state.recent.insert("f-svc".into(), svc_zero_flow);
+        store.state.recent.insert("f-subnet".into(), subnet_zero_flow);
+        store.state.recent.insert("f-device".into(), device_ip_zero_flow);
+        store.state.recent.insert("f-root".into(), genuine_root_flow);
+
+        store.state.dns.insert("d-unknown".into(), unknown_zero_dns);
+        store.state.dns.insert("d-svc".into(), svc_zero_dns);
+        store.state.dns.insert("d-subnet".into(), subnet_zero_dns);
+        store.state.dns.insert("d-device".into(), device_ip_zero_dns);
+        store.state.dns.insert("d-root".into(), root_dns);
+
+        let conn_page = store.query_activity_page(
+            &sakamoto_product_observation::activity::ActivityPageParams {
+                kind: sakamoto_product_observation::activity::ActivityKind::Connections,
+                offset: 0,
+                limit: 20,
+                keyword: None,
+                subject: Some("0".into()),
+                l7_protocol: None,
+            },
+            "test",
+        );
+        assert_eq!(conn_page.total, 1);
+        assert_eq!(conn_page.items.len(), 1);
+        assert_eq!(conn_page.items[0].subject, "linux.uid:0");
+
+        let dns_page = store.query_activity_page(
+            &sakamoto_product_observation::activity::ActivityPageParams {
+                kind: sakamoto_product_observation::activity::ActivityKind::Dns,
+                offset: 0,
+                limit: 20,
+                keyword: None,
+                subject: Some("0".into()),
+                l7_protocol: None,
+            },
+            "test",
+        );
+        assert_eq!(dns_page.total, 1);
+        assert_eq!(dns_page.items.len(), 1);
+        assert_eq!(dns_page.items[0].subject, "linux.uid:0");
+
+        drop(store);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

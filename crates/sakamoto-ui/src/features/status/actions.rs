@@ -29,8 +29,10 @@ impl Store {
 
     pub(crate) fn refresh_status(self, app: Coordinator) {
         if self.status_busy.get_untracked() {
+            self.pending_refresh.set(true);
             return;
         }
+        self.pending_refresh.set(false);
         self.status_busy.set(true);
         app.spawn_task(async move {
             let ctx = app.context();
@@ -44,8 +46,16 @@ impl Store {
                 }
             }
             self.status.set(Some(snap));
-            self.status_busy.set(false);
+            self.finish_and_drain(app);
         });
+    }
+
+    fn finish_and_drain(self, app: Coordinator) {
+        self.status_busy.set(false);
+        if self.pending_refresh.get_untracked() {
+            self.pending_refresh.set(false);
+            self.refresh_status(app);
+        }
     }
 
     pub(super) fn select_profile(self, option: ProfileOption) {
@@ -82,7 +92,7 @@ impl Store {
                     if let Some(action) = selected.and_then(|p| p.prepare) {
                         if let Err(message) = app.host_action(action).await {
                             self.report(message);
-                            self.status_busy.set(false);
+                            self.finish_and_drain(app);
                             return;
                         }
                     }
@@ -114,7 +124,7 @@ impl Store {
                     )));
                 }
             }
-            self.status_busy.set(false);
+            self.finish_and_drain(app);
         });
     }
 }

@@ -18,22 +18,40 @@ impl Store {
 
     pub(crate) fn refresh_rules(self, app: Coordinator) {
         if self.rules_busy.get_untracked() {
+            self.pending_refresh.set(true);
             return;
         }
+        self.pending_refresh.set(false);
         self.rules_busy.set(true);
         self.rules_error.set(None);
         app.spawn_task(async move {
             match app.context().export_rules().await {
                 Ok(snap) => {
+                    let rev = snap.saved_revision;
+                    let was_resync = self.preserve_editor_on_resync.get_untracked();
                     app.apply_rules_snapshot(snap, false);
                     self.rules_error.set(None);
+                    self.gate_conflict.set(false);
+                    if was_resync {
+                        if self.resync_editor_detached.get_untracked() {
+                            self.resync_editor_detached.set(false);
+                            self.rules_feedback.set(Some(format!(
+                                "已重新同步最新规则修订号 (saved_revision={rev})；原编辑规则已被外部移除或变更，当前表单已切为新建草稿（输入已保留）。"
+                            )));
+                        } else {
+                            self.rules_feedback.set(Some(format!(
+                                "已重新同步最新规则修订号 (saved_revision={rev})，当前表单输入已保留。"
+                            )));
+                        }
+                    }
                 }
                 Err(err) => {
+                    self.preserve_editor_on_resync.set(false);
                     self.rules_feedback.set(None);
                     self.rules_error.set(Some(err));
                 }
             }
-            self.rules_busy.set(false);
+            self.finish_and_drain(app);
         });
     }
 
@@ -143,7 +161,7 @@ impl Store {
                     self.rules_feedback.set(None);
                 }
             }
-            self.rules_busy.set(false);
+            self.finish_and_drain(app);
         });
     }
 
@@ -180,7 +198,7 @@ impl Store {
                     self.rules_error.set(Some(err));
                 }
             }
-            self.rules_busy.set(false);
+            self.finish_and_drain(app);
         });
     }
 
@@ -229,7 +247,7 @@ impl Store {
                     self.rules_feedback.set(None);
                 }
             }
-            self.rules_busy.set(false);
+            self.finish_and_drain(app);
         });
     }
 
@@ -256,7 +274,7 @@ impl Store {
                     Err(err) => {
                         self.rules_error.set(Some(err));
                         self.rules_feedback.set(None);
-                        self.rules_busy.set(false);
+                        self.finish_and_drain(app);
                         return;
                     }
                 },
@@ -271,7 +289,7 @@ impl Store {
                         error_index: None,
                     }));
                     self.rules_feedback.set(None);
-                    self.rules_busy.set(false);
+                    self.finish_and_drain(app);
                     return;
                 }
             };
@@ -296,7 +314,7 @@ impl Store {
                     self.rules_feedback.set(None);
                 }
             }
-            self.rules_busy.set(false);
+            self.finish_and_drain(app);
         });
     }
 
@@ -320,7 +338,7 @@ impl Store {
                     Err(err) => {
                         self.rules_error.set(Some(err));
                         self.rules_feedback.set(None);
-                        self.rules_busy.set(false);
+                        self.finish_and_drain(app);
                         return;
                     }
                 },
@@ -335,7 +353,7 @@ impl Store {
                         error_index: None,
                     }));
                     self.rules_feedback.set(None);
-                    self.rules_busy.set(false);
+                    self.finish_and_drain(app);
                     return;
                 }
             };
@@ -358,7 +376,7 @@ impl Store {
                     self.rules_feedback.set(None);
                 }
             }
-            self.rules_busy.set(false);
+            self.finish_and_drain(app);
         });
     }
 
@@ -393,6 +411,7 @@ impl Store {
         let expected_rev = snap.saved_revision;
         self.rules_busy.set(true);
         self.rules_error.set(None);
+        self.gate_conflict.set(false);
         self.gate_feedback
             .set(Some("正在更新应用级网络门控…".into()));
         let display_label = app.subject_gate_label(&canonical);
@@ -426,11 +445,13 @@ impl Store {
                     app.refresh_status();
                 }
                 Err(err) => {
+                    self.gate_conflict
+                        .set(err.kind == IpcErrorKind::RevisionConflict);
                     self.gate_feedback.set(Some(err.display_text()));
                     self.rules_error.set(Some(err));
                 }
             }
-            self.rules_busy.set(false);
+            self.finish_and_drain(app);
         });
     }
 }

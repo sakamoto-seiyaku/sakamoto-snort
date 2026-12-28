@@ -276,7 +276,23 @@ impl Coordinator {
         self.stores.get().rules.begin()
     }
     pub(crate) fn finish_rules(self) {
-        self.stores.get().rules.finish();
+        self.stores.get().rules.finish_and_drain(self);
+    }
+
+    /// One-click resync after a CAS `revision_conflict` across Rules / Activity / Settings:
+    /// clears conflict markers, preserves active form/JSON drafts, and refreshes both
+    /// authoritative `rules.export` and `status`.
+    pub(crate) fn resync_after_conflict(self) {
+        let stores = self.stores.get();
+        stores.rules.clear_conflict_state();
+        stores.rules.mark_preserve_editor_on_resync();
+        stores.settings.clear_conflict_state();
+        stores.activity.clear_conflict_state();
+        stores
+            .rules
+            .report("正在重新同步最新修订号与运行状态（当前表单输入已保留）…".into());
+        self.refresh_rules_snapshot();
+        self.refresh_status();
     }
 
     pub(crate) fn apply_rules_snapshot(self, snapshot: RulesSnapshot, force: bool) {
@@ -373,29 +389,11 @@ impl Coordinator {
     }
 
     pub(crate) fn matching_apps(self, query: &str, max_items: usize) -> Vec<AppCatalogItem> {
-        let needle = query.trim().to_ascii_lowercase();
         self.apps_catalog.with(|opt| {
             let Some(reply) = opt else {
                 return Vec::new();
             };
-            reply
-                .items
-                .iter()
-                .filter(|item| {
-                    if needle.is_empty() {
-                        return true;
-                    }
-                    item.label.to_ascii_lowercase().contains(&needle)
-                        || item
-                            .package
-                            .as_deref()
-                            .is_some_and(|pkg| pkg.to_ascii_lowercase().contains(&needle))
-                        || item.subject.to_ascii_lowercase().contains(&needle)
-                        || item.uid.to_string().contains(&needle)
-                })
-                .take(max_items)
-                .cloned()
-                .collect()
+            filter_catalog_items(&reply.items, query, max_items)
         })
     }
 
@@ -438,6 +436,7 @@ impl Coordinator {
         if stores.activity.busy() || !self.begin_rules() {
             return;
         }
+        stores.activity.set_quick_rule_conflict(false);
         stores.activity.report("正在读取权威规则版本并提交…".into());
         self.spawn_task(async move {
             match rules::submit_quick_rule_action(&self.context(), item, action).await {
@@ -454,7 +453,10 @@ impl Coordinator {
                     }
                     stores.activity.clear_feedback();
                 }
-                Err(message) => stores.activity.report(message),
+                Err(err) => {
+                    stores.activity.set_quick_rule_conflict(err.is_conflict);
+                    stores.activity.report(err.message);
+                }
             }
             self.finish_rules();
         });
@@ -468,6 +470,7 @@ fn root_shell(store: Coordinator) -> impl IntoElement {
         .pt_safe_area_plus(px(10.0))
         .pb_safe_area_plus(px(8.0))
         .child(header_bar(store))
+        .child(global_degraded_strip(store))
         .child(
             view()
                 .flex_1()
@@ -539,4 +542,153 @@ fn header_bar(store: Coordinator) -> impl IntoElement {
                     .text_color(move || theme().secondary_foreground),
                 ),
         )
+}
+
+fn global_degraded_strip(store: Coordinator) -> impl IntoElement {
+    when(
+        move || {
+            store.active_tab() != AppTab::Status
+                && store
+                    .status_snapshot()
+                    .and_then(|snap| snap.protection_degraded)
+                    .is_some()
+        },
+        move || {
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(move || theme().destructive)
+                .bg(move || theme().card)
+                .child(
+                    text(move || {
+                        store
+                            .status_snapshot()
+                            .and_then(|snap| snap.protection_degraded)
+                            .map(|a| format!("防护已降级: {}", a.compact_summary()))
+                            .unwrap_or_else(|| "防护已降级".to_string())
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().destructive),
+                )
+                .child(crate::shared::widgets::secondary_button(
+                    "查看状态与诊断",
+                    move || false,
+                    move || {
+                        store.select_tab(AppTab::Status);
+                        store.refresh_status();
+                    },
+                ))
+        },
+    )
+}
+
+/// Filter `apps.catalog` entries by keyword. Only entries with a valid numeric
+/// UID (`valid_uid(Some(item.uid))`, excluding sentinel `u32::MAX` / `4294967295`)
+/// participate in numeric UID string matching so searching `"4294967295"` never
+/// matches unrelated UID-less system/service entries.
+pub(crate) fn filter_catalog_items(
+    items: &[AppCatalogItem],
+    query: &str,
+    max_items: usize,
+) -> Vec<AppCatalogItem> {
+    let needle = query.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .filter(|item| {
+            if needle.is_empty() {
+                return true;
+            }
+            item.label.to_ascii_lowercase().contains(&needle)
+                || item
+                    .package
+                    .as_deref()
+                    .is_some_and(|pkg| pkg.to_ascii_lowercase().contains(&needle))
+                || item.subject.to_ascii_lowercase().contains(&needle)
+                || crate::shared::formatting::valid_uid(Some(item.uid))
+                    .is_some_and(|u| u.to_string().contains(&needle))
+        })
+        .take(max_items)
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sakamoto_control_ipc::AppCatalogKind;
+
+    #[test]
+    fn app_search_filters_sentinel_uid_4294967295_while_keeping_valid_uids() {
+        let items = vec![
+            AppCatalogItem {
+                uid: u32::MAX,
+                subject: "linux.svc:sshd.service".into(),
+                subject_id: 1,
+                package: Some("sshd.service".into()),
+                label: "OpenSSH Server".into(),
+                kind: AppCatalogKind::Service,
+                user_id: None,
+                profile: None,
+                available: true,
+            },
+            AppCatalogItem {
+                uid: u32::MAX,
+                subject: "linux.app:org.mozilla.firefox".into(),
+                subject_id: 2,
+                package: Some("org.mozilla.firefox".into()),
+                label: "Firefox".into(),
+                kind: AppCatalogKind::App,
+                user_id: None,
+                profile: None,
+                available: true,
+            },
+            AppCatalogItem {
+                uid: 0,
+                subject: "linux.uid:0".into(),
+                subject_id: 3,
+                package: None,
+                label: "root".into(),
+                kind: AppCatalogKind::System,
+                user_id: None,
+                profile: None,
+                available: true,
+            },
+            AppCatalogItem {
+                uid: 10123,
+                subject: "android.app:com.example.mail".into(),
+                subject_id: 4,
+                package: Some("com.example.mail".into()),
+                label: "示例邮件".into(),
+                kind: AppCatalogKind::App,
+                user_id: Some(0),
+                profile: None,
+                available: true,
+            },
+        ];
+
+        assert!(
+            filter_catalog_items(&items, "4294967295", 20).is_empty(),
+            "searching sentinel UID 4294967295 must not match UID-less services/apps"
+        );
+        assert!(filter_catalog_items(&items, "429496", 20).is_empty());
+
+        let uid_hits = filter_catalog_items(&items, "10123", 20);
+        assert_eq!(uid_hits.len(), 1);
+        assert_eq!(uid_hits[0].subject, "android.app:com.example.mail");
+
+        let root_hits = filter_catalog_items(&items, "0", 20);
+        assert!(root_hits.iter().any(|i| i.subject == "linux.uid:0"));
+        assert!(!root_hits.iter().any(|i| i.subject == "linux.svc:sshd.service"));
+
+        let name_hits = filter_catalog_items(&items, "sshd", 20);
+        assert_eq!(name_hits.len(), 1);
+        assert_eq!(name_hits[0].subject, "linux.svc:sshd.service");
+    }
 }

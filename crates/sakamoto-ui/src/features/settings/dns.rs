@@ -1,5 +1,6 @@
 use super::Store;
 use crate::app::Coordinator;
+use crate::client::IpcErrorKind;
 use sakamoto_control_ipc::{
     build_dns_preset, format_dns_config_spec, parse_dns_config_spec, summarize_dns_config_spec,
     DnsConfigSpec,
@@ -66,6 +67,7 @@ impl Store {
         }
         let previous = self.dns_assoc_enforcement.get_untracked();
         self.dns_assoc_enforcement.set(desired);
+        self.dns_conflict.set(false);
         self.dns_feedback.set(Some(if desired {
             "正在开启 DNS-IP 关联执法…".into()
         } else {
@@ -73,8 +75,13 @@ impl Store {
         }));
 
         app.spawn_task(async move {
-            let (expected_rev, current_spec, authoritative_prev) =
-                match app.context().export_rules().await {
+            let (expected_rev, current_spec, authoritative_prev) = match app.rules_snapshot() {
+                Some(snap) => (
+                    snap.saved_revision,
+                    snap.dns_spec.clone().unwrap_or(DnsConfigSpec::Off),
+                    snap.dns_assoc_enforcement_enabled,
+                ),
+                None => match app.context().export_rules().await {
                     Ok(snap) => {
                         let rev = snap.saved_revision;
                         let spec = snap.dns_spec.clone().unwrap_or(DnsConfigSpec::Off);
@@ -86,6 +93,8 @@ impl Store {
                     }
                     Err(err) => {
                         self.dns_assoc_enforcement.set(previous);
+                        self.dns_conflict
+                            .set(err.kind == IpcErrorKind::RevisionConflict);
                         self.dns_feedback.set(Some(format!(
                             "读取权威规则版本失败，已恢复原开关状态: {}",
                             err.display_text()
@@ -93,7 +102,8 @@ impl Store {
                         app.finish_rules();
                         return;
                     }
-                };
+                },
+            };
 
             match app
                 .context()
@@ -108,6 +118,7 @@ impl Store {
                         }
                     }
                     let state_text = if desired { "已开启" } else { "已关闭" };
+                    self.dns_conflict.set(false);
                     self.dns_feedback.set(Some(format!(
                         "DNS-IP 关联执法{state_text} (saved_revision={})",
                         outcome.saved_revision
@@ -116,6 +127,8 @@ impl Store {
                 }
                 Err(err) => {
                     self.dns_assoc_enforcement.set(authoritative_prev);
+                    self.dns_conflict
+                        .set(err.kind == IpcErrorKind::RevisionConflict);
                     self.dns_feedback.set(Some(format!(
                         "更新 DNS-IP 关联执法失败，已恢复原开关状态: {}",
                         err.display_text()
@@ -130,23 +143,29 @@ impl Store {
         if app.rules_busy() || !app.begin_rules() {
             return;
         }
+        self.dns_conflict.set(false);
         self.dns_feedback.set(Some("正在提交加密 DNS 策略…".into()));
         app.spawn_task(async move {
-            let (expected_rev, assoc_enforcement) = match app.context().export_rules().await {
-                Ok(s) => {
-                    let rev = s.saved_revision;
-                    let assoc = s.dns_assoc_enforcement_enabled;
-                    app.apply_rules_snapshot(s, false);
-                    (rev, assoc)
-                }
-                Err(err) => {
-                    self.dns_feedback.set(Some(format!(
-                        "读取权威规则版本失败，已中止 DNS 保存: {}",
-                        err.display_text()
-                    )));
-                    app.finish_rules();
-                    return;
-                }
+            let (expected_rev, assoc_enforcement) = match app.rules_snapshot() {
+                Some(s) => (s.saved_revision, s.dns_assoc_enforcement_enabled),
+                None => match app.context().export_rules().await {
+                    Ok(s) => {
+                        let rev = s.saved_revision;
+                        let assoc = s.dns_assoc_enforcement_enabled;
+                        app.apply_rules_snapshot(s, false);
+                        (rev, assoc)
+                    }
+                    Err(err) => {
+                        self.dns_conflict
+                            .set(err.kind == IpcErrorKind::RevisionConflict);
+                        self.dns_feedback.set(Some(format!(
+                            "读取权威规则版本失败，已中止 DNS 保存: {}",
+                            err.display_text()
+                        )));
+                        app.finish_rules();
+                        return;
+                    }
+                },
             };
             match app
                 .context()
@@ -164,6 +183,7 @@ impl Store {
                     }
                     self.dns_dirty.set(false);
                     self.dns_spec_dirty.set(false);
+                    self.dns_conflict.set(false);
                     let applied_hint = match app.context().export_rules().await {
                         Ok(snap) => {
                             let hint = if snap.dns_spec_applied {
@@ -198,6 +218,8 @@ impl Store {
                     app.refresh_status();
                 }
                 Err(err) => {
+                    self.dns_conflict
+                        .set(err.kind == IpcErrorKind::RevisionConflict);
                     self.dns_feedback
                         .set(Some(format!("DNS 策略保存失败: {}", err.display_text())));
                 }
@@ -241,22 +263,28 @@ impl Store {
         if !app.begin_rules() {
             return;
         }
+        self.dns_conflict.set(false);
         self.dns_feedback.set(Some("正在提交 DNS 配置…".into()));
         app.spawn_task(async move {
-            let expected_rev = match app.context().export_rules().await {
-                Ok(s) => {
-                    let rev = s.saved_revision;
-                    app.apply_rules_snapshot(s, false);
-                    rev
-                }
-                Err(err) => {
-                    self.dns_feedback.set(Some(format!(
-                        "读取权威规则版本失败，已中止 DNS 保存: {}",
-                        err.display_text()
-                    )));
-                    app.finish_rules();
-                    return;
-                }
+            let expected_rev = match app.saved_revision() {
+                Some(rev) => rev,
+                None => match app.context().export_rules().await {
+                    Ok(s) => {
+                        let rev = s.saved_revision;
+                        app.apply_rules_snapshot(s, false);
+                        rev
+                    }
+                    Err(err) => {
+                        self.dns_conflict
+                            .set(err.kind == IpcErrorKind::RevisionConflict);
+                        self.dns_feedback.set(Some(format!(
+                            "读取权威规则版本失败，已中止 DNS 保存: {}",
+                            err.display_text()
+                        )));
+                        app.finish_rules();
+                        return;
+                    }
+                },
             };
             let submitted_spec = if enabled {
                 match (address.as_deref(), port) {
@@ -281,6 +309,7 @@ impl Store {
                         self.dns_active.set(dns);
                     }
                     self.dns_dirty.set(false);
+                    self.dns_conflict.set(false);
                     let mode_desc = if enabled {
                         "已启用可选自定义 UDP DNS 代理"
                     } else {
@@ -312,6 +341,8 @@ impl Store {
                     app.refresh_status();
                 }
                 Err(err) => {
+                    self.dns_conflict
+                        .set(err.kind == IpcErrorKind::RevisionConflict);
                     self.dns_feedback
                         .set(Some(format!("DNS 保存失败: {}", err.display_text())));
                 }

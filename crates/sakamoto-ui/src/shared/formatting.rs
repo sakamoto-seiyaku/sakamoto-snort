@@ -52,11 +52,56 @@ pub const fn valid_uid(raw_uid: Option<u32>) -> Option<u32> {
     }
 }
 
+/// True when the raw subject string represents an unresolved/unknown owner.
+pub fn is_unknown_subject(subj: &str) -> bool {
+    subj.trim().eq_ignore_ascii_case("unknown")
+}
+
+/// True when the raw subject string represents the sentinel wildcard UID (`4294967295`).
+pub fn is_sentinel_uid_subject(subj: &str) -> bool {
+    let s = subj.trim();
+    s == "4294967295"
+        || s.eq_ignore_ascii_case("android.uid:4294967295")
+        || s.eq_ignore_ascii_case("linux.uid:4294967295")
+}
+
+/// Extract an explicit numeric UID ONLY when the canonical subject itself is a
+/// UID subject (`android.uid:<n>` or `linux.uid:<n>`) with a valid non-sentinel UID.
+/// Non-UID subjects (`linux.svc:*`, `subnet:*`, `device.ip:*`, `linux.app:*`,
+/// `android.app:*`, `unknown`) return `None` so UID 0 is never confused with them.
+pub fn subject_explicit_uid(subj: &str) -> Option<u32> {
+    match parse_subject(subj.trim()).ok()? {
+        ParsedSubject::AndroidUid(u) | ParsedSubject::LinuxUid(u) => valid_uid(Some(u)),
+        _ => None,
+    }
+}
+
 fn is_redundant_uid_label(label: &str, uid: u32) -> bool {
     let trimmed = label.trim();
     trimmed.eq_ignore_ascii_case(&format!("uid {uid}"))
         || trimmed.eq_ignore_ascii_case(&format!("uid:{uid}"))
         || trimmed == uid.to_string()
+}
+
+fn find_catalog_by_uid<'a>(
+    items: &'a [AppCatalogItem],
+    uid: u32,
+) -> Option<&'a AppCatalogItem> {
+    use sakamoto_control_ipc::AppCatalogKind;
+    // Prefer an exact `*.uid:<uid>` entry, then non-service entries with matching valid UID.
+    let linux_key = format!("linux.uid:{uid}");
+    let android_key = format!("android.uid:{uid}");
+    items
+        .iter()
+        .find(|item| {
+            item.subject.eq_ignore_ascii_case(&linux_key)
+                || item.subject.eq_ignore_ascii_case(&android_key)
+        })
+        .or_else(|| {
+            items.iter().find(|item| {
+                valid_uid(Some(item.uid)) == Some(uid) && item.kind != AppCatalogKind::Service
+            })
+        })
 }
 
 fn find_catalog_match<'a>(
@@ -66,6 +111,10 @@ fn find_catalog_match<'a>(
 ) -> Option<&'a AppCatalogItem> {
     let reply = catalog?;
     if let Some(subj) = subject.map(str::trim).filter(|s| !s.is_empty()) {
+        // Never match unknown or sentinel subjects against raw_uid (e.g. uid==0 -> root).
+        if is_unknown_subject(subj) || is_sentinel_uid_subject(subj) {
+            return None;
+        }
         if let Some(item) = reply
             .items
             .iter()
@@ -73,23 +122,16 @@ fn find_catalog_match<'a>(
         {
             return Some(item);
         }
-        if let Ok(parsed) = parse_subject(subj) {
-            if let Some(uid) = match parsed {
-                ParsedSubject::AndroidUid(u) | ParsedSubject::LinuxUid(u) => Some(u),
-                _ => None,
-            } {
-                if uid != u32::MAX {
-                    if let Some(item) = reply.items.iter().find(|item| item.uid == uid) {
-                        return Some(item);
-                    }
-                }
-            }
+        // Only fall back to UID lookup when the subject itself is a canonical UID subject.
+        // Explicit non-UID subjects (`linux.svc:*`, `subnet:*`, `device.ip:*`, `linux.app:*`,
+        // `android.app:*`, etc.) must NEVER fall back to `raw_uid` and match `root` (UID 0).
+        if let Some(uid) = subject_explicit_uid(subj) {
+            return find_catalog_by_uid(&reply.items, uid);
         }
+        return None;
     }
     if let Some(uid) = valid_uid(raw_uid) {
-        if let Some(item) = reply.items.iter().find(|item| item.uid == uid) {
-            return Some(item);
-        }
+        return find_catalog_by_uid(&reply.items, uid);
     }
     None
 }
@@ -128,10 +170,10 @@ pub fn format_subject_parts(
     }
 
     if let Some(subj) = clean_subject {
-        if subj == "4294967295"
-            || subj.eq_ignore_ascii_case("android.uid:4294967295")
-            || subj.eq_ignore_ascii_case("linux.uid:4294967295")
-        {
+        if is_unknown_subject(subj) {
+            return ("未知主体".to_string(), None);
+        }
+        if is_sentinel_uid_subject(subj) {
             return ("全部本机应用".to_string(), None);
         }
         if let Ok(parsed) = parse_subject(subj) {
@@ -253,6 +295,7 @@ pub fn format_forward_hook_state(
         Some("not_applicable_in_vpn_mode") => {
             "VPN 模式不适用（仅 Root / 系统级模式支持热点转发接管）".to_string()
         }
+        Some("degraded") => "钩子降级告警".to_string(),
         Some(raw) if raw.starts_with("degraded:") => {
             let detail = raw.trim_start_matches("degraded:").trim();
             if detail.is_empty() {
@@ -581,5 +624,91 @@ mod tests {
         assert_eq!(format_l7_protocol_badge("ech"), "ECH");
         assert_eq!(format_l7_protocol_badge("quic_v2"), "QUIC v2");
         assert_eq!(format_l7_protocol_badge("grpc"), "gRPC");
+    }
+
+    #[test]
+    fn uid_zero_root_is_never_confused_with_unknown_or_non_uid_subjects() {
+        let mut cat = sample_catalog();
+        cat.items.push(AppCatalogItem {
+            uid: 0,
+            subject: "linux.uid:0".into(),
+            subject_id: 100,
+            package: None,
+            label: "root".into(),
+            kind: AppCatalogKind::System,
+            user_id: None,
+            profile: None,
+            available: true,
+        });
+        cat.items.push(AppCatalogItem {
+            uid: u32::MAX,
+            subject: "linux.svc:sshd.service".into(),
+            subject_id: 101,
+            package: Some("sshd.service".into()),
+            label: "OpenSSH".into(),
+            kind: AppCatalogKind::Service,
+            user_id: None,
+            profile: None,
+            available: true,
+        });
+
+        // Unknown subject with raw_uid=Some(0) must NEVER render as root.
+        assert_eq!(
+            format_subject_inline(Some("unknown"), Some(0), Some(&cat)),
+            "未知主体"
+        );
+        assert_eq!(
+            format_subject_inline(Some("UNKNOWN"), Some(0), Some(&cat)),
+            "未知主体"
+        );
+
+        // Non-UID subjects with raw_uid=Some(0) must NEVER fall back to root.
+        let svc = format_subject_inline(Some("linux.svc:nginx.service"), Some(0), Some(&cat));
+        assert_eq!(svc, "系统服务 nginx.service (linux.svc:nginx.service)");
+        assert!(!svc.contains("root"));
+
+        let subnet = format_subject_inline(Some("subnet:192.168.43.0/24"), Some(0), Some(&cat));
+        assert_eq!(subnet, "局域网段 192.168.43.0/24 (subnet:192.168.43.0/24)");
+        assert!(!subnet.contains("root"));
+
+        let dev = format_subject_inline(Some("device.ip:192.168.43.10"), Some(0), Some(&cat));
+        assert_eq!(dev, "局域网设备 192.168.43.10 (device.ip:192.168.43.10)");
+        assert!(!dev.contains("root"));
+
+        // Sentinel subject with raw_uid=Some(0) must NEVER render as root.
+        assert_eq!(
+            format_subject_inline(Some("linux.uid:4294967295"), Some(0), Some(&cat)),
+            "全部本机应用"
+        );
+
+        // Genuine UID 0 subject or raw_uid=Some(0) without non-UID subject still renders root.
+        assert_eq!(
+            format_subject_inline(Some("linux.uid:0"), Some(0), Some(&cat)),
+            "root (linux.uid:0)"
+        );
+        assert_eq!(
+            format_subject_inline(None, Some(0), Some(&cat)),
+            "root (linux.uid:0)"
+        );
+        assert_eq!(
+            format_subject_inline(Some("linux.uid:0"), Some(0), None),
+            "UID 0 (linux.uid:0)"
+        );
+    }
+
+    #[test]
+    fn format_forward_hook_state_handles_bare_and_suffixed_degraded() {
+        assert_eq!(
+            format_forward_hook_state(true, Some("degraded"), None),
+            "钩子降级告警"
+        );
+        assert_eq!(
+            format_forward_hook_state(true, Some("degraded:"), None),
+            "钩子降级告警"
+        );
+        assert_eq!(
+            format_forward_hook_state(true, Some("degraded:forward_chain_missing"), None),
+            "钩子降级告警: forward_chain_missing"
+        );
     }
 }

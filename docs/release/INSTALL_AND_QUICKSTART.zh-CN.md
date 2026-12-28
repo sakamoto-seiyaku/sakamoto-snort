@@ -12,8 +12,8 @@ Sakamoto 防火墙是一款面向 Android 与 Linux 的本地端侧个人防火�
 
 - **系统与架构**：推荐 **Android 13+**、`arm64-v8a`（最低 `minSdk=31` / Android 12，`targetSdk=36`；全部 13 个原生 `.so` 均满足 16 KiB 页对齐并启用 Release PGO 优化；已在 Pixel 6a Android 16 真机完成双配置验收，OnePlus 13 `9e255120` 待补验）。
 - **两种互斥的 `Runtime Profile`**：
-  - **`vpn`（免 Root）**：无需 Root，通过 Android 系统 `VpnService` 与流属主本地 `VPN Flow Stack` 转发放行流量，无需外置代理。
-  - **`root`（NFQUEUE）**：基于内核 NFQUEUE 与 `iptables` 链挂载，需要 **KernelSU** 超级用户授权，支持 `ct-fastpath` 硬件/连接跟踪加速与可选的热点/网络共享 `FORWARD` 转发防护（默认关闭）。
+  - **`vpn`（免 Root）**：无需 Root（零 `su` 探测或依赖），通过 Android 系统 `VpnService` 与流属主本地 `VPN Flow Stack` 转发放行流量，无需外置代理，底层网络切换时自动执行零重启热 TUN DNS 重连。
+  - **`root`（NFQUEUE）**：基于内核 NFQUEUE 与 `iptables` 链挂载，需要 **KernelSU** 超级用户授权；全机拦截第三方普通应用流量，同时双向对称豁免 Sakamoto 自身及关键系统 UID（`0` root、`1000` system、`1051` netd、`1001` radio、`1027` nfc）以防回环死锁，支持 `ct-fastpath` 连接跟踪加速与可选的热点/网络共享 `FORWARD` 转发防护（默认关闭）。
 
 ### Linux（`Linux Host Firewall`）
 
@@ -56,13 +56,13 @@ sha256sum -c SHA256SUMS
    # Ubuntu 26.04 LTS (resolute)
    sudo apt install ./sakamoto-firewall_0.1.0~preview+ubuntu2604_amd64.deb
    ```
-2. **配置授权桌面用户 UID（`/etc/default/sakamoto`）**：
-   - 查看当前桌面用户的数字 UID：`id -u`（通常为 `1000`）。
-   - 编辑 `/etc/default/sakamoto`，确认或显式指定 `SAKAMOTO_ALLOWED_UIDS`（默认为 `auto`，自动包含 `root` 与 UID `1000..59999` 的本地交互登录用户；如只需对单个桌面用户开放控制套接字，推荐显式收敛为指定 UID）：
+2. **核对授权桌面用户 UID 白名单（`/etc/default/sakamoto`，决策 1B）**：
+   - 首次通过 `sudo apt install` 或 `pkexec` 安装时，`postinst` 会按最小权限原则自动写入 `root` 与安装者自身 UID（例如 `SAKAMOTO_ALLOWED_UIDS=0,1000`）；若以纯 root（未设置 `SUDO_UID`/`PKEXEC_UID`）安装，则默认仅保留 `SAKAMOTO_ALLOWED_UIDS=0`。
+   - 查看桌面用户的数字 UID：`id -u`（通常为 `1000`）。如需为额外桌面管理员开放控制面，请显式编辑 `/etc/default/sakamoto` 增补逗号分隔的 UID 列表：
      ```ini
-     SAKAMOTO_ALLOWED_UIDS="1000"
+     SAKAMOTO_ALLOWED_UIDS="0,1000"
      ```
-   - 控制面会为每个授权 UID 在 `/run/sakamoto/` 下发布独立 `0600` 权限的 Unix 域套接字（并通过内核 `SO_PEERCRED` 校验对端 UID）。
+   - 控制面会为白名单内每个授权 UID 在 `/run/sakamoto/` 下发布独立 `0600` 权限的 Unix 域套接字（并通过内核 `SO_PEERCRED` 校验对端 UID）。
 3. **显式启动后台服务**：
    - 首次安装时，DEB `postinst` 会执行 `systemctl enable sakamoto-control.service`（设为开机自启）与 `systemctl try-restart`，因此**不会在首次安装时立即启动服务**；即便控制服务已启动，VPP/NFQUEUE 流量拦截也保持未激活状态，直到用户在 UI 中显式点击 **`启动防护`**。核对 `/etc/default/sakamoto` 后，立即启动服务：
      ```bash
@@ -77,7 +77,7 @@ sha256sum -c SHA256SUMS
      ```
    - 关闭主窗口时默认隐藏至系统托盘（通过托盘菜单可随时重新显示窗口或彻底退出 UI，后台防护服务不受影响）。
 5. **原地升级**：
-   - 直接运行 `sudo apt install ./sakamoto-firewall_<新版本>_amd64.deb` 即可覆盖升级，已修改的 `/etc/default/sakamoto` 与 `/var/lib/sakamoto` 下的策略文件（`policy/canonical-policy.json`）和 SQLite 历史均自动保留。
+   - 直接运行 `sudo apt install ./sakamoto-firewall_<新版本>_amd64.deb` 即可覆盖升级，已修改的 `/etc/default/sakamoto` 与 `/var/lib/sakamoto` 下的策略文件（`policy/canonical-policy.json`）和 SQLite 历史均自动保留；若从旧版升级，安装脚本会自动移除废弃的 `/etc/ld.so.conf.d/sakamoto.conf` 并切换至私有 `DT_RUNPATH`。
 
 ---
 
@@ -91,9 +91,10 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
    - 在 `Android 运行模式` 卡片中选择 `VPN 模式 (免 Root)`（`vpn`）或 `Root 模式 (NFQUEUE)`（`root`）。Linux 端自动使用 `linux_host`，不显示此切换器。
 2. **完成必要授权（仅 Android）**：
    - 首次启动时，若顶部出现告警横幅，可点击按钮申请通知权限（用于保持独立前台 `:runtime` 服务可见）或系统 `VpnService` 授权；若使用 `root` 模式，请确认已在 KernelSU 管理器授予超级用户权限。
-3. **控制防护生命周期与查看状态**：
+3. **控制防护生命周期、降级告警与查看状态**：
    - 点击 **`启动防护`** 开启包过滤；需要临时排障时点击 **`暂停拦截`**（保持服务待命但放行流量）或 **`恢复拦截`**；彻底退出数据面点击 **`停止防护`**。
-   - 卡片实时展示 `Runtime Health`、Unix 域套接字连接状态、当前代次（Generation）、生效策略修订与规则条数、`FORWARD` 转发防护状态，以及 `logical_hits` / `actual_drops` 计数。
+   - 卡片实时展示 `Runtime Health`、Unix 域套接字连接状态、当前代次（Generation）、生效策略修订与规则条数、`FORWARD` 转发防护状态、`logical_hits` / `actual_drops` 以及 **`queue_overflow_count` / `reassembly_fail_closed_drops`** 计数。
+   - 当数据面出现队列溢出、`ct-fastpath` 降级、`FORWARD` 钩子降级或数据面异常（`protection_degraded = true`）时，Tab 1 顶部（及切到其他标签时的全局状态条）会醒目提示 **「防护已降级」** 与具体原因，并提供一键刷新及诊断入口。
 
 ### Tab 2：`规则管理`（Rules）
 
@@ -111,7 +112,7 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
    - 通过顶部切换 **`连接记录 (Connections)`** 与 **`DNS 查询 (DNS)`**，分页查询本地 SQLite `Activity Store` 中的历史记录；每条连接记录展示归因应用主体、识别到的 SVI L7 协议列表、`ECH` / `QUIC v2` / `gRPC` 标记以及 `Resource Scope` 限流/配额处置原因。
 2. **筛选与快捷处置**：
    - 支持按域名、IP、端口、应用主体（`subject`）与 L7 协议（`l7_protocol`）筛选定位条目。
-   - 每条记录下方均提供 **`快捷允许 (ALLOW)`** 与 **`快捷拦截 (DROP)`** 按钮，可直接基于真实观测流量一键生成规则。
+   - 每条记录下方均提供 **`以此创建规则`**、**`允许 (ALLOW)`**、**`拒绝 (REJECT)`**、**`丢弃 (DROP)`** 与 **`观察 (SHADOW)`** 快捷按钮，可直接基于真实观测流量预填规则表单或一键生成处置规则。
 
 ### Tab 4：`设置`（Settings）
 
@@ -119,8 +120,9 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
    - 默认使用**系统默认解析器**（直连放行）。
    - 支持在 Tab 4 配置简单 UDP 上游或高级多端点加密 DNS（Plain / **DoT** / **DoH**，支持持久 TLS Keep-Alive 连接池复用、按域名分流路由与例外规则）。
    - 提供独立的 **`Domain-IP Association` 关联执法**开关（对应 `SAKAMOTO-333`，**默认关闭**，开启后将基于近期本地 DNS 解析关联对未解析直连/域名规则执行强制校验）。
-2. **可选热点 / 网关 `FORWARD` 转发防护**：
-   - 提供独立的 **`FORWARD` 转发防护**开关（**默认关闭**，默认不挂载 `FORWARD` 链，零性能与兼容性开销）；开启后（Android Root 模式与 Linux 主机模式）动态挂载 `FORWARD` 链对共享热点/网关转发流量应用规则与 `device.ip:` / `subnet:` 策略，关闭后立即卸载零残留。
+2. **超预算防绕过严格拦截（Fail-Closed，默认开启）与可选热点 / 网关 `FORWARD` 转发防护**：
+   - **超预算防绕过严格拦截（决策 2B）**：默认**开启**（`over_budget_fail_closed = true`），当分片重组或 TLS ClientHello 跨包探测超出预算上限时直接丢弃异常报文，防止利用超长分片/握手绕过检测；如遇特殊网络兼容性问题可在 Tab 4 切换为关闭（放行超预算流量，但**绝不晋升 `ct-fastpath`**，持续保留审计可见性）。所有策略写操作均受 CAS 修订保护，若与外部修改冲突可一键点击 **`重新同步 / Resync`** 无损拉取最新修订。
+   - **可选热点 / 网关 `FORWARD` 转发防护**：提供独立的 **`FORWARD` 转发防护**开关（**默认关闭**，默认不挂载 `FORWARD` 链，零性能与兼容性开销）；开启后（Android Root 模式与 Linux 主机模式）动态挂载 `FORWARD` 链对共享热点/网关转发流量应用规则与 `device.ip:` / `subnet:` 策略，关闭后立即卸载零残留。
 3. **JSON 配置导入 / 导出（`sakamoto-config-v2`，兼容 `sakamoto-config-v1`）**：
    - 点击 **`导出 JSON`** 读取当前权威 `sakamoto-config-v2`（`schema = 4`）规则文档用于备份或跨平台迁移；粘贴编辑后的 `sakamoto-config-v2` 或历史 `sakamoto-config-v1` JSON 后点击 **`校验并导入 JSON`**（编译前校验失败会拒绝写入且不破坏已有配置；跨操作系统规则自动保留并标记为 `foreign_platform_inactive`）。
 4. **健康检查与平台诊断**：
@@ -135,7 +137,7 @@ Android 与 Linux 共用相同的纯 Rust 原生 4-Tab `Product UI`，界面进�
 - **10 秒全机恢复联网**：打开 **Tab 1（状态开关）**，点击 **`暂停拦截`** 或 **`停止防护`**，流量立即恢复直通。
 - **精确放行单个目标**：
   1. 进入 **Tab 3（活动记录）**，搜索被拦截的域名、IP、应用主体或 L7 协议；
-  2. 对误拦截条目点击 **`快捷允许 (ALLOW)`**；
+  2. 对误拦截条目点击 **`允许 (ALLOW)`**（或点击 **`以此创建规则`** 调整条件后保存）；
   3. 或在 **Tab 2（规则管理）** 中编辑/删除对应自定义规则，调整 `Resource Scope`，或关闭对应的 `Network Gate` 开关。
 
 ### 4.2 紧急停机与零残留清理

@@ -231,6 +231,12 @@ fn standard_mode_card(store: Store, app: Coordinator) -> impl IntoElement {
 }
 
 fn rules_error_banner(store: Store, app: Coordinator) -> impl IntoElement {
+    let is_conflict = move || {
+        store.rules_error.with(|e| {
+            e.as_ref()
+                .is_some_and(|err| err.kind == IpcErrorKind::RevisionConflict)
+        })
+    };
     when(
         move || store.rules_error.with(Option::is_some),
         move || {
@@ -247,7 +253,10 @@ fn rules_error_banner(store: Store, app: Coordinator) -> impl IntoElement {
                             e.as_ref()
                                 .map(|err| {
                                     if err.kind == IpcErrorKind::RevisionConflict {
-                                        format!("版本修订冲突: {}", err.display_text())
+                                        format!(
+                                            "版本修订冲突（点击“重新同步 / Resync”刷新修订号并保留当前表单输入）: {}",
+                                            err.display_text()
+                                        )
                                     } else {
                                         format!("规则操作错误: {}", err.display_text())
                                     }
@@ -259,11 +268,29 @@ fn rules_error_banner(store: Store, app: Coordinator) -> impl IntoElement {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || theme().destructive),
                 )
-                .child(view().flex_row().gap_2().child(secondary_button(
-                    "重新加载规则",
-                    move || store.rules_busy.get(),
-                    move || store.refresh_rules(app),
-                )))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(when(is_conflict, move || {
+                            primary_button(
+                                "重新同步 / Resync",
+                                move || store.rules_busy.get(),
+                                move || app.resync_after_conflict(),
+                            )
+                        }))
+                        .child(when(
+                            move || !is_conflict(),
+                            move || {
+                                secondary_button(
+                                    "重新加载规则",
+                                    move || store.rules_busy.get(),
+                                    move || store.refresh_rules(app),
+                                )
+                            },
+                        )),
+                )
         },
     )
 }
